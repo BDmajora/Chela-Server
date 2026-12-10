@@ -23,6 +23,7 @@
 #include "llama-memory-recurrent.h"
 
 #include "models/models.h"
+#include "models/ported/base.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -517,6 +518,10 @@ const char * llm_type_name(llm_type type) {
         case LLM_TYPE_120B_A12B:     return "120B.A12B";
         case LLM_TYPE_122B_A10B:     return "122B.A10B";
         case LLM_TYPE_196B_A11B:     return "196B.A11B";
+        case LLM_TYPE_118B_A8B: return "118B.A8B";
+        case LLM_TYPE_12B_A2_5B: return "12B.A2.5B";
+        case LLM_TYPE_456B: return "456B";
+        case LLM_TYPE_78B_A3_5B: return "78B.A3.5B";
         case LLM_TYPE_230B_A10B:     return "230B.A10B";
         case LLM_TYPE_235B_A22B:     return "235B.A22B";
         case LLM_TYPE_300B_A47B:     return "300B.A47B";
@@ -732,6 +737,7 @@ void llama_model::load_stats(llama_model_loader & ml) {
 
 void llama_model::load_arch(llama_model_loader & ml) {
     arch = ml.get_arch();
+    ported = llama_model_ported(arch, *this);
     if (arch == LLM_ARCH_UNKNOWN) {
         throw std::runtime_error("unknown model architecture: '" + ml.get_arch_name() + "'");
     }
@@ -3571,7 +3577,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
 
                 // Mark recurrent layers (linear attention layers)
-                {
+                if (!ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.recurrent_layer_arr, hparams.n_block(), false)) {
                     uint32_t full_attn_interval = 4;
                     ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
                     for (uint32_t i = 0; i < hparams.n_layer; ++i) {
@@ -3597,7 +3603,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
 
                 // Mark recurrent layers (linear attention layers)
-                {
+                if (!ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.recurrent_layer_arr, hparams.n_block(), false)) {
                     uint32_t full_attn_interval = 4;
                     ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
                     for (uint32_t i = 0; i < hparams.n_layer; ++i) {
@@ -3628,7 +3634,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
 
                 // Mark recurrent layers (linear attention layers)
-                {
+                if (!ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.recurrent_layer_arr, hparams.n_block(), false)) {
                     uint32_t full_attn_interval = 4;
                     ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
                     for (uint32_t i = 0; i < hparams.n_layer; ++i) {
@@ -4095,7 +4101,12 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
-        default: throw std::runtime_error("unsupported model architecture: " + arch_name());
+        default:
+            if (!ported) {
+                throw std::runtime_error("unsupported model architecture: " + arch_name());
+            }
+            ported->load_arch_hparams(ml);
+            break;
     }
 
     pimpl->n_bytes = ml.n_bytes;
@@ -10033,6 +10044,11 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     }
                     per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
                                                        { hparams.ple_head_dim, ple_rows }, 0);
+                    // an FP8 table keeps its checkpoint's bytes, so its scale is applied to the rows
+                    per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
+                    if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
+                        throw std::runtime_error(format("%s must be F32", per_layer_tok_embd_s->name));
+                    }
                 }
 
                 // the MTP head's block (n_mtp) is a full-attention layer after the model's, fed by
@@ -10557,7 +10573,12 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     }
                 } break;
             default:
-                throw std::runtime_error("unknown architecture");
+                if (!ported) {
+                    throw std::runtime_error("unknown architecture");
+                }
+                ported->create = create_tensor;
+                ported->load_arch_tensors(ml);
+                ported->create = nullptr;
         }
 
         // generic pass: load optional per-tensor/per-expert ".scale" tensors (e.g. NVFP4 scale2)
@@ -10890,6 +10911,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             ml.tensor_buft_overrides = original_tensor_buft_overrides;
             return false;
         }
+    }
+
+    if (per_layer_tok_embd_s && per_layer_tok_embd_s->data) {
+        ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
     // DeepSeek-V4.1 Engram tables use random rows. Under a tight cgroup, mmap
@@ -11513,6 +11538,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_WAVTOKENIZER_DEC:
         case LLM_ARCH_MODERN_BERT:
         case LLM_ARCH_GEMMA_EMBEDDING:
+        case LLM_ARCH_GEMMA_EMBEDDING2:
         case LLM_ARCH_DREAM:
         case LLM_ARCH_LLADA:
         case LLM_ARCH_LLADA_MOE:
@@ -11683,7 +11709,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // layer filters, so pick the right one here
                     llama_memory_hybrid::layer_filter_cb filter_attn = nullptr;
                     llama_memory_hybrid::layer_filter_cb filter_recr = nullptr;
-                    if (arch == LLM_ARCH_FALCON_H1) {
+                    if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_ZAYA1) {
                         filter_attn = [&](int32_t) { return true; };
                         filter_recr = [&](int32_t) { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -12374,7 +12400,12 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
                 llm = std::make_unique<llm_build_step35_iswa>(*this, params);
             } break;
         default:
-            GGML_ABORT("fatal error");
+            GGML_ASSERT(ported);
+            llm = ported->build_arch_graph(params);
+            // these models name their output without adding it to the graph
+            if (ggml_tensor * out = llm->res->t_logits ? llm->res->t_logits : llm->res->t_embd) {
+                ggml_build_forward_expand(llm->gf, out);
+            }
     }
 
     // add on pooling layer
@@ -12684,6 +12715,30 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
                 return LLAMA_ROPE_TYPE_MROPE;
             }
             return LLAMA_ROPE_TYPE_NEOX;
+
+        // src/models/ported
+        case LLM_ARCH_BEAM:
+        case LLM_ARCH_BIENENELFE1:
+        case LLM_ARCH_KOLIBRI1:
+        case LLM_ARCH_DOMYN_EDGE:
+        case LLM_ARCH_FLINT:
+        case LLM_ARCH_HRM_TEXT:
+        case LLM_ARCH_K2_HORIZON:
+        case LLM_ARCH_LAGUNA:
+        case LLM_ARCH_MAION_CODER:
+        case LLM_ARCH_MAPLE:
+        case LLM_ARCH_MELLUM:
+        case LLM_ARCH_RICURSIVE:
+        case LLM_ARCH_SPARK2_5:
+        case LLM_ARCH_TALKIE:
+        case LLM_ARCH_ZAYA1:
+        case LLM_ARCH_GEMMA_EMBEDDING2:
+            return LLAMA_ROPE_TYPE_NEOX;
+        case LLM_ARCH_GRANITE_SWA:
+        case LLM_ARCH_LIMITE:
+        case LLM_ARCH_MUSE_GLIMMER:
+        case LLM_ARCH_NANBEIGE:
+            return LLAMA_ROPE_TYPE_NORM;
 
         // all model arches should be listed explicitly here
         case LLM_ARCH_UNKNOWN:

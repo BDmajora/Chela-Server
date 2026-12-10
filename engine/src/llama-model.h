@@ -149,6 +149,10 @@ enum llm_type {
     LLM_TYPE_2_8T_A50B,
     LLM_TYPE_685B_A37B,
     LLM_TYPE_320B_A18B,
+    LLM_TYPE_118B_A8B,
+    LLM_TYPE_12B_A2_5B,
+    LLM_TYPE_456B,
+    LLM_TYPE_78B_A3_5B,
 };
 
 std::string llama_rope_scaling_type_name(llama_rope_scaling_type rope_scaling_type);
@@ -222,6 +226,41 @@ struct llama_layer_nextn {
     struct ggml_tensor * hc_head_norm     = nullptr;
     struct ggml_tensor * hc_head_down     = nullptr;
     struct ggml_tensor * hc_head_up       = nullptr;
+};
+
+struct llama_layer_zaya1 {
+    struct ggml_tensor * cca_conv_grp   = nullptr;
+    struct ggml_tensor * cca_conv_grp_b = nullptr;
+    struct ggml_tensor * cca_temp       = nullptr;
+
+    struct ggml_tensor * attn_res_hs = nullptr;
+    struct ggml_tensor * ffn_res_hs  = nullptr;
+
+    struct ggml_tensor * router_eda     = nullptr;
+    struct ggml_tensor * router_norm    = nullptr;
+    struct ggml_tensor * router_fc1     = nullptr;
+    struct ggml_tensor * router_fc1_b   = nullptr;
+    struct ggml_tensor * router_fc2     = nullptr;
+    struct ggml_tensor * router_fc2_b   = nullptr;
+    struct ggml_tensor * router_out     = nullptr;
+};
+
+struct llama_layer_switch_lora {
+    struct ggml_tensor * a_q    = nullptr;
+    struct ggml_tensor * b_q    = nullptr;
+    struct ggml_tensor * a_k    = nullptr;
+    struct ggml_tensor * b_k    = nullptr;
+    struct ggml_tensor * a_v    = nullptr;
+    struct ggml_tensor * b_v    = nullptr;
+    struct ggml_tensor * a_o    = nullptr;
+    struct ggml_tensor * b_o    = nullptr;
+
+    struct ggml_tensor * a_gate = nullptr;
+    struct ggml_tensor * b_gate = nullptr;
+    struct ggml_tensor * a_up   = nullptr;
+    struct ggml_tensor * b_up   = nullptr;
+    struct ggml_tensor * a_down = nullptr;
+    struct ggml_tensor * b_down = nullptr;
 };
 
 struct llama_layer {
@@ -601,6 +640,23 @@ struct llama_layer {
     struct llama_layer_shortconv shortconv;
 
     struct llama_layer_nextn nextn;
+
+    // for the models in src/models/ported
+    struct ggml_tensor * attn_resid_scale_b = nullptr;
+    struct ggml_tensor * attn_v_exps = nullptr;
+    struct ggml_tensor * attn_v_gate = nullptr;
+    struct ggml_tensor * attn_v_gate_b = nullptr;
+    struct ggml_tensor * attn_ve_gate = nullptr;
+    struct ggml_tensor * attn_vres_lambda = nullptr;
+    struct ggml_tensor * attn_xsa_alpha = nullptr;
+    struct ggml_tensor * ffn_resid_scale_b = nullptr;
+    struct ggml_tensor * mudd_down = nullptr;
+    struct ggml_tensor * mudd_up = nullptr;
+    struct ggml_tensor * mudd_up_b = nullptr;
+    struct ggml_tensor * wg = nullptr;
+    struct ggml_tensor * wqkv_gate_b = nullptr;
+    struct llama_layer_zaya1 zaya1;
+    struct llama_layer_switch_lora switch_lora;
 };
 
 struct llama_device {
@@ -632,6 +688,8 @@ void llama_hash_ple_ngram_rows(
         const llama_token   * prev_oldest_first,
         size_t                n_prev_avail,
         int32_t             * out_rows);
+
+struct llama_model_base;
 
 struct llama_model {
     ggml_tensor * hc_head_norm = nullptr;
@@ -697,6 +755,8 @@ struct llama_model {
     struct ggml_tensor * altup_proj           = nullptr;
     struct ggml_tensor * altup_unembd_proj    = nullptr;
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
+    struct ggml_tensor * per_layer_tok_embd_s = nullptr; // the scale of an FP8 table
+    float                per_layer_tok_embd_scale = 1.0f; // its value, read after the load
     struct ggml_tensor * per_layer_model_proj = nullptr;
     struct ggml_tensor * per_layer_proj_norm  = nullptr;
 
@@ -725,6 +785,15 @@ struct llama_model {
         }
         return -1;
     }
+
+    // the models in src/models/ported
+    struct ggml_tensor * hrm_z_l_init   = nullptr;
+    struct ggml_tensor * value_embd     = nullptr;
+    struct ggml_tensor * res_scale_in   = nullptr;
+    struct ggml_tensor * res_scale_in_b = nullptr;
+
+    // the model's own class, for a model in src/models/ported
+    std::unique_ptr<llama_model_base> ported;
 
     std::vector<llama_layer> layers;
 

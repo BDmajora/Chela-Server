@@ -312,6 +312,8 @@ struct gguf_reader {
         return true;
     }
 
+    uint64_t remaining() const { return nbytes_remain; }
+
     bool read(enum ggml_type & dst) const {
         int32_t tmp = -1;
         if (!read(tmp)) {
@@ -648,6 +650,11 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
         {
             ok = ok && gr.read(info.t.type);
 
+            // rows that MXFP8's blocks cannot hold are F8_E4M3 (the rest is settled below, by offset)
+            if (ok && info.t.type == GGML_TYPE_MXFP8 && info.t.ne[0] % ggml_blck_size(GGML_TYPE_MXFP8) != 0) {
+                info.t.type = GGML_TYPE_F8_E4M3;
+            }
+
             // check that tensor type is within defined range
             if (info.t.type < 0 || info.t.type >= GGML_TYPE_COUNT) {
                 GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
@@ -706,6 +713,8 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
     }
     GGML_ASSERT(int64_t(ctx->info.size()) == n_tensors);
 
+    const uint64_t offset_info_end = gguf_ftell(file);
+
     // we require the data section to be aligned, so take into account any padding
     if (gguf_fseek(file, GGML_PAD(gguf_ftell(file), ctx->alignment), SEEK_SET) != 0) {
         GGML_LOG_ERROR("%s: failed to seek to beginning of data section\n", __func__);
@@ -715,6 +724,30 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
 
     // store the current file offset - this is where the data section starts
     ctx->offset = gguf_ftell(file);
+
+    // type 43 is F8_E4M3 in llama.cpp's files and MXFP8 in those that came before it: the bytes the file
+    // gives the tensor say which
+    for (size_t i = 0; i < ctx->info.size(); ++i) {
+        gguf_tensor_info & ti = ctx->info[i];
+        if (ti.t.type != GGML_TYPE_MXFP8) {
+            continue;
+        }
+        const uint64_t n_bytes_e4m3 = ggml_nelements(&ti.t);
+        uint64_t n_bytes = 0;
+        if (i + 1 < ctx->info.size()) {
+            n_bytes = ctx->info[i + 1].offset - ti.offset;
+        } else {
+            const uint64_t n_pad = GGML_PAD(offset_info_end, ctx->alignment) - offset_info_end;
+            n_bytes = gr.remaining() - std::min(gr.remaining(), n_pad + ti.offset);
+        }
+        if (n_bytes >= n_bytes_e4m3 && n_bytes <= GGML_PAD(n_bytes_e4m3, ctx->alignment)) {
+            ti.t.type  = GGML_TYPE_F8_E4M3;
+            ti.t.nb[0] = ggml_type_size(ti.t.type);
+            for (int j = 1; j < GGML_MAX_DIMS; ++j) {
+                ti.t.nb[j] = ti.t.nb[j - 1]*ti.t.ne[j - 1];
+            }
+        }
+    }
 
     // compute the total size of the data section, taking into account the alignment
     {
@@ -1381,7 +1414,7 @@ struct gguf_writer_base {
         for (uint32_t j = 0; j < n_dims; ++j) {
             write(info.t.ne[j]);
         }
-        write(info.t.type);
+        write(info.t.type == GGML_TYPE_F8_E4M3 ? GGML_TYPE_MXFP8 : info.t.type); // both are 43 in a file
         write(info.offset);
     }
 

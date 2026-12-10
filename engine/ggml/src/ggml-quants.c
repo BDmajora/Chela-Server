@@ -582,6 +582,12 @@ void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
+void dequantize_row_f8_e4m3(const uint8_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    for (int64_t i = 0; i < k; i++) {
+        y[i] = ggml_e4m3_to_fp32(x[i]);
+    }
+}
+
 void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_MXFP8;
 
@@ -5482,6 +5488,16 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_MXFP4:
             {
                 VALIDATE_ROW_DATA_E_E8M0_IMPL(block_mxfp4, data, nb);
+            } break;
+        case GGML_TYPE_F8_E4M3:
+            {
+                const uint8_t * q = (const uint8_t *) data;
+                for (size_t i = 0; i < nbytes; ++i) {
+                    if ((q[i] & 0x7F) == 0x7F) {
+                        fprintf(stderr, "%s: found NaN at index %zu in F8_E4M3 data\n", __func__, i);
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_MXFP8:
             {

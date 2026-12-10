@@ -1725,6 +1725,9 @@ static ggml_tensor * build_ple_embd(
     } else {
         emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
     }
+    if (model.per_layer_tok_embd_s) {
+        emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
+    }
     return ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
 }
 

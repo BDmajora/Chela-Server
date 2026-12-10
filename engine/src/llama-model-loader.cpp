@@ -397,7 +397,8 @@ namespace GGUFMeta {
             case GGUF_TYPE_BOOL:    GGML_ASSERT((std::is_same<T, bool>::value) || (std::is_same<T, uint32_t>::value) || (std::is_same<T, int32_t>::value)); break;
             case GGUF_TYPE_UINT32:
             case GGUF_TYPE_INT32:   GGML_ASSERT((std::is_same<T,     int32_t>::value) ||
-                                                (std::is_same<T,    uint32_t>::value)); break;
+                                                (std::is_same<T,    uint32_t>::value) ||
+                                                (std::is_same<T,        bool>::value)); break;
             case GGUF_TYPE_UINT64:  GGML_ASSERT((std::is_same<T, uint64_t>::value)); break;
             case GGUF_TYPE_FLOAT32: GGML_ASSERT((std::is_same<T,       float>::value)); break;
             case GGUF_TYPE_STRING:  GGML_ASSERT((std::is_same<T, std::string>::value)); break;
@@ -422,6 +423,10 @@ namespace GGUFMeta {
                 std::transform(values, values + arr_info.length, result.begin(), [](int8_t x) {
                     return static_cast<T>(x != 0);
                 });
+            } else if constexpr (std::is_same<T, bool>::value) {
+                // flags written as integers
+                const int32_t * values = (const int32_t *) arr_info.data;
+                std::transform(values, values + arr_info.length, result.begin(), [](int32_t x) { return x != 0; });
             } else {
                 std::copy((const T*)arr_info.data, (const T *)arr_info.data + arr_info.length, result.begin());
             }
@@ -443,6 +448,8 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_arr<std::vector<uint64_t>>(enum llm_kv kid, std::vector<uint64_t> & result, bool required);
     template bool llama_model_loader::get_arr<std::array<uint32_t, LLAMA_MAX_LAYERS>>(enum llm_kv kid, std::array<uint32_t, LLAMA_MAX_LAYERS> & result, bool required);
     template bool llama_model_loader::get_arr<uint32_t, LLAMA_MAX_LAYERS>(const std::string & key, std::array<uint32_t, LLAMA_MAX_LAYERS> & result, bool required);
+    template bool llama_model_loader::get_arr<std::array<int32_t, LLAMA_MAX_LAYERS>>(enum llm_kv kid, std::array<int32_t, LLAMA_MAX_LAYERS> & result, bool required);
+    template bool llama_model_loader::get_arr<std::array<float, 3>>(enum llm_kv kid, std::array<float, 3> & result, bool required);
 
     template<typename T>
     bool llama_model_loader::get_key(const std::string & key, T & result, bool required) {
@@ -987,7 +994,17 @@ const llama_model_loader::llama_tensor_weight * llama_model_loader::get_weight(c
         return &pos->second;
     }
 
-    return nullptr;
+    // the routers' selection bias: llama.cpp's converter has come to write it as exp_probs_b.bias for every
+    // architecture, some of which had it as exp_probs_b before
+    const std::string full = name;
+    static const std::string bias = ".exp_probs_b", suffix = ".bias";
+    if (full.size() > bias.size() && full.compare(full.size() - bias.size(), bias.size(), bias) == 0) {
+        pos = weights_map.find(full + suffix);
+    } else if (full.size() > bias.size() + suffix.size() &&
+            full.compare(full.size() - bias.size() - suffix.size(), std::string::npos, bias + suffix) == 0) {
+        pos = weights_map.find(full.substr(0, full.size() - suffix.size()));
+    }
+    return pos != weights_map.end() ? &pos->second : nullptr;
 }
 
 const llama_model_loader::llama_tensor_weight & llama_model_loader::require_weight(const char * name) const {

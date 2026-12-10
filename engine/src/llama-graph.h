@@ -762,6 +762,9 @@ struct llm_graph_params {
     // Maximum context position covered by the current scheduler reserve.
     uint32_t n_ctx_reserve = 0;
 
+    // the model, for the graphs in src/models/ported
+    const llama_model * model = nullptr;
+
     // an MTP draft step's hidden states (LLM_GRAPH_TYPE_DECODER_MTP)
     const std::vector<float> * mtp_h = nullptr;
     // compute greedy argmax on the backend instead of transferring MTP logits to the host
@@ -1119,7 +1122,8 @@ struct llm_graph_context {
                    float   expert_mass_threshold = 0.0f,
                  int64_t   expert_mass_min = 0,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             ggml_tensor * selected_experts_in = nullptr) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1149,7 +1153,8 @@ struct llm_graph_context {
                    float   expert_mass_threshold = 0.0f,
                  int64_t   expert_mass_min = 0,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             ggml_tensor * selected_experts_in = nullptr) const;
 
     //
     // inputs

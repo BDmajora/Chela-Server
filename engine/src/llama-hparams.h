@@ -53,6 +53,13 @@ struct llama_memory_probe {
     }
 };
 
+enum llama_non_causal_type {
+    LLAMA_NON_CAUSAL_TYPE_ALL        = 0, // all layers non-causal, SWA still applied
+    LLAMA_NON_CAUSAL_TYPE_SWA_ONLY   = 1, // SWA layers non-causal, dense layers stay causal
+    LLAMA_NON_CAUSAL_TYPE_SWA_FULL   = 2, // all layers non-causal, SWA not applied between tokens of the current ubatch
+    LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY = 3, // dense layers non-causal, SWA layers stay causal
+};
+
 struct llama_hparams {
     bool vocab_only;
     bool no_alloc;
@@ -498,6 +505,27 @@ struct llama_hparams {
 
 
     bool use_mrope() const;
+
+    // for the models in src/models/ported
+    bool     attn_temp_pow = false;
+    bool     hrm_prefix_lm = false;
+    float    f_xsa_eps     = 0.0f;
+    uint32_t n_cca_qk      = 0;
+    uint32_t n_embd_head_la = 0;
+    uint32_t n_hrm_h_cycles = 0;
+    uint32_t n_hrm_l_cycles = 0;
+    uint32_t n_hrm_layers_per_stack = 0;
+    uint32_t n_mudd_ff   = 0;
+    uint32_t n_mudd_taps = 0;
+    uint32_t n_router_hidden = 0;
+    uint32_t n_value_expert  = 0;
+    uint32_t n_value_expert_used = 0;
+    int32_t  router_layer = -1;
+    llama_non_causal_type non_causal_type = LLAMA_NON_CAUSAL_TYPE_ALL;
+    std::array<float, 3> final_logit_sigmoid_capping = {};
+    std::array<int32_t, LLAMA_MAX_LAYERS> deepstack_mapping_arr = {};
+    std::array<int32_t, LLAMA_MAX_LAYERS> mudd_tap_idx = {};
+    std::array<float, LLAMA_MAX_LAYERS> swiglu_clamp = {};
 };
 
 static_assert(std::is_trivially_copyable<llama_hparams>::value, "llama_hparams must be trivially copyable");

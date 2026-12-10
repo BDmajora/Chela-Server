@@ -22,6 +22,7 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "models/ported/base.h"
 #include "llama-ext.h"
 #include "llama.h"
 
@@ -5967,6 +5968,9 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
+    if (model.ported) {
+        return std::max<uint32_t>(1024u, std::max<uint32_t>(n_tokens, model.ported->graph_nodes_per_tensor() * uint32_t(model.n_tensors())));
+    }
     if (model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT) {
         if (cparams.fused_gdn_ch && !cparams.auto_fgdn) {
             return std::max<uint32_t>(1024u, 64u * model.n_tensors());
@@ -6880,6 +6884,7 @@ llm_graph_params llama_context::graph_params(
         /*.res         =*/ res,
         /*.n_ctx_reserve =*/ sched_reserve_n_ctx ? sched_reserve_n_ctx : cparams.n_ctx,
     };
+    params.model = &model;
     params.mtp_h = gtype == LLM_GRAPH_TYPE_DECODER_MTP ? &mtp_h : nullptr;
     params.mtp_argmax = (gtype == LLM_GRAPH_TYPE_DECODER_MTP && mtp_argmax);
     params.ple_reader = ple_reader.get();

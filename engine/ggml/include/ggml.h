@@ -438,7 +438,10 @@ extern "C" {
         GGML_TYPE_TQ4_1S   = 46, // TurboQuant 4-bit weight type
         GGML_TYPE_TURBO4_0 = 47, // TurboQuant 4-bit KV cache
         GGML_TYPE_TURBO2_0 = 48, // TurboQuant 2-bit KV cache
-        GGML_TYPE_COUNT   = 49,
+        // llama.cpp gave 43 to F8_E4M3 after those GGUFs were published. Both are read: gguf.cpp tells
+        // them apart by the bytes the file gives the tensor, and writes this type back as 43.
+        GGML_TYPE_F8_E4M3 = 49, // E4M3 values, one byte each, read by GET_ROWS only
+        GGML_TYPE_COUNT   = 50,
     };
 
     // precision

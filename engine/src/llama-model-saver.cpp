@@ -33,6 +33,27 @@ bool llama_model_saver_supports_arch(llm_arch arch) {
         case LLM_ARCH_APERTUS:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_STEP35:
+        // src/models/ported
+        case LLM_ARCH_FLINT:
+        case LLM_ARCH_GEMMA_EMBEDDING2:
+        case LLM_ARCH_MAPLE:
+        case LLM_ARCH_MUSE_GLIMMER:
+        case LLM_ARCH_GRANITE_SWA:
+        case LLM_ARCH_LAGUNA:
+        case LLM_ARCH_ZAYA1:
+        case LLM_ARCH_SPARK2_5:
+        case LLM_ARCH_MAION_CODER:
+        case LLM_ARCH_TALKIE:
+        case LLM_ARCH_MELLUM:
+        case LLM_ARCH_NANBEIGE:
+        case LLM_ARCH_HRM_TEXT:
+        case LLM_ARCH_BEAM:
+        case LLM_ARCH_BIENENELFE1:
+        case LLM_ARCH_LIMITE:
+        case LLM_ARCH_RICURSIVE:
+        case LLM_ARCH_DOMYN_EDGE:
+        case LLM_ARCH_K2_HORIZON:
+        case LLM_ARCH_KOLIBRI1:
             return false;
         default:
             return true;
@@ -122,6 +143,8 @@ void llama_model_saver::add_kv(const enum llm_kv key, const Container & value, c
 }
 // instantiate for external usage:
 template void llama_model_saver::add_kv<std::vector<uint32_t>>(const enum llm_kv, const std::vector<uint32_t> &, const bool);
+template void llama_model_saver::add_kv<std::vector<int32_t>>(const enum llm_kv, const std::vector<int32_t> &, const bool);
+template void llama_model_saver::add_kv<std::vector<float>>(const enum llm_kv, const std::vector<float> &, const bool);
 
 void llama_model_saver::add_kv(const enum llm_kv key, const std::vector<std::string> & value) {
     std::vector<const char *> tmp(value.size());
