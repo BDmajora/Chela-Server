@@ -39,7 +39,7 @@ void llama_model_ricursive::load_arch_hparams(llama_model_loader & ml) {
     // RoPE exactly on the SWA layers; rope_pattern is optional because the first published GGUFs do not carry it
     hparams.rope_pattern = hparams.swa_layers;
     ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_block(), false);
-    for (uint32_t il = 0; il < hparams.n_block(); ++il) {
+    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
         if (hparams.has_rope(il) != hparams.is_swa(il)) {
             throw std::runtime_error(format("ricursive: layer %u has %s but %s", il,
                     hparams.has_rope(il) ? "RoPE" : "no RoPE", hparams.is_swa(il) ? "a sliding window" : "no sliding window"));
