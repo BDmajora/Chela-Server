@@ -24,14 +24,14 @@ def checked_package(
     directory: Path, suffix: str, tag: str, revision: str
 ) -> dict[str, Any]:
     platform, extension, _ = PACKAGES[suffix]
-    listings = sorted(directory.glob(f"inferssd-*-{suffix}.json"))
+    listings = sorted(directory.glob(f"chelaserver-*-{suffix}.json"))
     if len(listings) != 1:
         raise ValueError(
             f"expected one checked {suffix} package, found {len(listings)}"
         )
     package = json.loads(listings[0].read_text(encoding="utf-8"))
     if (
-        package.get("schema") != "inferssd-package 1"
+        package.get("schema") != "chelaserver-package 1"
         or package.get("platform") != platform
     ):
         raise ValueError(f"wrong package schema/platform: {listings[0]}")
@@ -44,7 +44,7 @@ def checked_package(
             f"{platform} package does not match the release version and tag commit"
         )
     name = package.get("name", "")
-    if name != f"inferssd-{tag}-{suffix}":
+    if name != f"chelaserver-{tag}-{suffix}":
         raise ValueError("the package is not named by the release version")
     if package.get("file") != name + extension:
         raise ValueError("archive filename does not match package name")
@@ -100,8 +100,8 @@ def pinned_powershell(root: Path, tag: str, repository: str) -> str:
     ):
         powershell = replace_once(
             powershell,
-            f"${variable} = 'https://appapi.wici.ai/versioning/inferssd/config/{listing}'",
-            f"${variable} = '{base}/{listing}'",
+            f"${variable} = ''\n",
+            f"${variable} = '{base}/{listing}'\n",
         )
     return powershell
 
@@ -231,8 +231,8 @@ def prepare(
     )
     shell = replace_once(
         shell,
-        "PACKAGES=https://appapi.wici.ai/versioning/inferssd/config/latest-macos.json",
-        "PACKAGES=" + base + "/latest-macos.json",
+        "\nPACKAGES=\n",
+        "\nPACKAGES=" + base + "/latest-macos.json\n",
     )
     powershell = pinned_powershell(root, tag, repository)
     installer = (

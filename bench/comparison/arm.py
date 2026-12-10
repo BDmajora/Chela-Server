@@ -25,11 +25,11 @@ import final_chat
 import native_common as common
 import native_linux
 import run_final
-from inferssd.engine.owned import OwnedProcess
-from inferssd.launch.types import Resolution
-from inferssd.platform.policy import Policy
-from inferssd.platform.run_directory import reserve
-from inferssd.platform.worker import cleanup_confirmed
+from chelaserver.engine.owned import OwnedProcess
+from chelaserver.launch.types import Resolution
+from chelaserver.platform.policy import Policy
+from chelaserver.platform.run_directory import reserve
+from chelaserver.platform.worker import cleanup_confirmed
 
 
 def inputs(config):
@@ -225,7 +225,7 @@ def run(config, output, lock_fd=None):
         if (output / "server.log").read_bytes().count(marker) != 1:
             raise ValueError("native log does not confirm exactly one completion")
         if "typed_settings" in config:
-            from inferssd.telemetry.jsonl import effective_settings, read_events
+            from chelaserver.telemetry.jsonl import effective_settings, read_events
             with Path(config["telemetry_path"]).open() as stream:
                 actual_settings = effective_settings(read_events(stream))
             if actual_settings["values"] != common.typed_snapshot(config).document()["values"]:

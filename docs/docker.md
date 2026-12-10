@@ -30,7 +30,7 @@ is one tag for both architectures, and Docker pulls the one for the machine.
 docker run --rm -it --gpus all \
   --memory 100g --memory-swap 100g \
   --security-opt seccomp=unconfined \
-  -v /nvme/inferssd:/var/lib/inferssd \
+  -v /nvme/chelaserver:/var/lib/chelaserver \
   -p 8080:8080 \
   ghcr.io/wici-ai/inferssd:cuda \
   serve --host 0.0.0.0 -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
@@ -47,7 +47,7 @@ The server is then at `http://localhost:8080/v1`. Each option is needed:
   start and says so.
 - `--security-opt seccomp=unconfined`. The engine reads the model through io_uring, and Docker 25
   and later block io_uring in their default seccomp profile. The launch checks this first.
-- `-v DIR:/var/lib/inferssd` keeps what a launch keeps between containers: the models `-hf`
+- `-v DIR:/var/lib/chelaserver` keeps what a launch keeps between containers: the models `-hf`
   downloads, the [machine profile](machine-profile.md), each run's logs and the prompt caches. The
   first launch measures the machine, which takes a few minutes; later launches reuse the profile.
   Put the directory on the fast drive: the drive the model is on is the one the engine reads
@@ -60,7 +60,7 @@ A model already on disk needs only its directory mounted, read-only if you like:
 ```sh
 docker run --rm -it --gpus all --memory 100g --memory-swap 100g \
   --security-opt seccomp=unconfined \
-  -v /nvme/inferssd:/var/lib/inferssd -v /nvme/models:/models:ro -p 8080:8080 \
+  -v /nvme/chelaserver:/var/lib/chelaserver -v /nvme/models:/models:ro -p 8080:8080 \
   ghcr.io/wici-ai/inferssd:cuda \
   serve --host 0.0.0.0 -m /models/DeepSeek-V4.1-Flash-1017-Q8_0-00001-of-00010.gguf
 ```
@@ -86,7 +86,7 @@ downloads.
 From a clone with its history (the engine's build number is the commit count):
 
 ```sh
-docker build -f scripts/docker/cuda.Dockerfile -t inferssd:cuda .
+docker build -f scripts/docker/cuda.Dockerfile -t chelaserver:cuda .
 ```
 
 `--build-arg CUDA_ARCHITECTURES="86-real"` builds code for the listed architectures only, which

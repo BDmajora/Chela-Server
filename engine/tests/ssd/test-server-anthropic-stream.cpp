@@ -318,7 +318,7 @@ static void test_wire(const fs::path & model) {
 }
 
 int main() {
-    const auto model = fs::temp_directory_path() / ("inferssd-anthropic-stream-" +
+    const auto model = fs::temp_directory_path() / ("chelaserver-anthropic-stream-" +
         std::to_string(std::random_device{}()) + ".gguf");
     struct cleanup {
         const fs::path & path;

@@ -173,7 +173,7 @@ static void gguf_sources(const std::filesystem::path & directory) {
 int main() {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const std::filesystem::path directory =
-        std::filesystem::temp_directory_path() / ("inferssd-source-index-" + std::to_string(stamp));
+        std::filesystem::temp_directory_path() / ("chelaserver-source-index-" + std::to_string(stamp));
     require(std::filesystem::create_directory(directory), "temporary directory failed");
     std::vector<std::string> aliases;
     for (int seed = 1; seed <= 2; ++seed) {

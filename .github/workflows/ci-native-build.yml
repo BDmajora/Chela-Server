@@ -21,19 +21,19 @@ env:
 jobs:
   linux:
     if: inputs.platform == 'linux'
-    runs-on: ${{ github.repository == 'wici-ai/inferssd' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && (vars.INFERSSD_LINUX_CI_BUILD_RUNNER || vars.INFERSSD_LINUX_BUILD_RUNNER) || vars.INFERSSD_LINUX_HEAVY_TEST_RUNNER || vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository == 'wici-ai/inferssd' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && (vars.CHELASERVER_LINUX_CI_BUILD_RUNNER || vars.CHELASERVER_LINUX_BUILD_RUNNER) || vars.CHELASERVER_LINUX_HEAVY_TEST_RUNNER || vars.CHELASERVER_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Configure compiler cache backend
-        if: runner.environment == 'self-hosted' && (vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET) != ''
+        if: runner.environment == 'self-hosted' && (vars.SCCACHE_GCS_BUCKET || vars.CHELASERVER_SCCACHE_GCS_BUCKET) != ''
         shell: bash
         env:
-          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.CHELASERVER_SCCACHE_GCS_BUCKET }}
         run: |
-          printf 'SCCACHE_GHA_ENABLED=false\nSCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=inferssd/linux/%s/cpu-unit\n' "$GCS_BUCKET" "${RUNNER_ARCH,,}" >> "$GITHUB_ENV"
+          printf 'SCCACHE_GHA_ENABLED=false\nSCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=chelaserver/linux/%s/cpu-unit\n' "$GCS_BUCKET" "${RUNNER_ARCH,,}" >> "$GITHUB_ENV"
       - name: Set up compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -43,18 +43,18 @@ jobs:
           preset: linux-cpu
           configure-flags: -DGGML_NATIVE=OFF -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
       - name: Configure
-        run: cmake --preset linux-cpu -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+        run: cmake --preset linux-cpu -B "$CHELASERVER_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
       - name: Build
-        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests
+        run: cmake --build "$CHELASERVER_BUILD_DIR" --parallel "$(nproc)" --target chelaserver chelaserver-cpuprobe chelaserver-ssdprobe chelaserver-ci-tests
       - name: Package test binaries and manifest
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/inferssd/run-ci-manifest.py export \
-            --build-dir "$INFERSSD_BUILD_DIR" \
+          python3 scripts/chelaserver/run-ci-manifest.py export \
+            --build-dir "$CHELASERVER_BUILD_DIR" \
             --source-dir "$PWD" \
-            --output "$INFERSSD_BUILD_DIR/ci-tests-manifest.json"
-          tar -cf "$RUNNER_TEMP/linux-ci-bundle.tar" -C "$INFERSSD_BUILD_DIR" -T "$INFERSSD_BUILD_DIR/ci-bundle-paths.txt"
+            --output "$CHELASERVER_BUILD_DIR/ci-tests-manifest.json"
+          tar -cf "$RUNNER_TEMP/linux-ci-bundle.tar" -C "$CHELASERVER_BUILD_DIR" -T "$CHELASERVER_BUILD_DIR/ci-bundle-paths.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-ci-bundle
@@ -65,7 +65,7 @@ jobs:
 
   windows:
     if: inputs.platform == 'windows'
-    runs-on: ${{ github.repository == 'wici-ai/inferssd' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && vars.INFERSSD_WINDOWS_CI_BUILD_RUNNER || vars.INFERSSD_WINDOWS_SSD_RUNNER || 'windows-2025' }}
+    runs-on: ${{ github.repository == 'wici-ai/inferssd' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && vars.CHELASERVER_WINDOWS_CI_BUILD_RUNNER || vars.CHELASERVER_WINDOWS_SSD_RUNNER || 'windows-2025' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -78,7 +78,7 @@ jobs:
         uses: ./.github/actions/windows-compiler-cache
         with:
           backend: llvm-cpu
-          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.CHELASERVER_SCCACHE_GCS_BUCKET }}
       - uses: ./.github/actions/native-build-directory
         with:
           preset: windows-llvm
@@ -92,14 +92,14 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 > nul || exit /b 1
           set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
-          cmake --preset windows-llvm -B "%INFERSSD_BUILD_DIR%" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache || exit /b 1
-          cmake --build "%INFERSSD_BUILD_DIR%" --parallel %NUMBER_OF_PROCESSORS% --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests || exit /b 1
+          cmake --preset windows-llvm -B "%CHELASERVER_BUILD_DIR%" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache || exit /b 1
+          cmake --build "%CHELASERVER_BUILD_DIR%" --parallel %NUMBER_OF_PROCESSORS% --target chelaserver chelaserver-cpuprobe chelaserver-ssdprobe chelaserver-ci-tests || exit /b 1
       - name: Package test binaries and manifest
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $buildDir = $env:INFERSSD_BUILD_DIR
-          python scripts/inferssd/run-ci-manifest.py export --build-dir $buildDir --source-dir $PWD --output (Join-Path $buildDir 'ci-tests-manifest.json')
+          $buildDir = $env:CHELASERVER_BUILD_DIR
+          python scripts/chelaserver/run-ci-manifest.py export --build-dir $buildDir --source-dir $PWD --output (Join-Path $buildDir 'ci-tests-manifest.json')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bundle = Join-Path $env:RUNNER_TEMP 'windows-ci-bundle.zip'
           $paths = Join-Path $buildDir 'ci-bundle-paths.txt'

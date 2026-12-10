@@ -93,7 +93,7 @@
     { "name": "x64-windows-vulkan-release", "inherits": [ "base", "vulkan", "release" ] },
     {
         "name": "macos-metal",
-        "displayName": "InferSSD macOS Metal",
+        "displayName": "Chela Server macOS Metal",
         "inherits": [
             "base",
             "release"
@@ -149,7 +149,7 @@
     },
     {
         "name": "linux-rocm",
-        "displayName": "InferSSD Linux (ROCm/HIP, for the machine's AMD GPUs)",
+        "displayName": "Chela Server Linux (ROCm/HIP, for the machine's AMD GPUs)",
         "inherits": [
             "base",
             "release"
@@ -165,7 +165,7 @@
     },
     {
         "name": "windows-llvm",
-        "displayName": "InferSSD Windows x64 (LLVM clang)",
+        "displayName": "Chela Server Windows x64 (LLVM clang)",
         "inherits": [
             "base",
             "x64-windows-llvm",
@@ -183,7 +183,7 @@
     },
     {
         "name": "windows-cuda",
-        "displayName": "InferSSD Windows x64 (LLVM clang, CUDA)",
+        "displayName": "Chela Server Windows x64 (LLVM clang, CUDA)",
         "inherits": [
             "windows-llvm"
         ],

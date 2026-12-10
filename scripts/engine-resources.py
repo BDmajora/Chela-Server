@@ -10,7 +10,7 @@ from typing import Optional
 
 # The framework beside this script reads a build's GPU backends, whether or not it is installed.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "framework" / "src"))
-from inferssd.launch.resources import cmake_gpu_backends  # noqa: E402
+from chelaserver.launch.resources import cmake_gpu_backends  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--build", required=True, type=Path)
@@ -19,7 +19,7 @@ parser.add_argument("--engine", type=Path, default=Path(__file__).resolve().pare
 args = parser.parse_args()
 platform = {"darwin": "darwin", "win32": "windows"}.get(sys.platform, "linux")
 executable = ".exe" if platform == "windows" else ""
-binary = (args.build / ("bin/inferssd-server" + executable)).resolve(strict=True)
+binary = (args.build / ("bin/chelaserver" + executable)).resolve(strict=True)
 engine = args.engine.resolve(strict=True)
 templates = {
     "dsv": (engine / "models/templates/deepseek-ai-DeepSeek-V4.1.jinja").resolve(strict=True),
@@ -50,12 +50,12 @@ version: Optional[str] = f"{date[2:4]}{date[5:7]}{date[8:10]}.{build}" if build 
 
 def released() -> Optional[str]:
     """A release's tag, which is its version: the Release workflow passes the tag it is about to
-    create in INFERSSD_RELEASE_TAG, and a clone of a released commit has the tag itself. Any other
+    create in CHELASERVER_RELEASE_TAG, and a clone of a released commit has the tag itself. Any other
     build has none."""
-    tag = os.environ.get("INFERSSD_RELEASE_TAG", "")
+    tag = os.environ.get("CHELASERVER_RELEASE_TAG", "")
     if tag:
         if tag != version:
-            sys.exit(f"engine-resources: INFERSSD_RELEASE_TAG {tag!r} is not this build's version, {version!r}")
+            sys.exit(f"engine-resources: CHELASERVER_RELEASE_TAG {tag!r} is not this build's version, {version!r}")
         return tag
     if not version:
         return None
@@ -68,20 +68,20 @@ def released() -> Optional[str]:
 
 tag = released()
 value = {
-    "schema": "inferssd-engine 1", "binary": str(binary), "revision": revision,
+    "schema": "chelaserver-engine 1", "binary": str(binary), "revision": revision,
     "version": version, "tag": tag, "build": build, "date": date, "branch": branch,
     "capabilities": {
-        "settings": "inferssd-settings 1", "telemetry": 1, "platform": platform,
+        "settings": "chelaserver-settings 1", "telemetry": 1, "platform": platform,
         "vision_prompt_cache": True,
         "gpu_backends": list(cmake_gpu_backends(
             (args.build / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace"))),
     },
     "templates": {name: str(path) for name, path in templates.items()},
     "probes": {name: str(path.resolve()) for name, path in {
-        "io": args.build / ("bin/inferssd-ioreplay" + executable),
-        "memory": args.build / ("bin/inferssd-memprobe" + executable),
-        "ssd": args.build / ("bin/inferssd-ssdprobe" + executable),
-        "cpu": args.build / ("bin/inferssd-cpuprobe" + executable),
+        "io": args.build / ("bin/chelaserver-ioreplay" + executable),
+        "memory": args.build / ("bin/chelaserver-memprobe" + executable),
+        "ssd": args.build / ("bin/chelaserver-ssdprobe" + executable),
+        "cpu": args.build / ("bin/chelaserver-cpuprobe" + executable),
     }.items() if path.is_file()},
 }
 args.output.parent.mkdir(parents=True, exist_ok=True)

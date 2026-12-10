@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Write the profile table the server uses to unify app tool and skill texts (engine/tools/server/inferssd/app-texts.json).
+"""Write the profile table the server uses to unify app tool and skill texts (engine/tools/server/chelaserver/app-texts.json).
 
 Usage: scripts/app-texts.py --macos REQUEST.json... --windows REQUEST.json... [--out FILE] [--profile-id ID]
 
@@ -30,8 +30,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / "engine/tools/server/inferssd/app-texts.json"
-SCHEMA = "inferssd-app-profile 1"
+OUT = ROOT / "engine/tools/server/chelaserver/app-texts.json"
+SCHEMA = "chelaserver-app-profile 1"
 
 # The apps: User-Agent pattern whose first group is the version, compatible lower bound (and optional upper bound),
 # the reference capture version, and the kind of skill list.
@@ -78,7 +78,7 @@ APPS = [
     },
 ]
 
-# Claude Code's own skills (tools/server/inferssd/app-versions.cpp, server_claude_code_skill_app_has)
+# Claude Code's own skills (tools/server/chelaserver/app-versions.cpp, server_claude_code_skill_app_has)
 CLAUDE_SKILLS = [
     "dataviz", "update-config", "keybindings-help", "code-review", "simplify", "fewer-permission-prompts",
     "loop", "claude-api", "workflow-authoring", "run", "plugin-authoring", "init", "security-review",
@@ -100,7 +100,7 @@ CUSTOM_TOOL_SCHEMA = {
 # Mirrors engine/tools/server/server-chat.cpp responses_tool_without_model_list
 MODEL_LIST_HEADER = "Available model overrides (optional; inherited parent model is preferred):\n"
 
-# Mirrors engine/tools/server/inferssd/code-mode.cpp
+# Mirrors engine/tools/server/chelaserver/code-mode.cpp
 DECL_HEAD = "\n\nexec tool declaration:\n```ts\ndeclare const tools: { "
 
 # Paths of the computer (which identifiers.h maps and reverses, so descriptions naming them must stay as sent).
@@ -178,7 +178,7 @@ def strip_model_list(description: str) -> str:
 
 
 def keep_local_host(text: str) -> str:
-    """Matches keep_local_host in engine/tools/server/inferssd/app-versions.cpp."""
+    """Matches keep_local_host in engine/tools/server/chelaserver/app-versions.cpp."""
     lead = "Available hosts: "
     param = "destinationHostId?: "
     at = text.find(lead)
@@ -217,7 +217,7 @@ def keep_local_host(text: str) -> str:
 
 
 class TsReader:
-    """Exact port of ts_reader in engine/tools/server/inferssd/code-mode.cpp."""
+    """Exact port of ts_reader in engine/tools/server/chelaserver/code-mode.cpp."""
 
     def __init__(self, text: str, pos: int = 0) -> None:
         self.s = text
@@ -403,7 +403,7 @@ class TsReader:
 
 
 def parse_code_mode_tools(exec_desc: str) -> list[dict]:
-    """Exact port of server_code_mode_tools in engine/tools/server/inferssd/code-mode.cpp."""
+    """Exact port of server_code_mode_tools in engine/tools/server/chelaserver/code-mode.cpp."""
     heading = "\n### `"
     tools = []
     at = exec_desc.find(heading)

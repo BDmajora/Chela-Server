@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Usage events written to INFERSSD_USAGE_DIR; see docs/usage-events.md.
+# Usage events written to CHELASERVER_USAGE_DIR; see docs/usage-events.md.
 import json
 import threading
 import time
@@ -15,7 +15,7 @@ server: ServerProcess
 @pytest.fixture(autouse=True)
 def create_server(tmp_path, monkeypatch):
     global server
-    monkeypatch.setenv("INFERSSD_USAGE_DIR", str(tmp_path / "usage"))
+    monkeypatch.setenv("CHELASERVER_USAGE_DIR", str(tmp_path / "usage"))
     server = ServerPreset.tinyllama2()
 
 
@@ -93,9 +93,9 @@ def test_request_names_its_route_and_caller(tmp_path):
     server.start()
     base = f"http://{server.server_host}:{server.server_port}"
     body = {"max_tokens": 4, "messages": [{"role": "user", "content": "What is the best book"}]}
-    # the key names the caller: a name the host gave, less its inferssd- prefix, or another key's first 10 characters
+    # the key names the caller: a name the host gave, less its chelaserver- prefix, or another key's first 10 characters
     requests.post(base + "/v1/chat/completions", json=body, headers={
-        "Authorization": "Bearer inferssd-codex", "User-Agent": "codex_cli_rs/0.169.0"})
+        "Authorization": "Bearer chelaserver-codex", "User-Agent": "codex_cli_rs/0.169.0"})
     requests.post(base + "/v1/messages", json={"model": "x", **body}, headers={"X-Api-Key": "sk-ant-secret", "User-Agent": ""})
     events = wait_finalized(tmp_path, 2)
     received = [e for e in events if e["type"] == "request_received"]
@@ -253,7 +253,7 @@ def test_stopping_the_server_finishes_open_requests(tmp_path):
 
 
 def test_nothing_is_written_without_the_directory(tmp_path, monkeypatch):
-    monkeypatch.delenv("INFERSSD_USAGE_DIR")
+    monkeypatch.delenv("CHELASERVER_USAGE_DIR")
     server.start()
     res = server.make_request("POST", "/completion", data={"prompt": "I believe", "n_predict": 4})
     assert res.status_code == 200

@@ -13,7 +13,7 @@ ENTRIES.json is a list of the prefix caches to publish, each
      "kind": "chat", "profile_id": "20261202-e1"}
 
 The fields "kind" (e.g. chat, title, codex-cli, code, cowork) and "profile_id" are optional metadata for clients.
-Optional --profile PROFILE.json files (schema "inferssd-app-profile 1", written by scripts/app-texts.py) are uploaded
+Optional --profile PROFILE.json files (schema "chelaserver-app-profile 1", written by scripts/app-texts.py) are uploaded
 as prefix-profile-<sha256>.json and listed under the top-level "profiles" array for the same engines, allowing app
 compatibility updates and epoch transitions without a new engine release.
 
@@ -42,18 +42,18 @@ from functools import cache
 from pathlib import Path
 from typing import NoReturn
 
-SERVICE = os.environ.get("INFERSSD_PUBLISH_SERVICE", "https://appapi.wici.ai/versioning/inferssd")
+SERVICE = os.environ.get("CHELASERVER_PUBLISH_SERVICE", "https://appapi.wici.ai/versioning/inferssd")
 LIST = "prefix-cache.json"
-SCHEMA = "inferssd-prefix-cache 1"
-PROFILE_SCHEMA = "inferssd-app-profile 1"
+SCHEMA = "chelaserver-prefix-cache 1"
+PROFILE_SCHEMA = "chelaserver-app-profile 1"
 # The CDN in front of the service refuses Python's default User-Agent.
-AGENT = "inferssd-publish"
-# a cached prompt file: "LPCF", version 1, the fingerprint, the tokens (tools/server/inferssd/prompt-cache.cpp)
+AGENT = "chelaserver-publish"
+# a cached prompt file: "LPCF", version 1, the fingerprint, the tokens (tools/server/chelaserver/prompt-cache.cpp)
 MAGIC, VERSION = 0x4643504C, 1
 FINGERPRINT = "prefix-cache 1|"
 BASE_PROVENANCE = "|adapter-cache=1"
 KEEP_APP_VERSIONS = 2
-LEGACY_REGISTRY = "engine/tools/server/inferssd/prompt-cache-legacy.inc"
+LEGACY_REGISTRY = "engine/tools/server/chelaserver/prompt-cache-legacy.inc"
 
 
 def call(method: str, url: str, body: bytes | None = None, headers: dict[str, str] | None = None,

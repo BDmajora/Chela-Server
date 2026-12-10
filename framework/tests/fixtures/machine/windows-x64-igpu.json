@@ -1105,8 +1105,8 @@
       "kernel": "10.0.26200.9711",
       "os_release": "Windows 11 Home 25H2 (build 26200)",
       "probe_versions": {
-        "cpu": "inferssd-cpuprobe/1",
-        "ssd": "inferssd-ssdprobe/1"
+        "cpu": "chelaserver-cpuprobe/1",
+        "ssd": "chelaserver-ssdprobe/1"
       }
     }
   },
@@ -1129,20 +1129,20 @@
     "total_bytes": 33873752064,
     "unified": false
   },
-  "schema": "inferssd-machine/1",
+  "schema": "chelaserver-machine/1",
   "sections": {
     "compute": {
       "detail": "",
       "duration_s": 54.137,
       "measured_utc": "2026-11-01T00:00:00Z",
-      "method": "inferssd-cpuprobe/1 ggml_mul_mat, threads 1,4,8; one token pinned to each cluster and to every CPU",
+      "method": "chelaserver-cpuprobe/1 ggml_mul_mat, threads 1,4,8; one token pinned to each cluster and to every CPU",
       "status": "ok"
     },
     "cpu": {
       "detail": "",
       "duration_s": 0.0,
       "measured_utc": "2026-11-01T00:00:00Z",
-      "method": "Win32 topology; ISA from inferssd-cpuprobe/1",
+      "method": "Win32 topology; ISA from chelaserver-cpuprobe/1",
       "status": "ok"
     },
     "gpus": {
@@ -1156,14 +1156,14 @@
       "detail": "",
       "duration_s": 54.137,
       "measured_utc": "2026-11-01T00:00:00Z",
-      "method": "Win32 memory size; DRAM read from inferssd-cpuprobe/1",
+      "method": "Win32 memory size; DRAM read from chelaserver-cpuprobe/1",
       "status": "ok"
     },
     "storage:windows:nvme:SAMSUNG MZAL8512HFLU-00BL2:c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4": {
       "detail": "",
       "duration_s": 23.878,
       "measured_utc": "2026-11-01T00:00:00Z",
-      "method": "inferssd-ssdprobe/1 read-only random extents in 4 existing files, ioring reader",
+      "method": "chelaserver-ssdprobe/1 read-only random extents in 4 existing files, ioring reader",
       "status": "ok"
     }
   },

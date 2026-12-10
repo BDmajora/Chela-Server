@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Which of a run's memory samples are written: all of the load, then few unless memory moves."""
 
-from inferssd.platform.worker import (
+from chelaserver.platform.worker import (
     SAMPLES_DENSE_SECONDS,
     SAMPLES_SPARSE_SECONDS,
     keep_sample,

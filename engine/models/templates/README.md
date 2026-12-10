@@ -1,6 +1,6 @@
 # Chat templates
 
-Most templates here come with llama.cpp. The ones InferSSD adds are copies of a model's published template and
+Most templates here come with llama.cpp. The ones Chela Server adds are copies of a model's published template and
 keep that model's license. Each is listed below with its source and revision; add a row when adding one.
 
 | File | Source | Revision | License |

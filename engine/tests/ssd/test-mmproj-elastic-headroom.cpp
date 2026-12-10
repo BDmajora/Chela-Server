@@ -386,7 +386,7 @@ int main() {
     ggml_backend_register(&mock.reg);
     set_env_var("MTMD_BACKEND_DEVICE", "MockClip0");
 
-    temp_dir_guard tmp{ fs::temp_directory_path() / "inferssd-test-mmproj-elastic-headroom" };
+    temp_dir_guard tmp{ fs::temp_directory_path() / "chelaserver-test-mmproj-elastic-headroom" };
     std::error_code ec;
     fs::remove_all(tmp.path, ec);
     require(fs::create_directories(tmp.path, ec), "failed to create temp directory");

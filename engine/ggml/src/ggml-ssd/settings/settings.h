@@ -85,7 +85,7 @@ std::string                       cli_option(const std::string & key);
                                                const std::string &           literal,
                                                std::vector<override_value> & overrides) noexcept;
 // Empty file_text and source together mean no settings file. A supplied file must start with
-// 'inferssd-settings 1'. Unknown keys, duplicate file keys and invalid dependencies fail. The platform is
+// 'chelaserver-settings 1'. Unknown keys, duplicate file keys and invalid dependencies fail. The platform is
 // "linux", "darwin" or "windows".
 [[nodiscard]] result<snapshot>    parse(const std::string &                 file_text,
                                         const std::string &                 source,

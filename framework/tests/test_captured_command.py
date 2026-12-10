@@ -11,14 +11,14 @@ from pathlib import Path
 
 import pytest
 
-import inferssd
-from inferssd.app import command as app_command
-from inferssd.launch.live import NativeHost
-from inferssd.machine.identity import NativeHost as IdentityHost
-from inferssd.machine.probes import run_process
-from inferssd.platform import resources, worker
-from inferssd.platform.captured_command import run_captured
-from inferssd.platform.policy import Policy
+import chelaserver
+from chelaserver.app import command as app_command
+from chelaserver.launch.live import NativeHost
+from chelaserver.machine.identity import NativeHost as IdentityHost
+from chelaserver.machine.probes import run_process
+from chelaserver.platform import resources, worker
+from chelaserver.platform.captured_command import run_captured
+from chelaserver.platform.policy import Policy
 
 # As macOS does: vm.swapusage uses the decimal separator of LC_ALL, LC_NUMERIC or LANG.
 SYSCTL = """#!/bin/sh
@@ -112,8 +112,8 @@ def test_physical_memory_reads_sysctl_through_the_runner(
 def test_run_captured_keeps_the_rest_of_the_environment(
     german: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("INFERSSD_TEST_VALUE", "kept")
-    report = [sys.executable, "-c", "import os; print(os.environ['INFERSSD_TEST_VALUE'])"]
+    monkeypatch.setenv("CHELASERVER_TEST_VALUE", "kept")
+    report = [sys.executable, "-c", "import os; print(os.environ['CHELASERVER_TEST_VALUE'])"]
     assert run_captured(report, timeout=10).stdout.strip() == "kept"
 
 
@@ -143,7 +143,7 @@ def captures_output(call: ast.Call) -> bool:
 
 
 def test_every_captured_command_goes_through_the_runner() -> None:
-    package = Path(inferssd.__file__).parent
+    package = Path(chelaserver.__file__).parent
     capturing = {
         path.relative_to(package).as_posix()
         for path in package.rglob("*.py")

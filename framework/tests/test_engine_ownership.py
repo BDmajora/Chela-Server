@@ -12,9 +12,9 @@ from types import SimpleNamespace
 import pytest
 from test_engine_runtime import policy, resolution
 
-from inferssd.engine import owned
-from inferssd.platform import worker
-from inferssd.platform.run_directory import reserve
+from chelaserver.engine import owned
+from chelaserver.platform import worker
+from chelaserver.platform.run_directory import reserve
 
 if sys.platform != "win32":
     import fcntl
@@ -80,7 +80,7 @@ def test_owned_metadata_after_lock_and_stable_module(tmp_path, monkeypatch):
     value, guardian, calls, ends = launch_mock(tmp_path, monkeypatch)
     try:
         args, kw = calls[0]
-        assert args[1:4] == ["-I", "-m", "inferssd.platform.worker"]
+        assert args[1:4] == ["-I", "-m", "chelaserver.platform.worker"]
         assert kw["pass_fds"] == (102, value._lock)
         assert "GGML_TEST" not in kw["env"]
         assert "private-value" not in (value.directory / "runtime.json").read_text()
@@ -215,7 +215,7 @@ def test_guardian_entry_literal_under_main_and_disconnect_port(tmp_path, monkeyp
     monkeypatch.setattr(worker, "guard_worker", guard)
     args = argparse.Namespace(controller_fd=6, lock_fd=7, spec=str(out / "runtime.json"))
     assert worker.run_guardian(args, {"directory": str(out), "scope": [], "unit": None}, p) == 0
-    assert captured["argv"][1:4] == ["-I", "-m", "inferssd.platform.worker"]
+    assert captured["argv"][1:4] == ["-I", "-m", "chelaserver.platform.worker"]
     assert captured["closed"] == 7 and connection.closed
 
 
@@ -267,7 +267,7 @@ def test_worker_cleanup_receipt_precedes_lease_release(tmp_path, monkeypatch, re
         events.append("spawn")
         assert kw["pass_fds"] == (88,)
         assert kw["env"]["GGML_TEST"] == "yes"
-        assert "INFERSSD_INTERNAL_SERVER_ENV" not in kw["env"]
+        assert "CHELASERVER_INTERNAL_SERVER_ENV" not in kw["env"]
         if reason == "spawn":
             raise OSError("spawn failed")
         return child
@@ -284,7 +284,7 @@ def test_worker_cleanup_receipt_precedes_lease_release(tmp_path, monkeypatch, re
     monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
     monkeypatch.setattr(worker.time, "sleep", lambda _: None)
     monkeypatch.setenv(
-        "INFERSSD_INTERNAL_SERVER_ENV", "[]" if reason == "environment" else '{"GGML_TEST":"yes"}'
+        "CHELASERVER_INTERNAL_SERVER_ENV", "[]" if reason == "environment" else '{"GGML_TEST":"yes"}'
     )
     args = argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2)
     result = worker.run_worker(args, {"directory": str(out), "argv": ["/fixture/server"]}, p)
@@ -322,7 +322,7 @@ def test_worker_stop_before_spawn_proves_empty_without_signalling(tmp_path, monk
     monkeypatch.setattr(worker, "Resources", Resources)
     monkeypatch.setattr(worker, "stop_owned", lambda *_: pytest.fail("no owned child"))
     monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
-    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+    monkeypatch.setenv("CHELASERVER_INTERNAL_SERVER_ENV", "{}")
     assert (
         worker.run_worker(
             argparse.Namespace(socket="x", lock_dev=1, lock_ino=2),
@@ -389,7 +389,7 @@ def test_worker_waits_for_group_proof_before_releasing(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "stop_owned", stop)
     monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
     monkeypatch.setattr(worker.time, "sleep", sleep)
-    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+    monkeypatch.setenv("CHELASERVER_INTERNAL_SERVER_ENV", "{}")
     assert (
         worker.run_worker(
             argparse.Namespace(socket="x", lock_dev=1, lock_ino=2),
@@ -491,7 +491,7 @@ def test_command_mode_checks_natural_exit_and_descendants(
         "stop_owned",
         lambda *a: {"group_gone": True, "forced_kill": force, "orphaned_descendants": orphan},
     )
-    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+    monkeypatch.setenv("CHELASERVER_INTERNAL_SERVER_ENV", "{}")
     result = worker.run_worker(
         argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2),
         {"directory": str(out), "argv": ["fixture"], "command_mode": True},
@@ -500,7 +500,7 @@ def test_command_mode_checks_natural_exit_and_descendants(
     assert result == expected
 
 
-@pytest.mark.parametrize("unit", [None, "inferssd-x.scope"])
+@pytest.mark.parametrize("unit", [None, "chelaserver-x.scope"])
 def test_a_container_worker_proves_cleanup_by_the_server_group(tmp_path, monkeypatch, unit):
     # A container's cgroup also holds the processes that started the launch: its first process,
     # the controller, the guardian. Only a scope of the launch's own must be left to the worker.
@@ -550,7 +550,7 @@ def test_a_container_worker_proves_cleanup_by_the_server_group(tmp_path, monkeyp
     monkeypatch.setattr(worker, "scope_pids", lambda _: {1, 7, os.getpid()})
     monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
     monkeypatch.setattr(worker.time, "sleep", sleep)
-    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+    monkeypatch.setenv("CHELASERVER_INTERNAL_SERVER_ENV", "{}")
     arguments = argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2)
     specification = {"directory": str(out), "argv": ["fixture"], "command_mode": True, "unit": unit}
     if unit is not None:
@@ -643,7 +643,7 @@ def test_worker_records_stop_reason_in_ownership_receipt(
     monkeypatch.setattr(worker, "stop_owned", stop)
     monkeypatch.setattr(worker.signal, "signal", lambda num, fn: registered.setdefault(num, fn))
     monkeypatch.setattr(worker.time, "sleep", lambda _: None)
-    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+    monkeypatch.setenv("CHELASERVER_INTERNAL_SERVER_ENV", "{}")
     args = argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2)
     worker.run_worker(args, {"directory": str(out), "argv": ["/fixture/server"]}, p)
     receipt = json.loads((out / "ownership.json").read_text(encoding="utf-8"))
@@ -656,8 +656,8 @@ def test_worker_records_stop_reason_in_ownership_receipt(
 def test_controller_exit_trace_records_pre_touch_stop_state_and_archive(tmp_path):
     from pathlib import Path
 
-    from inferssd.engine.core import NativeEffects
-    from inferssd.platform.run_directory import RESERVED
+    from chelaserver.engine.core import NativeEffects
+    from chelaserver.platform.run_directory import RESERVED
 
     assert "controller-exit.jsonl" in RESERVED
     out = tmp_path / "run"
@@ -709,7 +709,7 @@ def test_controller_exit_trace_records_pre_touch_stop_state_and_archive(tmp_path
 def test_run_native_records_controller_finally_and_stop_done(tmp_path, monkeypatch):
     from pathlib import Path
 
-    from inferssd.engine import command as engine_command
+    from chelaserver.engine import command as engine_command
 
     out = tmp_path / "run"
     out.mkdir()

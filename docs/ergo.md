@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Amazon Ergo
 
-InferSSD's bundled engine reads `ergo` GGUF text weights and supports ungated `relu_sqr` routed experts (with per-expert post-MLP RMS normalization) in the grouped SSD expert executor. The architecture and converter definitions are backported from [llama.cpp PR #33485](https://github.com/ggml-org/llama.cpp/pull/33485) (revision `c2f3eee984da93dd421d02f392d3fe8f987e48c7`).
+Chela Server's bundled engine reads `ergo` GGUF text weights and supports ungated `relu_sqr` routed experts (with per-expert post-MLP RMS normalization) in the grouped SSD expert executor. The architecture and converter definitions are backported from [llama.cpp PR #33485](https://github.com/ggml-org/llama.cpp/pull/33485) (revision `c2f3eee984da93dd421d02f392d3fe8f987e48c7`).
 
 Native conversion emits the GGUF tensor names from merged upstream commit `9b4a75c47316f83f3d14ab8ac1189d9f459b7c26`. The loader also accepts the earlier `blk.%d.ffn_post_norm_shexp` shared-expert normalization tensor name used by pre-merge conversions.
 
@@ -11,7 +11,7 @@ Native conversion emits the GGUF tensor names from merged upstream commit `9b4a7
 
 Amazon publishes the original checkpoint as 65 Hugging Face safetensors shards with MXFP4 routed experts and BF16 weights (~626 GB of source tensor data; plan for ~1.25 TB if source shards and converted GGUFs share one disk). [Amazon Ergo checkpoint](https://huggingface.co/Amazon-FMR/Ergo)
 
-From the InferSSD checkout, install the converter dependencies in a Python virtual environment:
+From the Chela Server checkout, install the converter dependencies in a Python virtual environment:
 
 ```sh
 python -m pip install -r engine/requirements/requirements-convert_hf_to_gguf.txt

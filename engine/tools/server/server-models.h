@@ -6,6 +6,7 @@
 #include "server-http.h"
 
 #include <mutex>
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -90,6 +91,13 @@ private:
         std::thread th;
         server_model_meta meta;
         FILE * stdin_file = nullptr;
+        // which process this is: a managing thread that outlives its instance must not change its successor
+        uint64_t generation = 0;
+        std::shared_ptr<std::atomic<bool>> finished = nullptr; // set by the managing thread once it no longer needs the lock
+    };
+    struct retired_t {
+        std::thread th;
+        std::shared_ptr<std::atomic<bool>> finished;
     };
 
     std::mutex mutex;
@@ -99,6 +107,11 @@ private:
     // for stopping models
     std::condition_variable cv_stop;
     std::set<std::string> stopping_models;
+    // instances (by generation) that refused a connection while said to be running
+    std::set<uint64_t> unreachable;
+    uint64_t next_generation = 1;
+    // managing threads of replaced instances, joined once finished and never while the lock is held by them
+    std::vector<retired_t> retired;
 
     common_preset_context ctx_preset;
 
@@ -135,8 +148,12 @@ public:
     void unload(const std::string & name);
     void unload_all();
 
-    // update the status of a model instance (thread-safe)
-    void update_status(const std::string & name, server_model_status status, int exit_code);
+    // update the status of a model instance (thread-safe); ignored when that instance has been replaced
+    void update_status(const std::string & name, uint64_t generation, server_model_status status, int exit_code);
+
+    // a proxied request could not connect to the instance on that port: it is marked unloaded at once,
+    // and whatever is left of its process is stopped (thread-safe)
+    void report_unreachable(const std::string & name, int port);
 
     // wait until the model instance is fully loaded (thread-safe)
     // return when the model no longer in "loading" state
@@ -205,7 +222,9 @@ public:
                       const std::map<std::string, uploaded_file> & files,
                       const std::function<bool()> should_stop,
                       int32_t timeout_read,
-                      int32_t timeout_write
+                      int32_t timeout_write,
+                      const std::function<void()> & on_unreachable = nullptr,
+                      int child_pid = 0 // the destination's process, when it is a child of this one
                       );
     ~server_http_proxy() {
         if (cleanup) {
@@ -219,5 +238,6 @@ private:
         int status = 0;
         std::string data;
         std::string content_type;
+        bool unreachable = false; // the destination refused the connection
     };
 };

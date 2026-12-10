@@ -22,10 +22,10 @@ from test_machine_identity import (
     write,
 )
 
-from inferssd.contracts import ContractError
-from inferssd.engine import model as engine_model
-from inferssd.machine.identity import Command
-from inferssd.strategy.inputs import (
+from chelaserver.contracts import ContractError
+from chelaserver.engine import model as engine_model
+from chelaserver.machine.identity import Command
+from chelaserver.strategy.inputs import (
     GPUState,
     Role,
     RuntimeFacts,
@@ -50,7 +50,7 @@ ENGINE_FIXTURE = ROOT / "engine/tests/ssd/fixtures/model-facts.json"
 
 
 def engine_facts(tensors, kv, *, path="/models/model.gguf", alignment=PAGE, data=PAGE):
-    """The engine's facts (inferssd-server --ssd-model-facts) of a one-file model with metadata KV
+    """The engine's facts (chelaserver --ssd-model-facts) of a one-file model with metadata KV
     and TENSORS (name, shape, type) back to back from byte DATA, each at a multiple of ALIGNMENT.
 
     The routed experts are laid out as the engine lays them out: one format per distinct
@@ -141,7 +141,7 @@ def recorded_facts(tensors, kv, **options):
 
 
 class EngineHost:
-    """A launch host whose engine prints FACTS for any model (inferssd-server --ssd-model-facts)."""
+    """A launch host whose engine prints FACTS for any model (chelaserver --ssd-model-facts)."""
 
     def __init__(self, facts):
         self.facts, self.asked = facts, []
@@ -528,7 +528,7 @@ def test_linux_runtime_reads_rocm_gpus_through_amdkfd(tmp_path):
     # amdkfd lists the processes that use a GPU, with their memory on each GPU they opened; an
     # entry outlives its process for a moment, and then counts for nothing.
     write(tmp_path, "/sys/class/kfd/kfd/proc/4242/vram_64106", "1048576\n")
-    write(tmp_path, "/proc/4242/stat", "4242 (inferssd-server) S\n")
+    write(tmp_path, "/proc/4242/stat", "4242 (chelaserver) S\n")
     write(tmp_path, "/sys/class/kfd/kfd/proc/4343/vram_64106", "1048576\n")
     # Without the ROCm runtime the GPUs run on Vulkan, which has no VRAM tier.
     assert read_runtime(host=RuntimeHost(tmp_path, affinity=(0,), commands=commands)).gpus == ()

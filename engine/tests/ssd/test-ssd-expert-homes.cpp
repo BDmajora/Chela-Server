@@ -220,7 +220,7 @@ struct temp_weights_file {
     std::vector<size_t> offsets;
 
     temp_weights_file(const std::string & tag, const std::vector<ggml_tensor *> & tensors) {
-        path = std::filesystem::temp_directory_path() / ("inferssd-expert-homes-" + tag + ".bin");
+        path = std::filesystem::temp_directory_path() / ("chelaserver-expert-homes-" + tag + ".bin");
         std::FILE * f = std::fopen(path.string().c_str(), "wb");
         require(f != nullptr, "failed to create temp weights file");
         // Deliberately start at a non-4K-aligned offset (32 bytes, like GGUF) to test unaligned direct I/O spans.

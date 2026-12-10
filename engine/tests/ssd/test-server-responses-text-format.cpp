@@ -2,7 +2,7 @@
 // The structured output a Responses request asks for in text.format constrains the reply, as response_format does on
 // Chat Completions. The ChatGPT desktop app titles a conversation with such a request: a JSON object of a title and a
 // description, with the app's tools offered and tool_choice "auto" (its exec declares the app's tools, which the server
-// offers in exec's place, inferssd/code-mode.h). Runs the server's request steps on a trimmed copy of that request
+// offers in exec's place, chelaserver/code-mode.h). Runs the server's request steps on a trimmed copy of that request
 // with the repository's Gemma 4 and Qwen3.6 templates, and matches replies against the grammar the server samples
 // with; no model is loaded.
 #include "server-chat.h"

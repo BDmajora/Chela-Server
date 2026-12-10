@@ -1,6 +1,6 @@
 #pragma once
 
-#include "inferssd/prompt-cache.h"
+#include "chelaserver/prompt-cache.h"
 
 #include <chrono>
 #include <cstdio>

@@ -1,6 +1,6 @@
 # Engine deployment resources
 
-`inferssd serve` and `cli` use the engine the installer set up. The installed
+`chela-server serve` and `cli` use the engine the installer set up. The installed
 framework does not discover a source checkout: pass `--resources` to use a
 deployment descriptor, for example one generated from a source build.
 
@@ -8,8 +8,8 @@ A descriptor is ordinary JSON. Relative paths resolve against its own directory:
 
 ```json
 {
-  "schema": "inferssd-engine 1",
-  "binary": "bin/inferssd-server",
+  "schema": "chelaserver-engine 1",
+  "binary": "bin/chelaserver",
   "revision": "the-deployed-source-revision",
   "version": "261119.301",
   "tag": null,
@@ -22,7 +22,7 @@ A descriptor is ordinary JSON. Relative paths resolve against its own directory:
   },
   "probes": {},
   "capabilities": {
-    "settings": "inferssd-settings 1",
+    "settings": "chelaserver-settings 1",
     "telemetry": 1,
     "platform": "linux",
     "gpu_backends": ["CUDA"]
@@ -34,7 +34,7 @@ A descriptor is ordinary JSON. Relative paths resolve against its own directory:
 from: the commit, the branch's commit count up to it, the commit's day (UTC) and
 the branch. `scripts/engine-resources.py` reads them from the checkout's Git
 metadata, so a local build and the installer's build record them the same way;
-`inferssd --version --json` reports them, with the build's `label`,
+`chela-server --version --json` reports them, with the build's `label`,
 `<yymmdd>.<build>.<commit>`. A shallow clone counts only the commits it
 has, so the installer clones with `--filter=blob:none`; a source archive has no
 Git metadata, and the four are `"unknown"` and `null`. The WiCi AI desktop app
@@ -42,17 +42,17 @@ decides on its own, by `build`, whether an engine is one it works with; the
 engine does not know the app.
 
 `version` is `<yymmdd>.<build>`, the commit's day and the build number:
-`261119.301`. `inferssd --version` prints it with the commit,
-`inferssd 261119.301 (61a66d5)`. `tag` says the build is a release: a release's
+`261119.301`. `chela-server --version` prints it with the commit,
+`chelaserver 261119.301 (61a66d5)`. `tag` says the build is a release: a release's
 tag is its version, so a build of a released commit has the tag `261119.301`;
 the Release workflow, which creates the tag once the packages are published,
-passes it to the packages it builds in `INFERSSD_RELEASE_TAG`. Any other build
-has no tag. Without Git metadata, both are `null` and `inferssd --version`
+passes it to the packages it builds in `CHELASERVER_RELEASE_TAG`. Any other build
+has no tag. Without Git metadata, both are `null` and `chela-server --version`
 reports the framework's own version.
 
 Use `darwin` for an Apple Silicon deployment and `windows` for a Windows one.
 `gpu_backends` lists the GPU backends the engine was built with, of `CUDA`,
-`Metal` and `Vulkan`; an empty list is a CPU-only build, and `inferssd --version --json`
+`Metal` and `Vulkan`; an empty list is a CPU-only build, and `chela-server --version --json`
 reports the list under `capabilities`. The launch takes the CUDA
 expert tier's settings only from an engine that has `CUDA`. Without the field,
 the launch reads the backends from the `CMakeCache.txt` of the build holding the
@@ -80,4 +80,4 @@ source files or requiring a separate GGUF Python installation.
 `--resources /deployment/engine.json` works from any current directory; see the
 [settings](configuration.md) for what a launch can be given. The optional `probes`
 map names `io`, `memory`, `ssd` and `cpu` executable resources, which
-`inferssd profile` and the first launch run to measure the machine.
+`chela-server profile` and the first launch run to measure the machine.

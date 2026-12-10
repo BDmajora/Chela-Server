@@ -5,24 +5,24 @@ package of `main` rather than building from source, so the Mac needs no develope
 Xcode or Command Line Tools, Git, Python, CMake or compiler.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wici-ai/inferssd/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/BDmajora/Chela-Server/main/scripts/install.sh | sh
 ```
 
-`INFERSSD_FROM_SOURCE=1` or a branch or tag in `INFERSSD_REF` builds from source instead, and
+`CHELASERVER_FROM_SOURCE=1` or a branch or tag in `CHELASERVER_REF` builds from source instead, and
 an installer from a release builds that release from source, as before. So does the installer on
 `main` while no package is published, when the package list answers 404.
 
 ## What it is
 
-One archive, `inferssd-<version>-macos-arm64.tar.gz`, about 30 MB, 80 MB unpacked, named by the
-build's [version](engine-resources.md), `<yymmdd>.<build>` (`inferssd-261119.301-macos-arm64`). A
+One archive, `chelaserver-<version>-macos-arm64.tar.gz`, about 30 MB, 80 MB unpacked, named by the
+build's [version](engine-resources.md), `<yymmdd>.<build>` (`chelaserver-261119.301-macos-arm64`). A
 package built outside a release, by hand, is never published:
 
 ```text
-inferssd-<version>-macos-arm64/
-  bin/inferssd               the command, on the package's own Python
-  bin/inferssd-server        the engine, its libraries beside it
-  bin/inferssd-cpuprobe, bin/inferssd-ssdprobe
+chelaserver-<version>-macos-arm64/
+  bin/chela-server               the command, on the package's own Python
+  bin/chelaserver        the engine, its libraries beside it
+  bin/chelaserver-cpuprobe, bin/chelaserver-ssdprobe
   python/                    CPython 3.12 with the framework and Hugging Face support
   templates/                 the models' chat templates
   engine-resources.json      the engine descriptor, with paths relative to it
@@ -38,14 +38,14 @@ differ by format, one way or the other. The Python packages are pinned by hash i
 `scripts/package-macos-requirements.txt`.
 
 `activate` does what the installer's last step does for a source build: it points
-`$INFERSSD_HOME/current` at the package and writes the `inferssd` command into
-`$INFERSSD_BIN_DIR`. The installer keeps the installation it replaces and removes older ones.
+`$CHELASERVER_HOME/current` at the package and writes the `chela-server` command into
+`$CHELASERVER_BIN_DIR`. The installer keeps the installation it replaces and removes older ones.
 
 ## How it is made
 
 ```sh
 scripts/package-macos.sh dist          # on an Apple silicon Mac with Xcode, CMake and Ninja
-scripts/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
+scripts/check-package-macos.sh dist/chelaserver-*-macos-arm64.tar.gz
 ```
 
 The first needs a clone with `main`'s history, since the build number is its commit count. It
@@ -85,7 +85,7 @@ a change to how the package is built. Pull requests and merges to `main` build n
 produces the `package-macos` Actions artifact.
 
 Each release's installers pin their package lists to that same GitHub release. The installer
-from `main` follows the latest package list; explicit `INFERSSD_REF` or `INFERSSD_FROM_SOURCE`
+from `main` follows the latest package list; explicit `CHELASERVER_REF` or `CHELASERVER_FROM_SOURCE`
 requests a source build.
 
 **Package macOS** also runs by hand on any branch, building and checking without publishing; run
@@ -100,12 +100,12 @@ publishes the same files, and the service skips the ones it holds.
 ## The package list
 
 The installer reads `https://appapi.wici.ai/versioning/inferssd/config/latest-macos.json`
-(`INFERSSD_PACKAGES` names another), with `plutil`, as macOS has it:
+(`CHELASERVER_PACKAGES` names another), with `plutil`, as macOS has it:
 
 ```json
 {
-  "schema": "inferssd-package 1",
-  "name": "inferssd-261119.301-macos-arm64",
+  "schema": "chelaserver-package 1",
+  "name": "chelaserver-261119.301-macos-arm64",
   "version": "261119.301",
   "tag": "261119.301",
   "build": 301,
@@ -115,7 +115,7 @@ The installer reads `https://appapi.wici.ai/versioning/inferssd/config/latest-ma
   "label": "261119.301.61a66d5",
   "platform": "darwin-arm64",
   "minimum_macos": "15.0",
-  "file": "inferssd-261119.301-macos-arm64.tar.gz",
+  "file": "chelaserver-261119.301-macos-arm64.tar.gz",
   "size": 27751636,
   "sha256": "…",
   "url": "https://cdn.wici.ai/apps/inferssd/inferssd-261119.301-macos-arm64.tar.gz"

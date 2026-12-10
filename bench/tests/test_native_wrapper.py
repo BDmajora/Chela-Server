@@ -124,7 +124,7 @@ def test_same_inherited_lock_stays_held_through_child(tmp_path):
     path = tmp_path / "device.lock"
     with path.open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fd = common.inherited_lock({"INFERSSD_LOCK_FD": str(lock.fileno())})
+        fd = common.inherited_lock({"CHELASERVER_LOCK_FD": str(lock.fileno())})
         process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"],
                                    pass_fds=(fd,), start_new_session=True)
         try:
@@ -239,10 +239,10 @@ s.server_close()
 
 
 def arm_environment(out, profile, fd, tier="512", timeout="5"):
-    return {"INFERSSD_RUN_DIR": str(out), "INFERSSD_RESULT_PATH": str(out / "result.json"),
-            "INFERSSD_WRAPPER_RECEIPT": str(out / "wrapper.json"), "INFERSSD_TIER": tier,
-            "INFERSSD_REQUEST_TIMEOUT": timeout, "INFERSSD_DEVICE": "mock", "INFERSSD_MODEL": "mock",
-            "INFERSSD_REVISION": profile["revision"], "INFERSSD_OUTPUT_TOKENS": "256", "INFERSSD_LOCK_FD": str(fd)}
+    return {"CHELASERVER_RUN_DIR": str(out), "CHELASERVER_RESULT_PATH": str(out / "result.json"),
+            "CHELASERVER_WRAPPER_RECEIPT": str(out / "wrapper.json"), "CHELASERVER_TIER": tier,
+            "CHELASERVER_REQUEST_TIMEOUT": timeout, "CHELASERVER_DEVICE": "mock", "CHELASERVER_MODEL": "mock",
+            "CHELASERVER_REVISION": profile["revision"], "CHELASERVER_OUTPUT_TOKENS": "256", "CHELASERVER_LOCK_FD": str(fd)}
 
 
 def test_mock_two_tiers_use_fresh_owned_servers_one_completion_each(profile, tmp_path):

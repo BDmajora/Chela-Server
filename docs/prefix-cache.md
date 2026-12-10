@@ -62,9 +62,9 @@ remained in place. A `--swa-full` server restoring a compact sliding-window cach
 against the model's SWA mask and falls back to an eligible checkpoint or full prompt evaluation when required rows
 are absent.
 
-`inferssd serve` passes `<cache directory>/prefix-cache/<model>`, beside the prompt caches
+`chela-server serve` passes `<cache directory>/prefix-cache/<model>`, beside the prompt caches
 (`<cache directory>/prompts/<model>`), `<model>` being the model's first file name without the shard suffix and
-`.gguf`. The cache directory is `~/Library/Caches/inferssd` on macOS and `%LOCALAPPDATA%\inferssd` on Windows.
+`.gguf`. The cache directory is `~/Library/Caches/chelaserver` on macOS and `%LOCALAPPDATA%\chelaserver` on Windows.
 
 ## The list
 
@@ -72,7 +72,7 @@ The published prefix caches are listed at `https://appapi.wici.ai/versioning/inf
 
 ```json
 {
-  "schema": "inferssd-prefix-cache 1",
+  "schema": "chelaserver-prefix-cache 1",
   "files": [
     {
       "engines": ["<40-hex engine commit>", "..."],
@@ -101,16 +101,16 @@ The published prefix caches are listed at `https://appapi.wici.ai/versioning/inf
 }
 ```
 
-- `engines` are the engine commits (`inferssd --version --json`, `revision`) the file is published for.
+- `engines` are the engine commits (`chela-server --version --json`, `revision`) the file is published for.
 - `min_engine_build` / `max_engine_build` (optional positive integers) specify an inclusive range of engine build
   numbers (`<build>` in `<yymmdd>.<build>`) that may use an entry. Newer clients match an entry when either
   `engines` contains the installed `revision` or the installed build falls within `[min_engine_build, max_engine_build]`,
   while older clients continue matching `engines`.
 - `os` is the system the app ran on: an app's prompt names it, in its paths and its tools.
-- `model` is the model's first GGUF file, the one `inferssd serve -m` takes.
+- `model` is the model's first GGUF file, the one `chela-server serve -m` takes.
 - `kind` (optional) names the request kind (`chat`, `title`, `codex-cli`, `code`, `cowork`) so clients can download
   chat caches ahead of auxiliary title caches.
-- `profiles` (optional) lists external app compatibility profiles (`schema: "inferssd-app-profile 1"`) synced beside
+- `profiles` (optional) lists external app compatibility profiles (`schema: "chelaserver-app-profile 1"`) synced beside
   the `.prompt` files in `--prefix-cache DIR`, allowing app compatibility updates and epoch transitions without a new
   engine release. An empty `engines` list applies to all profile-aware engine revisions; otherwise `engines` pins the
   profile to those commits (`--profile-engine`).
@@ -126,7 +126,7 @@ for an engine published within the last hour, it leaves the directory as it is. 
 A prefix cache is made by running the app's request through a server of the published engine with an empty prompt
 cache and `--checkpoint-branch-points`: the server saves the state after the shared prefix. The request is the one the
 app sends on that system with the configuration the desktop app gives it, with the user's identifiers already replaced
-by the server's stand-ins (`tools/server/inferssd/identifiers.h`), so the tokens are the ones every user's server
+by the server's stand-ins (`tools/server/chelaserver/identifiers.h`), so the tokens are the ones every user's server
 renders.
 
 The state carries checkpoints where the prompts of other users or setups are likely to part: where the tools start,
@@ -148,17 +148,17 @@ plugins' too. The ChatGPT desktop app's plugins update on their own, and a plugi
 place of one the app bundles, so they differ from one user to the next.
 
 The stand-ins are those of the system the server runs on, so a server renders another system's requests as that
-system's servers do only when told which system they come from. With `INFERSSD_IDENTIFIERS_OS` set to `macos`,
+system's servers do only when told which system they come from. With `CHELASERVER_IDENTIFIERS_OS` set to `macos`,
 `windows` or `linux`, the server uses that system's stand-ins and spellings for the home directory in `HOME`
 (`USERPROFILE` for `windows`) and, for `macos`, the temporary directory in `TMPDIR`, and that system's text where an
-app version describes a tool differently on each system (`tools/server/inferssd/app-versions.h`): set them to the
+app version describes a tool differently on each system (`tools/server/chelaserver/app-versions.h`): set them to the
 folders the app ran with, and a faster machine of any system makes the prefix caches of all of them. Only the state's
 numbers then differ, as between two backends.
 
 The descriptions of an app's own tools and skills come from the version the published prefix caches were made from,
 matched per tool by name and JSON schema contract digest (`schema_sha256`, computed after stripping description
 strings). `scripts/app-texts.py` extracts each app's tool contracts, descriptions, skill descriptions and canonical
-rendered tool order into an `inferssd-app-profile 1` table (`tools/server/inferssd/app-texts.json` as the built-in
+rendered tool order into an `chelaserver-app-profile 1` table (`tools/server/chelaserver/app-texts.json` as the built-in
 default, or external `profile-*.json` / `prefix-profile-*.json` files synced into `--prefix-cache DIR` and reloaded
 automatically on directory changes). Each app entry sets a `min_version` and an optional `max_version` (unset for
 forward-open compatibility with newer minor updates) plus optional per-tool `max_version` caps. When a request's tool
@@ -212,7 +212,7 @@ A caller can send `X-WiCi-Prefill-Prefix` with the 64-character lowercase SHA-25
 `.prompt` file in `--prefix-cache`. On an ordinary text chat (no media, no active LoRA, `n = 1`),
 `oaicompat_chat_params_parse` records the structural splice boundaries already derived by the request
 converters (`system_context`, `user_context` or `system_only`) and, when user MCP tools were separated
-into text (`inferssd_context_tools`), the matching shown-only reply parser and grammar.
+into text (`chelaserver_context_tools`), the matching shown-only reply parser and grammar.
 
 When the named `.prompt` file is available and restorable within the slot's context, the server pins
 the leading app-owned prefix to a validated checkpoint of that published state while keeping the

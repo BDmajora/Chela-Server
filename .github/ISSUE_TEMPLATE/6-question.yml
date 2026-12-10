@@ -1,12 +1,12 @@
 name: Question
-description: How to install, configure or use InferSSD.
+description: How to install, configure or use Chela Server.
 labels: ["question"]
 body:
   - type: markdown
     attributes:
       value: >-
-        The [README](https://github.com/wici-ai/inferssd/blob/main/README.md) and the
-        [documentation](https://github.com/wici-ai/inferssd/tree/main/docs) may already answer it.
+        The [README](https://github.com/BDmajora/Chela-Server/blob/main/README.md) and the
+        [documentation](https://github.com/BDmajora/Chela-Server/tree/main/docs) may already answer it.
   - type: textarea
     id: question
     attributes:

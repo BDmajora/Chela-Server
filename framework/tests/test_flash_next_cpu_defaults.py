@@ -8,7 +8,7 @@ from test_dense_launch import resolved
 from test_strategy_inputs import Q8_0, moe
 from test_typed_launch import model_file, setup
 
-from inferssd.launch.types import Threads
+from chelaserver.launch.types import Threads
 
 
 def flash(tmp_path, platform, backends=()):

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // The texts in which versions or variants of an agent app differ, rendered as one text
-// (tools/server/inferssd/app-versions.h). The fixtures are trimmed from requests the apps sent; the texts of the apps'
-// versions are those of tools/server/inferssd/app-texts.json.
+// (tools/server/chelaserver/app-versions.h). The fixtures are trimmed from requests the apps sent; the texts of the apps'
+// versions are those of tools/server/chelaserver/app-texts.json.
 
 #include "server-chat.h"
 #include "server-common.h"
-#include "inferssd/app-versions.h"
-#include "inferssd/identifiers.h"
+#include "chelaserver/app-versions.h"
+#include "chelaserver/identifiers.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -902,7 +902,7 @@ static void test_chatgpt_handoff_keeps_the_local_host() {
 // ignore malformed JSON files gracefully.
 static void test_external_profile_directory_hot_reload_and_override() {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "inferssd-test-app-profiles";
+    const fs::path dir = fs::temp_directory_path() / "chelaserver-test-app-profiles";
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
@@ -919,7 +919,7 @@ static void test_external_profile_directory_hot_reload_and_override() {
     // Epoch 1 external profile overrides Codex exec_command description and caps a single tool at 0.175.0, while
     // capping the app at 0.179.999.
     const json e1 = {
-        {"schema", "inferssd-app-profile 1"},
+        {"schema", "chelaserver-app-profile 1"},
         {"profile_id", "test-e1"},
         {"apps", json::array({{
             {"name", "codex"},
@@ -966,7 +966,7 @@ static void test_external_profile_directory_hot_reload_and_override() {
 
     // Add Epoch 2 (min_version 0.180.0, open upper bound): both epochs coexist cleanly.
     const json e2 = {
-        {"schema", "inferssd-app-profile 1"},
+        {"schema", "chelaserver-app-profile 1"},
         {"profile_id", "test-e2"},
         {"apps", json::array({{
             {"name", "codex"},

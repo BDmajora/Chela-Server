@@ -4,7 +4,7 @@
 [Back to documentation](README.md)
 
 The server can record each inference request it served for the host that runs it: the route it came to, who
-sent it, how many tokens it used, how long it took and how it ended. It writes nothing unless `INFERSSD_USAGE_DIR` names a directory. `inferssd serve` and `cli` pass the
+sent it, how many tokens it used, how long it took and how it ended. It writes nothing unless `CHELASERVER_USAGE_DIR` names a directory. `chela-server serve` and `cli` pass the
 variable through to the server unchanged.
 
 ## File
@@ -33,7 +33,7 @@ A reader takes the fields it knows and passes over the rest, so that a later ver
 | `request_id` | Random for each HTTP request; pairs its two records. |
 | `occurred_at` | UTC, to the second, when the request reached its route or when its usage was final. |
 | `route` | On `request_received`: the path the request came to, as the client wrote it, without its query. |
-| `client` | On `request_received`, when the request has an API key: the name in a key `inferssd-<name>`, else the key's first 10 characters. See [Who sent a request](#who-sent-a-request). |
+| `client` | On `request_received`, when the request has an API key: the name in a key `chelaserver-<name>`, else the key's first 10 characters. See [Who sent a request](#who-sent-a-request). |
 | `user_agent` | On `request_received`, when the request has a `User-Agent` header: its printable ASCII, cut to 120 characters. |
 | `input_tokens` | Prompt tokens, as the OpenAI-style `prompt_tokens` reports them: prompt-cache hits included. (Anthropic's `input_tokens` leaves the hits out.) |
 | `output_tokens` | Generated tokens, reasoning included. |
@@ -53,7 +53,7 @@ The server needs no API key, but most tools send one, and a host that points sev
 tell them apart by it. The server reads the key from `Authorization: Bearer` or, without that header, from
 `X-Api-Key`, and writes `client` from it:
 
-- A host that names a tool sets the tool's key to `inferssd-<name>`. `client` is then the name, its printable
+- A host that names a tool sets the tool's key to `chelaserver-<name>`. `client` is then the name, its printable
   ASCII, cut to 64 characters.
 - Any other key may be a secret for another service. `client` is its first 10 characters, which tell one such
   caller from another; the rest is written nowhere, not here and not in the server log.
@@ -93,7 +93,7 @@ Other routes are not counted, among them `/health`, `/models`, `/props`, `/metri
 Each request gets at most one `usage_finalized`, written when all of its work has ended and its response is done:
 
 - Several prompts in one request add up. Several candidates (`n`) share one prompt, so it counts once, and
-  their outputs add up. `inferssd serve` runs one slot, so it refuses `n` above 1, which counts as a failed
+  their outputs add up. `chela-server serve` runs one slot, so it refuses `n` above 1, which counts as a failed
   request with no tokens.
 - A request that fails before it runs, such as one that does not parse, counts 0 and 0.
 - A cancelled request keeps what it used: the prompt once a slot has taken it, and the tokens generated until the

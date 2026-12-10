@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archivePath = (Resolve-Path -LiteralPath $Archive).Path
 $manifest = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($archivePath, '.json')) -Raw | ConvertFrom-Json
-if ($manifest.schema -ne 'inferssd-package 1' -or $manifest.platform -ne 'windows-x64' -or
+if ($manifest.schema -ne 'chelaserver-package 1' -or $manifest.platform -ne 'windows-x64' -or
     $manifest.size -ne (Get-Item -LiteralPath $archivePath).Length -or
     $manifest.sha256 -ne (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash) { throw 'Invalid package manifest or bytes.' }
 $temporary = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
@@ -17,7 +17,7 @@ if ($env:RUNNER_TEMP -and $env:RUNNER_TEMP.TrimEnd('\').Length -lt $temporary.Le
 $work = Join-Path $temporary ('iw-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
 [IO.Directory]::CreateDirectory($work) | Out-Null
 $previousPath = $env:PATH
-$names = 'INFERSSD_HOME', 'INFERSSD_BIN_DIR', 'INFERSSD_PACKAGES', 'INFERSSD_RESOURCES', 'INFERSSD_REF', 'INFERSSD_FROM_SOURCE', 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV'
+$names = 'CHELASERVER_HOME', 'CHELASERVER_BIN_DIR', 'CHELASERVER_PACKAGES', 'CHELASERVER_RESOURCES', 'CHELASERVER_REF', 'CHELASERVER_FROM_SOURCE', 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV'
 $previous = @{}
 foreach ($key in $names) { $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process') }
 try {
@@ -28,8 +28,8 @@ try {
   }
   $env:PATH = "$tools;$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
   foreach ($key in $names) { [Environment]::SetEnvironmentVariable($key, $null, 'Process') }
-  $env:INFERSSD_HOME = Join-Path $work 'user data'
-  $env:INFERSSD_BIN_DIR = Join-Path $work 'user bin'
+  $env:CHELASERVER_HOME = Join-Path $work 'user data'
+  $env:CHELASERVER_BIN_DIR = Join-Path $work 'user bin'
   if ($Phase -in 'Full', 'Relocate') {
     $place = Join-Path $work ('unpacked here ' + [char]0x4F60 + [char]0x597D)
     $sevenZip = $null
@@ -43,8 +43,8 @@ try {
       [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $place)
     }
     $package = Join-Path $place $manifest.name
-    if (!(Test-Path -LiteralPath (Join-Path $package 'bin\inferssd.exe'))) { throw 'Package entry point is missing.' }
-    $env:INFERSSD_RESOURCES = Join-Path $package 'engine-resources.json'
+    if (!(Test-Path -LiteralPath (Join-Path $package 'bin\chela-server.exe'))) { throw 'Package entry point is missing.' }
+    $env:CHELASERVER_RESOURCES = Join-Path $package 'engine-resources.json'
     $python = Join-Path $package 'python\python.exe'
     & $python -I -X utf8 (Join-Path $PSScriptRoot 'check-package-windows.py') $package $work
     if ($LASTEXITCODE -ne 0) { throw 'Relocated package checks failed.' }
@@ -54,11 +54,11 @@ try {
     $listing | Add-Member -Force -NotePropertyName url -NotePropertyValue ([Uri]$archivePath).AbsoluteUri
     $listPath = Join-Path $work 'latest.json'
     [IO.File]::WriteAllText($listPath, ($listing | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
-    $env:INFERSSD_PACKAGES = ([Uri]$listPath).AbsoluteUri
-    [Environment]::SetEnvironmentVariable('INFERSSD_RESOURCES', $null, 'Process')
+    $env:CHELASERVER_PACKAGES = ([Uri]$listPath).AbsoluteUri
+    [Environment]::SetEnvironmentVariable('CHELASERVER_RESOURCES', $null, 'Process')
     & (Join-Path $PSScriptRoot 'install.ps1')
     if ($LASTEXITCODE -ne 0) { throw 'Installing the package failed.' }
-    $installed = Join-Path $env:INFERSSD_HOME 'current\bin\inferssd.exe'
+    $installed = Join-Path $env:CHELASERVER_HOME 'current\bin\chela-server.exe'
     $version = (& $installed --version --json | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0 -or $version.label -ne $manifest.label) { throw 'Installed package version mismatch.' }
     & $installed serve --help | Out-Null

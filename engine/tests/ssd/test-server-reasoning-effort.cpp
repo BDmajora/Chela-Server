@@ -9,7 +9,7 @@
 #include "server-chat.h"
 #include "server-common.h"
 #include "chat.h"
-#include "inferssd/chat-templates.h"
+#include "chelaserver/chat-templates.h"
 
 #include <cstdio>
 #include <fstream>
@@ -202,7 +202,7 @@ static void test_anthropic() {
     require(string_ends_with(always.anthropic_prompt(nullptr, nullptr), "<|assistant|>low<think>"), "no thinking must take the least effort where thinking cannot be off");
 }
 
-// The repository's templates of the models InferSSD runs offer what the mapping assumes.
+// The repository's templates of the models Chela Server runs offer what the mapping assumes.
 static void test_model_templates() {
     for (const char * path : {"models/templates/unsloth-Qwen3.6-35B-A3B.jinja", "models/templates/google-gemma-4-31B-it.jinja"}) {
         const fixture f(read_file(path));
@@ -293,7 +293,7 @@ static void test_qwen4_reasoning_effort_normalization() {
                               "models/templates/muse-spark.jinja"}) {
         const std::string orig = read_file(path);
         std::string copy = orig;
-        require(!inferssd::chat::normalize_qwen4_reasoning_effort(copy) && copy == orig,
+        require(!chelaserver::chat::normalize_qwen4_reasoning_effort(copy) && copy == orig,
                 std::string(path) + " must not be modified by Qwen4 normalization");
     }
     {
@@ -302,15 +302,15 @@ static void test_qwen4_reasoning_effort_normalization() {
         require(pos != std::string::npos, "fixture must contain generation anchor");
         partial.erase(pos);
         const std::string before = partial;
-        require(!inferssd::chat::normalize_qwen4_reasoning_effort(partial) && partial == before,
+        require(!chelaserver::chat::normalize_qwen4_reasoning_effort(partial) && partial == before,
                 "partial Qwen4 anchor match must leave source untouched");
     }
 
     std::string normalized = qwen4_template;
-    require(inferssd::chat::normalize_qwen4_reasoning_effort(normalized),
+    require(chelaserver::chat::normalize_qwen4_reasoning_effort(normalized),
             "Qwen4 template must be normalized");
     const std::string once = normalized;
-    require(!inferssd::chat::normalize_qwen4_reasoning_effort(normalized) && normalized == once,
+    require(!chelaserver::chat::normalize_qwen4_reasoning_effort(normalized) && normalized == once,
             "Qwen4 normalization must be idempotent");
 
     const fixture raw(qwen4_template);

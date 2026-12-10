@@ -29,7 +29,10 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <poll.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <cerrno>
 extern char **environ;
 #endif
 
@@ -566,6 +569,8 @@ void server_models::load(const std::string & name) {
     inst.meta.port      = get_free_port();
     inst.meta.status    = SERVER_MODEL_STATUS_LOADING;
     inst.meta.last_used = ggml_time_ms();
+    inst.generation     = next_generation++;
+    inst.finished       = std::make_shared<std::atomic<bool>>(false);
 
     if (inst.meta.port <= 0) {
         throw std::runtime_error("failed to get a port number");
@@ -603,27 +608,84 @@ void server_models::load(const std::string & name) {
 
     // start a thread to manage the child process
     // captured variables are guaranteed to be destroyed only after the thread is joined
-    inst.th = std::thread([this, name, child_proc = inst.subproc, port = inst.meta.port, stop_timeout = inst.meta.stop_timeout]() {
+    inst.th = std::thread([this, name, child_proc = inst.subproc, port = inst.meta.port, stop_timeout = inst.meta.stop_timeout,
+                           generation = inst.generation, finished = inst.finished]() {
         FILE * stdin_file = subprocess_stdin(child_proc.get());
         FILE * stdout_file = subprocess_stdout(child_proc.get()); // combined stdout/stderr
+        // set once the child is known to be gone: its output is then read only for as long as some is waiting
+        std::atomic<bool> child_gone{false};
+        std::atomic<bool> log_done{false};
 
         std::thread log_thread([&]() {
             // read stdout/stderr and forward to main server log
             // also handle status report from child process
-            if (stdout_file) {
+            auto handle_line = [&](const char * line) {
+                LOG("[%5d] %s", port, line);
+                if (string_starts_with(line, CMD_CHILD_TO_ROUTER_READY)) {
+                    this->update_status(name, generation, SERVER_MODEL_STATUS_LOADED, 0);
+                } else if (string_starts_with(line, CMD_CHILD_TO_ROUTER_SLEEP)) {
+                    this->update_status(name, generation, SERVER_MODEL_STATUS_SLEEPING, 0);
+                }
+            };
+            if (!stdout_file) {
+                SRV_ERR("failed to get stdout/stderr of child process for name=%s\n", name.c_str());
+            } else {
+#if defined(_WIN32)
                 char buffer[4096];
                 while (fgets(buffer, sizeof(buffer), stdout_file) != nullptr) {
-                    LOG("[%5d] %s", port, buffer);
-                    std::string str(buffer);
-                    if (string_starts_with(buffer, CMD_CHILD_TO_ROUTER_READY)) {
-                        this->update_status(name, SERVER_MODEL_STATUS_LOADED, 0);
-                    } else if (string_starts_with(buffer, CMD_CHILD_TO_ROUTER_SLEEP)) {
-                        this->update_status(name, SERVER_MODEL_STATUS_SLEEPING, 0);
+                    handle_line(buffer);
+                }
+#else
+                // Read with a timeout instead of waiting for end of file. A process the child started can keep
+                // the pipe open after the child itself has died (the gdb that ggml forks to print a crash
+                // backtrace is one), and the router would then wait for ever, calling a dead model loaded.
+                const int fd = fileno(stdout_file);
+                std::string pending;
+                char buffer[4096];
+                while (true) {
+                    struct pollfd watch = { fd, POLLIN, 0 };
+                    const int ready = poll(&watch, 1, 500);
+                    if (ready < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (ready == 0) {
+                        if (child_gone.load()) {
+                            break; // nothing more is waiting, and nothing will come from the child
+                        }
+                        continue;
+                    }
+                    const ssize_t n = read(fd, buffer, sizeof(buffer));
+                    if (n < 0) {
+                        if (errno == EINTR || errno == EAGAIN) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (n == 0) {
+                        break; // end of file
+                    }
+                    pending.append(buffer, (size_t) n);
+                    size_t start = 0;
+                    for (size_t newline; (newline = pending.find('\n', start)) != std::string::npos; start = newline + 1) {
+                        handle_line(pending.substr(start, newline - start + 1).c_str());
+                    }
+                    pending.erase(0, start);
+                    if (pending.size() >= sizeof(buffer)) {
+                        handle_line(pending.c_str()); // a very long line, in pieces as fgets gave it
+                        pending.clear();
                     }
                 }
-            } else {
-                SRV_ERR("failed to get stdout/stderr of child process for name=%s\n", name.c_str());
+                if (!pending.empty()) {
+                    handle_line((pending + "\n").c_str());
+                }
+#endif
             }
+            log_done = true;
+            std::lock_guard<std::mutex> lk(this->mutex);
+            this->cv_stop.notify_all();
         });
 
         std::thread stopping_thread([&]() {
@@ -631,16 +693,48 @@ void server_models::load(const std::string & name) {
             auto is_stopping = [this, &name]() {
                 return this->stopping_models.find(name) != this->stopping_models.end();
             };
-            auto should_wake = [&]() {
-                return is_stopping() || !subprocess_alive(child_proc.get());
-            };
+            bool stopping = false, refused = false, alive = true;
             {
                 std::unique_lock<std::mutex> lk(this->mutex);
-                this->cv_stop.wait(lk, should_wake);
+                // A crash is not announced to the router, so the child is looked at every second as well.
+                while (true) {
+                    stopping = is_stopping();
+                    refused  = this->unreachable.count(generation) > 0;
+                    alive    = subprocess_alive(child_proc.get()) != 0;
+                    if (stopping || refused || !alive || log_done.load()) {
+                        break;
+                    }
+                    this->cv_stop.wait_for(lk, std::chrono::seconds(1));
+                }
+                this->unreachable.erase(generation);
+                if (!stopping && (refused || !alive)) {
+                    // Requests stop going to it now, rather than once its output pipe closes.
+                    auto it = this->mapping.find(name);
+                    if (it != this->mapping.end() && it->second.generation == generation && it->second.meta.is_running()) {
+                        const int code = alive ? EXIT_FAILURE : child_proc->return_status;
+                        it->second.meta.status    = SERVER_MODEL_STATUS_UNLOADED;
+                        it->second.meta.exit_code = code != 0 ? code : EXIT_FAILURE;
+                        this->cv.notify_all();
+                    }
+                }
             }
-            // child may have already exited (e.g. crashed) — skip shutdown sequence
-            if (!subprocess_alive(child_proc.get())) {
+            if (!alive) {
+                if (!stopping) {
+                    SRV_WRN("model instance name=%s on port %d exited unexpectedly with status %d; "
+                            "it will be loaded again on its next request\n", name.c_str(), port, child_proc->return_status);
+                }
+                child_gone = true;
                 return;
+            }
+            if (refused && !stopping) {
+                SRV_WRN("model instance name=%s on port %d is running but refuses connections; stopping it, "
+                        "and it will be loaded again on its next request\n", name.c_str(), port);
+                subprocess_terminate(child_proc.get());
+                child_gone = true;
+                return;
+            }
+            if (!stopping) {
+                return; // its output ended while it still runs: the managing thread waits for it to exit
             }
             SRV_INF("stopping model instance name=%s\n", name.c_str());
             // send interrupt to child process
@@ -658,6 +752,7 @@ void server_models::load(const std::string & name) {
                     // timeout, force kill
                     SRV_WRN("force-killing model instance name=%s after %d seconds timeout\n", name.c_str(), stop_timeout);
                     subprocess_terminate(child_proc.get());
+                    child_gone = true;
                     return;
                 }
                 this->cv_stop.wait_for(lk, std::chrono::seconds(1));
@@ -673,7 +768,12 @@ void server_models::load(const std::string & name) {
         // stop the timeout monitoring thread
         {
             std::lock_guard<std::mutex> lk(this->mutex);
-            stopping_models.erase(name);
+            // a stop asked of the instance that replaced this one is not this thread's to clear
+            auto it = this->mapping.find(name);
+            if (it == this->mapping.end() || it->second.generation == generation) {
+                stopping_models.erase(name);
+            }
+            unreachable.erase(generation);
             cv_stop.notify_all();
         }
         if (stopping_thread.joinable()) {
@@ -686,20 +786,31 @@ void server_models::load(const std::string & name) {
         subprocess_destroy(child_proc.get());
 
         // update status and exit code
-        this->update_status(name, SERVER_MODEL_STATUS_UNLOADED, exit_code);
+        this->update_status(name, generation, SERVER_MODEL_STATUS_UNLOADED, exit_code);
         SRV_INF("instance name=%s exited with status %d\n", name.c_str(), exit_code);
+        finished->store(true);
     });
 
     // clean up old process/thread if exists
     {
         auto & old_instance = mapping[name];
         // old process should have exited already, but just in case, we clean it up here
-        if (subprocess_alive(old_instance.subproc.get())) {
+        if (old_instance.subproc && subprocess_alive(old_instance.subproc.get())) {
             SRV_WRN("old process for model name=%s is still alive, this is unexpected\n", name.c_str());
             subprocess_terminate(old_instance.subproc.get()); // force kill
         }
+        // Its managing thread may still be finishing, for example with a child that is slow to die. It needs
+        // the lock to finish, which is held here, so it is joined later rather than now.
         if (old_instance.th.joinable()) {
-            old_instance.th.join();
+            retired.push_back({ std::move(old_instance.th), old_instance.finished });
+        }
+        for (auto it = retired.begin(); it != retired.end();) {
+            if (it->finished && it->finished->load()) {
+                it->th.join(); // done with the lock already
+                it = retired.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 
@@ -731,6 +842,10 @@ void server_models::unload_all() {
     std::vector<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lk(mutex);
+        for (auto & old : retired) {
+            to_join.push_back(std::move(old.th));
+        }
+        retired.clear();
         for (auto & [name, inst] : mapping) {
             if (inst.meta.is_running()) {
                 SRV_INF("stopping model instance name=%s\n", name.c_str());
@@ -749,15 +864,30 @@ void server_models::unload_all() {
     }
 }
 
-void server_models::update_status(const std::string & name, server_model_status status, int exit_code) {
+void server_models::update_status(const std::string & name, uint64_t generation, server_model_status status, int exit_code) {
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(name);
-    if (it != mapping.end()) {
+    if (it != mapping.end() && it->second.generation == generation) {
         auto & meta = it->second.meta;
         meta.status    = status;
         meta.exit_code = exit_code;
     }
     cv.notify_all();
+}
+
+void server_models::report_unreachable(const std::string & name, int port) {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it == mapping.end() || it->second.meta.port != port || !it->second.meta.is_running()) {
+        return; // already dealt with, or a different instance by now
+    }
+    SRV_WRN("model instance name=%s on port %d refused a connection; it is marked unloaded\n", name.c_str(), port);
+    // the managing thread stops whatever is left of the process
+    unreachable.insert(it->second.generation);
+    it->second.meta.status    = SERVER_MODEL_STATUS_UNLOADED;
+    it->second.meta.exit_code = EXIT_FAILURE;
+    cv.notify_all();
+    cv_stop.notify_all();
 }
 
 void server_models::wait_until_loading_finished(const std::string & name) {
@@ -813,6 +943,16 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
         mapping[name].meta.last_used = ggml_time_ms();
     }
     SRV_INF("proxying request to model %s on port %d\n", name.c_str(), meta->port);
+    int child_pid = 0;
+#if !defined(_WIN32)
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        auto it = mapping.find(name);
+        if (it != mapping.end() && it->second.subproc && it->second.meta.port == meta->port) {
+            child_pid = (int) it->second.subproc->child;
+        }
+    }
+#endif
     std::string proxy_path = req.path;
     if (!req.query_string.empty()) {
         proxy_path += '?' + req.query_string;
@@ -828,7 +968,10 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             req.files,
             req.should_stop,
             base_params.timeout_read,
-            base_params.timeout_write
+            base_params.timeout_write,
+            // runs before the constructor returns, while this object is certainly alive
+            [this, name, port = meta->port]() { this->report_unreachable(name, port); },
+            child_pid
             );
     return proxy;
 }
@@ -1200,6 +1343,30 @@ static std::string build_multipart_body(
     return body.str();
 }
 
+// Whether a child of this process has exited, looked at without reaping it: its managing thread does that.
+static bool child_exited(int pid, int wait_ms) {
+#if defined(_WIN32)
+    (void) pid;
+    (void) wait_ms;
+    return false;
+#else
+    if (pid <= 0) {
+        return false;
+    }
+    for (int waited = 0;; waited += 50) {
+        siginfo_t info = {};
+        const int rc = waitid(P_PID, (id_t) pid, &info, WEXITED | WNOHANG | WNOWAIT);
+        if ((rc == 0 && info.si_pid == pid) || (rc < 0 && errno == ECHILD)) {
+            return true;
+        }
+        if (waited >= wait_ms) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+#endif
+}
+
 server_http_proxy::server_http_proxy(
         const std::string & method,
         const std::string & scheme,
@@ -1211,7 +1378,9 @@ server_http_proxy::server_http_proxy(
         const std::map<std::string, uploaded_file> & files,
         const std::function<bool()> should_stop,
         int32_t timeout_read,
-        int32_t timeout_write
+        int32_t timeout_write,
+        const std::function<void()> & on_unreachable,
+        int child_pid
         ) {
     // shared between reader and writer threads
     auto cli  = std::make_shared<httplib::ClientImpl>(host, port);
@@ -1248,7 +1417,9 @@ server_http_proxy::server_http_proxy(
 
     // wire up the HTTP client
     // note: do NOT capture `this` pointer, as it may be destroyed before the thread ends
-    httplib::ResponseHandler response_handler = [pipe, cli](const httplib::Response & response) {
+    auto answered = std::make_shared<std::atomic<bool>>(false);
+    httplib::ResponseHandler response_handler = [pipe, cli, answered](const httplib::Response & response) {
+        answered->store(true);
         msg_t msg;
         msg.status = response.status;
         for (const auto & [key, value] : response.headers) {
@@ -1335,13 +1506,36 @@ server_http_proxy::server_http_proxy(
 
     // start the proxy thread
     SRV_DBG("start proxy thread %s %s\n", req.method.c_str(), req.path.c_str());
-    this->thread = std::thread([cli, pipe, req]() {
+    this->thread = std::thread([cli, pipe, req, answered, child_pid]() {
         auto result = cli->send(std::move(req));
         if (result.error() != httplib::Error::Success) {
             auto err_str = httplib::to_string(result.error());
             SRV_ERR("http client error: %s\n", err_str.c_str());
-            pipe->write({{}, 500, "", ""}); // header
-            pipe->write({{}, 0, "proxy error: " + err_str, ""}); // body
+            // A connection that broke before any answer may be the model's process dying: its sockets close a
+            // moment before it has exited, so that is waited for briefly.
+            const bool refused = result.error() == httplib::Error::Connection;
+            const bool died    = !refused && !answered->load() && result.error() != httplib::Error::Canceled &&
+                                 child_exited(child_pid, 500);
+            if (refused || died) {
+                // Nothing is listening, or the process went away without answering: it has died or stopped
+                // answering. Said so in the OpenAI error shape, as a server that is unavailable for now rather
+                // than a broken request, and the router stops sending it requests at once.
+                msg_t header;
+                header.status       = 503;
+                header.content_type = "application/json; charset=utf-8";
+                header.unreachable  = true;
+                pipe->write(std::move(header));
+                pipe->write({{}, 0, safe_json_to_str({{"error", {
+                    {"code",       503},
+                    {"type",       "unavailable_error"},
+                    {"model_down", true}, // as opposed to a model that is still loading, also a 503
+                    {"message",    "The model's server process is not answering (" + err_str + "): it has probably "
+                                "crashed. It will be loaded again on the next request."},
+                }}}), ""});
+            } else {
+                pipe->write({{}, 500, "", ""}); // header
+                pipe->write({{}, 0, "proxy error: " + err_str, ""}); // body
+            }
         }
         pipe->close_write(); // signal EOF to reader
         SRV_DBG("%s", "client request thread ended\n");
@@ -1353,6 +1547,9 @@ server_http_proxy::server_http_proxy(
         msg_t header;
         if (pipe->read(header, should_stop)) {
             SRV_DBG("%s", "received response headers\n");
+            if (header.unreachable && on_unreachable) {
+                on_unreachable();
+            }
             this->status  = header.status;
             this->headers = std::move(header.headers);
             if (!header.content_type.empty()) {

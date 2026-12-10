@@ -22,15 +22,15 @@ file `receipt`. The settings parser schema is the authority for value types,
 units, bounds, producers and scopes. JSONL telemetry is distinct from the
 human-readable launch log and is not parsed by searching old log markers.
 
-`inferssd.telemetry.jsonl.read_events` rejects unsupported versions, malformed
+`chelaserver.telemetry.jsonl.read_events` rejects unsupported versions, malformed
 JSON, duplicate keys, nonfinite values and sequence gaps/duplicates. Unknown
 well-formed event kinds remain inspectable. `effective_settings` requires one
 settings event, the complete registry-defined value/receipt set and typed values.
 It consumes actual C++ writer output in the cross-language contract test.
 
 The SSD core reads only two environment variables, both in
-`telemetry/debug.cpp`: `INFERSSD_DEBUG=trace,profile,mrc,ledger` and
-`INFERSSD_TRACE_DIR`. They select output channels and their destination only,
+`telemetry/debug.cpp`: `CHELASERVER_DEBUG=trace,profile,mrc,ledger` and
+`CHELASERVER_TRACE_DIR`. They select output channels and their destination only,
 never placement, numerical kernels or policy. There is no process-global mutable
 settings or telemetry owner.
 
@@ -43,6 +43,6 @@ The server option `--ssd-telemetry FILE` creates the context-owned writer; all
 publishers are joined before it is destroyed. The writer publishes the effective
 settings first, then `ssd.controller.begin` (see
 [native observations](architecture/native-observations.md)).
-`inferssd serve` and `cli` write this stream to `native-events.jsonl` in the
+`chela-server serve` and `cli` write this stream to `native-events.jsonl` in the
 launch's run directory. Numerical equality with channels enabled and disabled is an engine
 integration check, not a conclusion of the JSON protocol unit tests.

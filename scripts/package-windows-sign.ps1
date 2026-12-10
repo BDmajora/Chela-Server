@@ -25,7 +25,7 @@ $work = Join-Path $(if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]:
 try {
   $index = 0
   $packages = @(foreach ($folder in $Directory) {
-    $listings = @(Get-ChildItem -LiteralPath $folder -Filter 'inferssd-*-windows-x64-*.json' -File)
+    $listings = @(Get-ChildItem -LiteralPath $folder -Filter 'chelaserver-*-windows-x64-*.json' -File)
     if ($listings.Count -ne 1) { throw "Expected one Windows package listing in $folder" }
     $listing = Get-Content -LiteralPath $listings[0].FullName -Raw | ConvertFrom-Json
     $archive = Join-Path $folder $listing.file

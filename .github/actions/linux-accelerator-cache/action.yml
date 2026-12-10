@@ -25,12 +25,12 @@ runs:
         if [[ "$RUNNER_ENVIRONMENT" == self-hosted && -n "$GCS_BUCKET" ]]; then
           printf 'SCCACHE_GCS_BUCKET=%s\n' "$GCS_BUCKET" >> "$GITHUB_ENV"
           printf 'SCCACHE_GCS_RW_MODE=READ_WRITE\n' >> "$GITHUB_ENV"
-          printf 'SCCACHE_GCS_KEY_PREFIX=inferssd/linux/%s/%s\n' "${RUNNER_ARCH,,}" "$BACKEND" >> "$GITHUB_ENV"
+          printf 'SCCACHE_GCS_KEY_PREFIX=chelaserver/linux/%s/%s\n' "${RUNNER_ARCH,,}" "$BACKEND" >> "$GITHUB_ENV"
           exit 0
         fi
         cache_dir="$GITHUB_WORKSPACE/.cache/accelerator-compiler"
         if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
-          cache_dir="${RUNNER_TOOL_CACHE:?}/inferssd-sccache/$BACKEND"
+          cache_dir="${RUNNER_TOOL_CACHE:?}/chelaserver-sccache/$BACKEND"
         fi
         printf 'SCCACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
         printf 'SCCACHE_CACHE_SIZE=768M\n' >> "$GITHUB_ENV"

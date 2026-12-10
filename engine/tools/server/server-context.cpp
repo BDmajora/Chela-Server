@@ -6,8 +6,8 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-ssd-reservation.h"
-#include "inferssd/app-versions.h"
-#include "inferssd/fast-title.h"
+#include "chelaserver/app-versions.h"
+#include "chelaserver/fast-title.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -241,8 +241,8 @@ static server_prompt_points server_prompt_points_of(const llama_vocab * vocab, c
     return points;
 }
 
-#include "inferssd/runtime.h"
-#include "inferssd/checkpoint.h"
+#include "chelaserver/runtime.h"
+#include "chelaserver/checkpoint.h"
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
@@ -1110,7 +1110,7 @@ public:
         }
     } decode_cancel;
 
-    // usage events for the host, or nullptr when INFERSSD_USAGE_DIR is unset
+    // usage events for the host, or nullptr when CHELASERVER_USAGE_DIR is unset
     const std::shared_ptr<server_usage_log> usage_log = server_usage_log::from_environment();
 
     // only after the main loop has stopped: the running tasks' counts go to their records, then every open

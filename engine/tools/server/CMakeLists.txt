@@ -1,6 +1,6 @@
 include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 
-# server-context containing the core server logic, used by inferssd-server and CLI
+# server-context containing the core server logic, used by chelaserver and CLI
 
 set(TARGET server-context)
 
@@ -9,24 +9,24 @@ add_library(${TARGET} STATIC
     server-chat.h
     server-task.cpp
     server-task.h
-    inferssd/prompt-cache.cpp
-    inferssd/prompt-cache.h
-    inferssd/adaptive-prefill.cpp
-    inferssd/adaptive-prefill.h
-    inferssd/app-versions.cpp
-    inferssd/app-versions.h
-    inferssd/code-mode.cpp
-    inferssd/code-mode.h
-    inferssd/checkpoint.h
-    inferssd/decode-probe.cpp
-    inferssd/decode-probe.h
-    inferssd/fast-title.cpp
-    inferssd/fast-title.h
-    inferssd/identifiers.cpp
-    inferssd/identifiers.h
-    inferssd/runtime.h
-    inferssd/usage.cpp
-    inferssd/usage.h
+    chelaserver/prompt-cache.cpp
+    chelaserver/prompt-cache.h
+    chelaserver/adaptive-prefill.cpp
+    chelaserver/adaptive-prefill.h
+    chelaserver/app-versions.cpp
+    chelaserver/app-versions.h
+    chelaserver/code-mode.cpp
+    chelaserver/code-mode.h
+    chelaserver/checkpoint.h
+    chelaserver/decode-probe.cpp
+    chelaserver/decode-probe.h
+    chelaserver/fast-title.cpp
+    chelaserver/fast-title.h
+    chelaserver/identifiers.cpp
+    chelaserver/identifiers.h
+    chelaserver/runtime.h
+    chelaserver/usage.cpp
+    chelaserver/usage.h
     server-queue.cpp
     server-queue.h
     server-common.cpp
@@ -39,8 +39,8 @@ add_library(${TARGET} STATIC
     ${PROJECT_SOURCE_DIR}/examples/gguf-hash/deps/sha256/sha256.c
 )
 
-# the texts of the apps' tools and skills (inferssd/app-versions.h) as an array of bytes
-set(APP_TEXTS_INPUT  "${CMAKE_CURRENT_SOURCE_DIR}/inferssd/app-texts.json")
+# the texts of the apps' tools and skills (chelaserver/app-versions.h) as an array of bytes
+set(APP_TEXTS_INPUT  "${CMAKE_CURRENT_SOURCE_DIR}/chelaserver/app-texts.json")
 set(APP_TEXTS_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/app-texts.json.hpp")
 add_custom_command(
     DEPENDS "${APP_TEXTS_INPUT}"
@@ -63,9 +63,9 @@ if (GGML_CUDA)
 endif()
 
 
-# inferssd-server executable
+# chelaserver executable
 
-set(TARGET inferssd-server)
+set(TARGET chelaserver)
 
 set(TARGET_SRCS
     server.cpp
@@ -113,11 +113,11 @@ target_compile_features(${TARGET} PRIVATE cxx_std_17)
 # its command line comes in the process code page, which the application manifest (cmake/win-app.cmake) makes
 # UTF-8, the encoding the model reader takes: the models are under the user's profile folder, whose name can be in
 # any language.
-if (LLAMA_BUILD_TESTS AND TARGET inferssd-ci-tests)
+if (LLAMA_BUILD_TESTS AND TARGET chelaserver-ci-tests)
     set(unicode_model_dir "${CMAKE_CURRENT_BINARY_DIR}/modèle Ω")
     file(COPY "${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf" DESTINATION "${unicode_model_dir}")
     add_test(NAME server_unicode_model_path
              COMMAND ${TARGET} --ssd-model-facts "${unicode_model_dir}/ggml-vocab-qwen2.gguf")
     set_tests_properties(server_unicode_model_path PROPERTIES PASS_REGULAR_EXPRESSION "\"architecture\":\"qwen2\"")
-    inferssd_ci_test(${TARGET} server_unicode_model_path)
+    chelaserver_ci_test(${TARGET} server_unicode_model_path)
 endif()

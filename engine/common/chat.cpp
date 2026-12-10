@@ -1,5 +1,5 @@
 #include "chat.h"
-#include "inferssd/chat-templates.h"
+#include "chelaserver/chat-templates.h"
 
 #include "chat-auto-parser-helpers.h"
 #include "chat-auto-parser.h"
@@ -303,7 +303,7 @@ std::optional<common_chat_reasoning> common_chat_templates_reasoning(const commo
     // A value no template knows, followed through one render, shows the values the template compares
     // reasoning_effort with. The template may reject the value afterwards, as Muse does.
     auto probe = std::make_shared<jinja::comparison_probe>();
-    probe->watched = "inferssd reasoning probe";
+    probe->watched = "chelaserver reasoning probe";
     json vars = variables(true);
     vars["reasoning_effort"] = probe->watched;
     render(vars, probe);
@@ -662,13 +662,13 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
         const auto * str = llama_model_chat_template(model, /* name */ nullptr);
         if (str) {
             default_template_src  = str;
-            inferssd::chat::normalize_qwen4_reasoning_effort(default_template_src);
+            chelaserver::chat::normalize_qwen4_reasoning_effort(default_template_src);
             has_explicit_template = true;
         }
         str = llama_model_chat_template(model, /* name */ "tool_use");
         if (str) {
             template_tool_use_src = str;
-            inferssd::chat::normalize_qwen4_reasoning_effort(template_tool_use_src);
+            chelaserver::chat::normalize_qwen4_reasoning_effort(template_tool_use_src);
             has_explicit_template = true;
         }
     } else {
@@ -748,7 +748,7 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
             LOG_ERR("%s: failed to parse tool use chat template (ignoring it): %s\n", __func__, e.what());
         }
     }
-    inferssd::chat::configure_muse_caps(tmpls->template_default.get(), tmpls->template_tool_use.get());
+    chelaserver::chat::configure_muse_caps(tmpls->template_default.get(), tmpls->template_tool_use.get());
     return tmpls;
 }
 
@@ -2273,7 +2273,7 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
             LOG_DBG("Using specialized template: Ministral/Magistral Large 3\n");
             return common_chat_params_init_ministral_3(tmpl, params);
         case common_chat_specialized_kind::muse:
-            return inferssd::chat::muse(tmpl, params, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
+            return chelaserver::chat::muse(tmpl, params, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
         case common_chat_specialized_kind::gpt_oss:
             LOG_DBG("Using specialized template: GPT-OSS\n");
             return common_chat_params_init_gpt_oss(tmpl, params);
@@ -2296,10 +2296,10 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
             return common_chat_params_init_gigachat_v3(tmpl, params);
         case common_chat_specialized_kind::deepseek_v4_1:
             LOG_DBG("Using specialized template: DeepSeek V4.1\n");
-            return inferssd::chat::deepseek(tmpl, params, true, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
+            return chelaserver::chat::deepseek(tmpl, params, true, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
         case common_chat_specialized_kind::deepseek_v3_2:
             LOG_DBG("Using specialized template: DeepSeek V3.2\n");
-            return inferssd::chat::deepseek(tmpl, params, false, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
+            return chelaserver::chat::deepseek(tmpl, params, false, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
         case common_chat_specialized_kind::gemma4:
             prepare_gemma4_messages(src, params.messages);
             return common_chat_params_init_gemma4(tmpl, params);
@@ -2350,7 +2350,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     // Derive the generation prefix with the same template kwargs as the real
     // prompt (e.g. K3 thinking=false changes the opener from think to response).
     params.extra_context = common_chat_extra_context();
-    inferssd::chat::keep_history_stable(src, params.extra_context);
+    chelaserver::chat::keep_history_stable(src, params.extra_context);
     for (auto el : inputs.chat_template_kwargs) {
         params.extra_context[el.first] = json::parse(el.second);
     }

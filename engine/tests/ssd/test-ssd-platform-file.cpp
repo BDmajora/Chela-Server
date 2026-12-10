@@ -67,7 +67,7 @@ struct aligned_buffer {
 int main(int argc, char ** argv) {
     // An optional directory argument: direct I/O needs a disk filesystem.
     const fs::path base = argc > 1 ? fs::path(argv[1]) : fs::temp_directory_path();
-    const fs::path dir = base / ("inferssd-platform-file-" + std::to_string(std::random_device{}()));
+    const fs::path dir = base / ("chelaserver-platform-file-" + std::to_string(std::random_device{}()));
     fs::create_directories(dir);
 
     const uint64_t size = 3 * 1048576 + 1234; // an unaligned tail

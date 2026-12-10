@@ -15,11 +15,11 @@ from observe_engine_reference import CASES, observe
 from observe_engine_reference import Effects as FEffects
 from observe_engine_reference import api as reference_api
 
-from inferssd.engine import core, owned
-from inferssd.launch.typed import reject_legacy_environment
-from inferssd.launch.types import Resolution
-from inferssd.platform.policy import Policy
-from inferssd.platform.run_directory import reserve
+from chelaserver.engine import core, owned
+from chelaserver.launch.typed import reject_legacy_environment
+from chelaserver.launch.types import Resolution
+from chelaserver.platform.policy import Policy
+from chelaserver.platform.run_directory import reserve
 
 
 def policy(tmp_path, platform="darwin"):
@@ -198,10 +198,10 @@ def test_port_busy_propagates_non_eaddrinuse_primary_bind_errors(monkeypatch, pl
 def test_windows_port_busy_queries_active_tcp_listeners(monkeypatch, bind_address, listeners, busy):
     monkeypatch.setattr(core.sys, "platform", "win32")
     fake_win32 = types.SimpleNamespace(tcp_listeners=lambda: listeners)
-    monkeypatch.setitem(sys.modules, "inferssd.platform.windows.win32", fake_win32)
+    monkeypatch.setitem(sys.modules, "chelaserver.platform.windows.win32", fake_win32)
     monkeypatch.setitem(
         sys.modules,
-        "inferssd.platform.windows",
+        "chelaserver.platform.windows",
         types.SimpleNamespace(win32=fake_win32),
     )
     assert core.NativeEffects("127.0.0.1", bind_address=bind_address).port_busy(8080) is busy
@@ -430,7 +430,7 @@ def test_scope_fresh_exact_owned_unit(tmp_path):
     )
     a, unit = owned.scope_command(resolution(scope), p)
     b, other = owned.scope_command(resolution(scope), p)
-    assert unit != other and unit.startswith("inferssd-") and "--unit=" + unit in a
+    assert unit != other and unit.startswith("chelaserver-") and "--unit=" + unit in a
     assert a.index("Delegate=yes") < a.index("taskset")
     assert scope[3] == "--unit=old.scope" and "--unit=" + other in b
     with pytest.raises(ValueError, match="byte budget"):
@@ -456,18 +456,18 @@ def test_loader_environment_only_restored_for_server():
     transported = owned.worker_environment(env)
     assert not any(k in transported for k in env if k not in ("PATH", "TOKEN"))
     restored = dict(transported)
-    restored.update(json.loads(restored.pop("INFERSSD_INTERNAL_SERVER_ENV")))
+    restored.update(json.loads(restored.pop("CHELASERVER_INTERNAL_SERVER_ENV")))
     assert restored == env
 
 
 def test_usage_directory_reaches_the_server():
-    # The host's INFERSSD_USAGE_DIR is the server's; the launch neither rejects nor drops it.
-    env = {"PATH": "/fixture/bin", "INFERSSD_USAGE_DIR": "/host/usage"}
+    # The host's CHELASERVER_USAGE_DIR is the server's; the launch neither rejects nor drops it.
+    env = {"PATH": "/fixture/bin", "CHELASERVER_USAGE_DIR": "/host/usage"}
     reject_legacy_environment(env)
     transported = owned.worker_environment(env)
-    assert transported["INFERSSD_USAGE_DIR"] == "/host/usage"
+    assert transported["CHELASERVER_USAGE_DIR"] == "/host/usage"
     restored = dict(transported)
-    restored.update(json.loads(restored.pop("INFERSSD_INTERNAL_SERVER_ENV")))
+    restored.update(json.loads(restored.pop("CHELASERVER_INTERNAL_SERVER_ENV")))
     assert restored == env
 
 
@@ -503,6 +503,6 @@ def test_directory_two_competing_claims(tmp_path):
 
 def test_directory_changed_token_rejected(tmp_path):
     claim = reserve(str(tmp_path / "run"))
-    (claim.directory / ".inferssd-owner").write_text('{"token":"other"}')
+    (claim.directory / ".chelaserver-owner").write_text('{"token":"other"}')
     with pytest.raises(RuntimeError, match="ownership changed"):
         claim.verify()

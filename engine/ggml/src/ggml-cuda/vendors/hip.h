@@ -228,7 +228,7 @@
 #define CUDA_ERROR_UNKNOWN hipErrorUnknown
 #define cudaErrorUnknown hipErrorUnknown
 #define cudaDevAttrL2CacheSize hipDeviceAttributeL2CacheSize
-// and of the machine's memory probe (tools/inferssd-probe/memprobe.cu)
+// and of the machine's memory probe (tools/chelaserver-probe/memprobe.cu)
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
 #define cudaDevAttrPciBusId hipDeviceAttributePciBusId

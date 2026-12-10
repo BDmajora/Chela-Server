@@ -3,7 +3,7 @@
 `native_wrapper.py --profile /absolute/path/profile.json` is an argv for
 `run_final.py`, not a separate benchmark. It starts one owned server, checks its
 health and listener ownership, invokes the existing `final_chat.py` exactly once,
-and writes `wrapper.json` after cleanup. The driver supplies the `INFERSSD_*`
+and writes `wrapper.json` after cleanup. The driver supplies the `CHELASERVER_*`
 environment documented in [FINAL.md](FINAL.md), including its already-held lock
 descriptor. The wrapper does not acquire a different lock, tune settings, build,
 download models, purge page cache, pause applications or change power settings.
@@ -25,7 +25,7 @@ publishing. Use a fresh output directory for every attempt and preserve failures
 The following is a shape example, not a runnable configuration. It shows the
 legacy environment-controlled form; current engine builds refuse retired
 `GGML_MOE_*` variables, so use the
-[typed extension](#typed-profile-extension-for-inferssd-ci) for them. Replace
+[typed extension](#typed-profile-extension-for-chelaserver-ci) for them. Replace
 every placeholder and enumerate **all** project shared libraries and model shards.
 Byte budgets must come from the reviewed configuration. Never use zero to hide
 an automatically sized cache: document its configured ceiling/reserve, and keep
@@ -161,8 +161,8 @@ tests do not load models or constitute final benchmark data.
 
 ## Shared ownership code and deployment
 
-The native wrapper uses the same `inferssd.platform.lease` and
-`inferssd.platform.process` and `inferssd.platform.guardian` implementations as the framework. With a normal wheel
+The native wrapper uses the same `chelaserver.platform.lease` and
+`chelaserver.platform.process` and `chelaserver.platform.guardian` implementations as the framework. With a normal wheel
 installation, the wrapper imports those modules and records their actual file
 SHA-256 identities in `native_ownership_core`. Its required ownership API is 1;
 an absent package or unsupported API fails before launch.
@@ -171,24 +171,24 @@ For standalone deployment, prepare a new bundle explicitly:
 
 ```sh
 python3 bench/bundle_native.py --output /path/to/new-wrapper-bundle \
-  --core /path/to/reviewed/inferssd/platform
+  --core /path/to/reviewed/chelaserver/platform
 ```
 
-Use the exact `inferssd/platform` directory from the reviewed source or installed
+Use the exact `chelaserver/platform` directory from the reviewed source or installed
 wheel. Copy the **entire** resulting directory, including `ownership/`,
 `native-core.json` and `bundle-manifest.json`, and verify every manifest member
 before an attempt. The wrapper loads that adjacent manifest automatically;
-`INFERSSD_NATIVE_CORE_MANIFEST` can select an explicit manifest instead. Every
+`CHELASERVER_NATIVE_CORE_MANIFEST` can select an explicit manifest instead. Every
 member is verified before either module is imported. A missing, changed or
 unsupported bundle fails; it never falls back to another installed copy. No
 search-path modification or ambient checkout is used. Archive the complete
 bundle and manifest with the result. Timing, request and prompt protocols are
 unchanged.
 
-## Typed profile extension for InferSSD CI
+## Typed profile extension for Chela Server CI
 
 A new production profile can add `typed_settings` as an absolute `{path,sha256}`
-file specification. Its contents use the current `inferssd-settings 1` parser
+file specification. Its contents use the current `chelaserver-settings 1` parser
 and complete registry. `expert.source` must equal the exact ordered
 `alias`/`aliases` paths;
 retired control environments are refused. The wrapper owns `--ssd-settings` and
@@ -197,4 +197,4 @@ actual native `ssd.settings` publication against the pinned typed values. The
 settings file identity is checked before/after the request with the other small
 assets. The receipt includes typed values and exact launch policy in addition
 to the existing actual resource/build/model evidence. Legacy profiles remain a
-separate historical wrapper contract; InferSSD CI requires the typed extension.
+separate historical wrapper contract; Chela Server CI requires the typed extension.

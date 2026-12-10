@@ -1,23 +1,15 @@
-<h1 align="center">Large MoE models, powered by your SSD</h1>
+<h1 align="center">Chela Server</h1>
+
+<p align="center"><b>Large MoE models, powered by your SSD</b></p>
 
 <p align="center">
-  <a href="https://wici.ai">
-    <img src="docs/assets/wicissdinfer.png" width="600" alt="InferSSD">
-  </a>
+  <a href="https://github.com/BDmajora/Chela">Chela, the desktop client</a> &nbsp;·&nbsp;
+  <a href="docs/quickstart.md">Quick start</a> &nbsp;·&nbsp;
+  <a href="LICENSE">Apache-2.0</a>
 </p>
+<p align="center">Linux (CUDA · ROCm · Vulkan) &nbsp;·&nbsp; macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan)</p>
 
-<p align="center">
-  <a href="https://wici.ai/wici-infer#app-download"><b>Download app</b></a> &nbsp;·&nbsp;
-  <a href="https://wici.ai/inferssd"><b>Website</b></a> &nbsp;·&nbsp;
-  <a href="https://wici.ai/research"><b>Blog</b></a> &nbsp;·&nbsp;
-  <a href="https://discord.gg/wici"><b>Discord</b></a> &nbsp;·&nbsp;
-  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><b>Slack</b></a> &nbsp;·&nbsp;
-  <a href="LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
-  <a href="docs/README.zh-CN.md">简体中文</a>
-</p>
-<p align="center">macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan · ROCm in progress) &nbsp;·&nbsp; Linux (CUDA · ROCm · Vulkan in progress)</p>
-
-**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API. It runs **DeepSeek-V4.1-Flash-1017** and **Qwen3.8 Flash Next** in many quantizations, as well as **Muse-Spark-Open**, **Qwen3.6-35B-A3B**, **Qwen4-35B-A3B** and **Gemma4 E4B**.
+**Run models larger than your RAM or VRAM.** Chela Server is built on [InferSSD](https://github.com/wici-ai/inferssd) and [llama.cpp](https://github.com/ggml-org/llama.cpp). It runs large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API. It runs **DeepSeek-V4.1-Flash-1017** and **Qwen3.8 Flash Next** in many quantizations, as well as **Muse-Spark-Open**, **Qwen3.6-35B-A3B**, **Qwen4-35B-A3B** and **Gemma4 E4B**.
 
 ## Models
 
@@ -107,7 +99,7 @@ Unsloth's quantizations come in 2 shards (the second holds the n-gram embedding 
 
 ## Performance benchmarks
 
-**4K prompt tier · 256 output tokens · decode measured over tokens 129–256.** All rates are in **token/s**; higher is faster. The multiple next to each **InferSSD** rate is its speedup over llama.cpp on the same hardware. On every machine, llama.cpp and InferSSD run DeepSeek's [mrfakename Q8_0](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/Q8_0) and Muse's [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF/tree/main/UD-Q4_K_XL); on the MacBook Pro they run them with Metal, and Colibri runs the official Safetensors on CPU. See [measurement details](docs/benchmark.md).
+**4K prompt tier · 256 output tokens · decode measured over tokens 129–256.** All rates are in **token/s**; higher is faster. The multiple next to each **Chela Server** rate is its speedup over llama.cpp on the same hardware. On every machine, llama.cpp and Chela Server run DeepSeek's [mrfakename Q8_0](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/Q8_0) and Muse's [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF/tree/main/UD-Q4_K_XL); on the MacBook Pro they run them with Metal, and Colibri runs the official Safetensors on CPU. See [measurement details](docs/benchmark.md).
 
 ### Test hardware
 
@@ -125,7 +117,7 @@ Unified memory is shared by the CPU and GPU. SSD capacities are nominal. See [ha
 <table>
 <thead>
 <tr><th rowspan="2">Hardware</th><th colspan="3">Prefill (token/s)</th><th colspan="3">Decode (token/s)</th></tr>
-<tr><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th></tr>
+<tr><th>llama.cpp</th><th>Colibri</th><th>Chela Server</th><th>llama.cpp</th><th>Colibri</th><th>Chela Server</th></tr>
 </thead>
 <tbody>
 <tr><td>MacBook&nbsp;Pro</td><td align="right">5.929</td><td align="right">0.708</td><td align="right"><b>28.766</b>&nbsp;(4.85×)</td><td align="right">0.873</td><td align="right">0.437</td><td align="right"><b>2.874</b>&nbsp;(3.29×)</td></tr>
@@ -140,7 +132,7 @@ Unified memory is shared by the CPU and GPU. SSD capacities are nominal. See [ha
 <table>
 <thead>
 <tr><th rowspan="2">Hardware</th><th colspan="3">Prefill (token/s)</th><th colspan="3">Decode (token/s)</th></tr>
-<tr><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th></tr>
+<tr><th>llama.cpp</th><th>Colibri</th><th>Chela Server</th><th>llama.cpp</th><th>Colibri</th><th>Chela Server</th></tr>
 </thead>
 <tbody>
 <tr><td>MacBook&nbsp;Pro</td><td align="right">3.140</td><td align="right">N/S</td><td align="right"><b>14.503</b>&nbsp;(4.62×)</td><td align="right">0.153</td><td align="right">N/S</td><td align="right"><b>1.097</b>&nbsp;(7.17×)</td></tr>
@@ -154,42 +146,44 @@ Unified memory is shared by the CPU and GPU. SSD capacities are nominal. See [ha
 
 ## Get started
 
-**Desktop app.** [WiCi Infer](https://wici.ai/wici-infer) is a free app for macOS (Apple silicon) and Windows (x64), built on InferSSD. It sets up the engine, downloads models and runs chat, with no terminal. [Download for macOS](https://appapi.wici.ai/versioning/wici-infer/redirect/macos-latest) · [Download for Windows](https://appapi.wici.ai/versioning/wici-infer/redirect/windows-latest)
+**Desktop client.** [Chela](https://github.com/BDmajora/Chela) connects to a Chela Server on another machine over SSH and chats with it.
 
 **Command line.** On macOS or Linux:
 
 ```sh
-curl -fsSL https://github.com/wici-ai/inferssd/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/BDmajora/Chela-Server/main/scripts/install.sh | sh
 ```
 
 On Windows, in PowerShell:
 
 ```powershell
-irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | iex
+irm https://raw.githubusercontent.com/BDmajora/Chela-Server/main/scripts/install.ps1 | iex
 ```
 
-On macOS 15 or later on Apple silicon and on Windows 10 or 11 x64, the installer downloads the release's prebuilt [macOS](docs/macos-package.md) or [Windows](docs/windows-package.md) package, with no developer tools. On Linux it builds the release from source for the machine's CPU and GPU, which takes about 2 to 12 minutes and needs Git, Python 3.9 or later, a C/C++ compiler, systemd with cgroup v2, and the CUDA toolkit or the ROCm HIP SDK for the GPU. The installer works in a private environment and uses no `sudo`. Follow the printed PATH instruction if it shows one. On Linux with an NVIDIA GPU, the release's [Docker image](docs/docker.md) runs it with no build.
+The installer builds from source for the machine's CPU and GPU, which takes about 2 to 12 minutes and needs Git, Python 3.9 or later and a C/C++ compiler; on Linux also systemd with cgroup v2, and the CUDA toolkit or the ROCm HIP SDK for the GPU. `./build.sh` builds a checkout for an AMD GPU and checks that the server sees it.
+
+The native server alone is `chelaserver`; `chela-server` is the launcher, which measures the machine and starts it.
 
 Then start a model:
 
 ```sh
 # Chat in your terminal
-inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+chela-server cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 
 # Or start the web UI and an OpenAI-compatible API at http://127.0.0.1:8080
-inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+chela-server serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 ```
 
 `-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M) and `google/gemma-4-E4B-it-qat-q4_0-gguf`. For any other file in [Models](#models), download all of its files to one folder and pass the first with `-m`:
 
 ```sh
 hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF --include "UD-IQ1_S/*" --local-dir ~/models/deepseek
-inferssd serve -m ~/models/deepseek/UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf
+chela-server serve -m ~/models/deepseek/UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf
 ```
 
 With `serve`, open `http://127.0.0.1:8080` in your browser, or point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`. Add `--host 0.0.0.0` to reach it from other devices on your network; the API has no authentication, so anyone who can reach the port can use it.
 
-The first `-hf` run downloads the model files to `~/.local/share/inferssd/models` (`%LOCALAPPDATA%\inferssd\models` on Windows) and measures your machine. Use `--model-dir /path/on/ssd` to choose the drive. There is no memory setting to choose: InferSSD uses the memory available. Stop with **Ctrl+C**, or `/exit` in chat.
+The first `-hf` run downloads the model files to `~/.local/share/chelaserver/models` (`%LOCALAPPDATA%\chelaserver\models` on Windows) and measures your machine. Use `--model-dir /path/on/ssd` to choose the drive. There is no memory setting to choose: Chela Server uses the memory available. Stop with **Ctrl+C**, or `/exit` in chat.
 
 See the [quick start](docs/quickstart.md#one-command-installation) for upgrades and uninstalling.
 
@@ -209,4 +203,4 @@ Contributions are welcome, including hardware results and improvements to expert
 
 Built on [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp), with thanks to their contributors and the model-adaptation community.
 
-InferSSD is licensed under [Apache-2.0](LICENSE); bundled llama.cpp/ggml and other third-party components keep their original licenses and notices; see [NOTICE](NOTICE). Model weights remain subject to their publishers' licenses.
+Chela Server is licensed under [Apache-2.0](LICENSE); bundled llama.cpp/ggml and other third-party components keep their original licenses and notices; see [NOTICE](NOTICE). Model weights remain subject to their publishers' licenses.

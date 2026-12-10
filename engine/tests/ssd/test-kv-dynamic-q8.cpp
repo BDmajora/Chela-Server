@@ -2114,7 +2114,7 @@ int main() {
 
     std::error_code error;
     const auto directory = std::filesystem::temp_directory_path() /
-        ("inferssd-kv-dynamic-q8-test-" + std::to_string(std::rand()));
+        ("chelaserver-kv-dynamic-q8-test-" + std::to_string(std::rand()));
     std::filesystem::create_directories(directory, error);
 
     fake_gpu_growable gpu(cpu);

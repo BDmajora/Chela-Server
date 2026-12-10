@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The machine profile and the launch strategy in inferssd launch.
+"""The machine profile and the launch strategy in chelaserver launch.
 
 Recorded dry-runs use a real characteristics fixture and a synthetic GGUF
 header; live paths use fake hosts and fake probes. Nothing here runs a probe,
@@ -33,23 +33,23 @@ from test_strategy_inputs import (
 )
 from test_typed_launch import session, setup
 
-from inferssd.configuration.settings import parse
-from inferssd.contracts import ContractError
-from inferssd.engine import command as engine_command
-from inferssd.engine import runtime
-from inferssd.launch import machine as launch_machine
-from inferssd.launch.live import LiveArtifacts
-from inferssd.launch.machine import MachineSource, characteristics
-from inferssd.launch.prepare import prepare
-from inferssd.launch.recorded import RecordedArtifacts
-from inferssd.launch.resources import EngineResources, probe_paths
-from inferssd.launch.typed import LaunchSpec, resolve_typed
-from inferssd.launch.typed_command import main
-from inferssd.launch.types import Fact, LaunchInput, Reply, Threads
-from inferssd.machine.characteristics import dumps, load
-from inferssd.machine.identity import Command
-from inferssd.machine.store import LockBusy, default_path
-from inferssd.strategy.weights import dense_weights
+from chelaserver.configuration.settings import parse
+from chelaserver.contracts import ContractError
+from chelaserver.engine import command as engine_command
+from chelaserver.engine import runtime
+from chelaserver.launch import machine as launch_machine
+from chelaserver.launch.live import LiveArtifacts
+from chelaserver.launch.machine import MachineSource, characteristics
+from chelaserver.launch.prepare import prepare
+from chelaserver.launch.recorded import RecordedArtifacts
+from chelaserver.launch.resources import EngineResources, probe_paths
+from chelaserver.launch.typed import LaunchSpec, resolve_typed
+from chelaserver.launch.typed_command import main
+from chelaserver.launch.types import Fact, LaunchInput, Reply, Threads
+from chelaserver.machine.characteristics import dumps, load
+from chelaserver.machine.identity import Command
+from chelaserver.machine.store import LockBusy, default_path
+from chelaserver.strategy.weights import dense_weights
 
 MACHINES = Path(__file__).parent / "fixtures" / "machine"
 X86_FILE = MACHINES / "linux-x86-rtx5090.json"
@@ -352,7 +352,7 @@ def test_without_characteristics_the_strategy_is_skipped(tmp_path):
     inputs, spec, host, adapter, out = strategic(tmp_path)
     del host["machine_characteristics"]
     result, line, stderr = resolved(inputs, spec, adapter, out)
-    assert stderr == "inferssd launch: no launch strategy: no machine characteristics\n"
+    assert stderr == "chelaserver launch: no launch strategy: no machine characteristics\n"
     assert line["strategy"] == {"skipped": "no machine characteristics"}
     # Everything else is the launch without a strategy.
     plain_out = tmp_path / "plain"
@@ -432,7 +432,7 @@ def test_windows_without_characteristics_skips_the_strategy_with_a_note(name):
     reason = "no machine characteristics"
     assert json.loads(receipt) == {"skipped": reason}
     assert [o.text for o in outputs if o.channel == "stderr"] == [
-        f"inferssd launch: no launch strategy: {reason}\n"
+        f"chelaserver launch: no launch strategy: {reason}\n"
     ]
 
 
@@ -471,7 +471,7 @@ def test_recorded_machine_characteristics(tmp_path):
         canonical
     )
     assert recorded({})(Fact("machine_characteristics")).value is None
-    broken = dict(X86, schema="inferssd-machine/0")
+    broken = dict(X86, schema="chelaserver-machine/0")
     with pytest.raises(ValueError, match="Recorded host fact machine_characteristics: schema"):
         recorded({"machine_characteristics": broken})(Fact("machine_characteristics"))
 
@@ -628,12 +628,12 @@ def test_only_the_probes_a_run_needs_are_reported_missing(tmp_path):
     machine = linux_machine(tmp_path, gpu=False)
     _, lines, _ = profile_launch(tmp_path, probes={}, runner=FakeRunner({}), machine=machine)
     missing = [line.split()[1] for line in lines if "was not found next to the server" in line]
-    assert missing == ["inferssd-ssdprobe", "inferssd-cpuprobe"]
+    assert missing == ["chelaserver-ssdprobe", "chelaserver-cpuprobe"]
     # Retrying only what failed for want of a probe measures nothing and says so once.
     runner = FakeRunner({})
     _, again, _ = profile_launch(tmp_path, probes={}, runner=runner, machine=machine)
     assert runner.calls == [] and again == [
-        "warning: inferssd-cpuprobe, inferssd-ssdprobe still not found; launching with the "
+        "warning: chelaserver-cpuprobe, chelaserver-ssdprobe still not found; launching with the "
         "saved profile, which lacks what they measure"
     ]
     # Once the probes are there, the failed sections are measured again.
@@ -651,7 +651,7 @@ def test_a_busy_profile_lock_uses_the_saved_profile(tmp_path, monkeypatch):
 
     monkeypatch.setattr(launch_machine, "exclusive", busy)
     again, lines, _ = profile_launch(tmp_path, machine=machine)
-    assert again == text and "another inferssd profile is measuring" in lines[0]
+    assert again == text and "another chela-server profile is measuring" in lines[0]
     nothing, _, _ = profile_launch(tmp_path / "fresh", machine=linux_machine(tmp_path / "fresh"))
     assert nothing is None
 
@@ -681,28 +681,28 @@ def test_unprofiled_platforms_launch_without_characteristics(tmp_path):
 
 def test_probe_lookup_order():
     present = {
-        "/opt/server/bin/inferssd-cpuprobe",
+        "/opt/server/bin/chelaserver-cpuprobe",
         "/res/ssd",
         "/res/cpu",
-        "/repo/build-linux-cpu/bin/inferssd-ssdprobe",
-        "/repo/build/bin/inferssd-memprobe",
-        "/repo/build-linux-cpu/bin/inferssd-memprobe",
+        "/repo/build-linux-cpu/bin/chelaserver-ssdprobe",
+        "/repo/build/bin/chelaserver-memprobe",
+        "/repo/build-linux-cpu/bin/chelaserver-memprobe",
     }
     resources = EngineResources("/x", (), (("ssd", "/res/ssd"), ("cpu", "/res/cpu")))
     found = probe_paths(
-        "linux", "/opt/server/bin/inferssd-server", resources, "/repo", present.__contains__
+        "linux", "/opt/server/bin/chelaserver", resources, "/repo", present.__contains__
     )
     # Next to the server first, then the descriptor, then the checkout's builds in their order.
     assert found == {
-        "cpu": "/opt/server/bin/inferssd-cpuprobe",
+        "cpu": "/opt/server/bin/chelaserver-cpuprobe",
         "ssd": "/res/ssd",
-        "memory": "/repo/build-linux-cpu/bin/inferssd-memprobe",
+        "memory": "/repo/build-linux-cpu/bin/chelaserver-memprobe",
     }
     assert probe_paths("linux", None, None, "", present.__contains__) == {}
-    windows = {"C:\\engine\\bin\\inferssd-ssdprobe.exe"}
+    windows = {"C:\\engine\\bin\\chelaserver-ssdprobe.exe"}
     assert probe_paths(
-        "windows", "C:\\engine\\bin\\inferssd-server.exe", None, "", windows.__contains__
-    ) == {"ssd": "C:\\engine\\bin\\inferssd-ssdprobe.exe"}
+        "windows", "C:\\engine\\bin\\chelaserver.exe", None, "", windows.__contains__
+    ) == {"ssd": "C:\\engine\\bin\\chelaserver-ssdprobe.exe"}
 
 
 def test_runtime_measures_once_before_the_run_directory(tmp_path, monkeypatch):
@@ -776,7 +776,7 @@ def test_dry_run_takes_characteristics_from_machine(tmp_path, monkeypatch):
 def test_launch_warns_once_for_retired_setting(tmp_path, monkeypatch, capsys):
     words, facts, _ = launch_arguments(tmp_path)
     settings = Path(words[words.index("--settings") + 1])
-    settings.write_text("inferssd-settings 1\nprefill.cpu_max_tokens=8\n")
+    settings.write_text("chelaserver-settings 1\nprefill.cpu_max_tokens=8\n")
     monkeypatch.setattr("os.environ", session({"PATH": "/bin"}, tmp_path))
     assert main(words + ["--dry-run", "--host-facts", str(facts), "--machine", str(X86_FILE)]) == 0
     warning = f"prefill.cpu_max_tokens ({settings}:2): ignoring retired setting"

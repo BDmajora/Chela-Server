@@ -1,6 +1,6 @@
 # Third-party notices
 
-The sources in this directory are InferSSD code licensed under Apache-2.0. They
+The sources in this directory are Chela Server code licensed under Apache-2.0. They
 build on ggml, whose MIT notice is in [engine/LICENSE](../../../../LICENSE).
 
 An earlier revision of this component included a CUDA float reference

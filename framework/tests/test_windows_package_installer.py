@@ -37,8 +37,8 @@ def windows_install(tmp_path):
     )
     subprocess.run([str(compiler), "/nologo", "/out:" + str(command), str(source)], check=True)
     home, bindir = tmp_path / "install with spaces", tmp_path / "bin with spaces"
-    env = dict(os.environ, INFERSSD_HOME=str(home), INFERSSD_BIN_DIR=str(bindir))
-    for key in ("INFERSSD_REF", "INFERSSD_FROM_SOURCE", "INFERSSD_RESOURCES"):
+    env = dict(os.environ, CHELASERVER_HOME=str(home), CHELASERVER_BIN_DIR=str(bindir))
+    for key in ("CHELASERVER_REF", "CHELASERVER_FROM_SOURCE", "CHELASERVER_RESOURCES"):
         env.pop(key, None)
     # The installation itself cannot find developer tools or an external Python.
     env["PATH"] = str(Path(os.environ["WINDIR"]) / "System32")
@@ -53,7 +53,7 @@ def windows_install(tmp_path):
         native=None,
         minimum_windows="10.0.10240",
     ):
-        name = f"inferssd-261109.{build}-windows-x64-{backend}"
+        name = f"chelaserver-261109.{build}-windows-x64-{backend}"
         archive = tmp_path / (name + ".zip")
         metadata = {
             "version": f"261109.{build}",
@@ -65,13 +65,13 @@ def windows_install(tmp_path):
         }
         with zipfile.ZipFile(archive, "w") as zipped:
             zipped.writestr(name + "/engine-resources.json", json.dumps(metadata))
-            zipped.write(command, name + "/bin/inferssd.exe")
-            zipped.write(command, name + "/bin/inferssd-server.exe")
+            zipped.write(command, name + "/bin/chela-server.exe")
+            zipped.write(command, name + "/bin/chelaserver.exe")
             zipped.write(command, name + "/python/python.exe")
             if member:
                 zipped.writestr(member, "escape")
         manifest = {
-            "schema": "inferssd-package 1",
+            "schema": "chelaserver-package 1",
             "platform": "windows-x64",
             "backend": backend,
             "name": name,
@@ -102,7 +102,7 @@ def windows_install(tmp_path):
             ],
             env=dict(
                 env,
-                INFERSSD_PACKAGES=listing.as_uri() if isinstance(listing, Path) else listing,
+                CHELASERVER_PACKAGES=listing.as_uri() if isinstance(listing, Path) else listing,
                 **extra,
             ),
             text=True,
@@ -118,12 +118,12 @@ def test_install_and_upgrade_prebuilt_without_developer_tools(windows_install):
     first, name = make(401)
     result = run(first)
     assert result.returncode == 0, result.stderr
-    assert (home / "current/bin/inferssd.exe").is_file()
+    assert (home / "current/bin/chela-server.exe").is_file()
     assert (home / "current").resolve().parent == home / "releases"
     assert not (home / "current" / name).exists()
-    assert "Downloading InferSSD" in result.stdout and "Unpacking InferSSD" in result.stdout
-    assert "Building InferSSD" not in result.stdout
-    assert (bindir / "inferssd.cmd").is_file()
+    assert "Downloading Chela Server" in result.stdout and "Unpacking Chela Server" in result.stdout
+    assert "Building Chela Server" not in result.stdout
+    assert (bindir / "chela-server.cmd").is_file()
     old = (home / "current").resolve()
     models = home / "models/user-model.gguf"
     models.parent.mkdir()
@@ -134,7 +134,7 @@ def test_install_and_upgrade_prebuilt_without_developer_tools(windows_install):
     assert (home / "current").resolve() != old and old.is_dir()
     assert models.read_bytes() == b"model"
     output = subprocess.check_output(
-        [str(home / "current/bin/inferssd.exe"), "--version", "--json"], env=env, text=True
+        [str(home / "current/bin/chela-server.exe"), "--version", "--json"], env=env, text=True
     )
     assert json.loads(output)["build"] == 402
 
@@ -146,10 +146,10 @@ def test_failed_package_keeps_the_working_installation(windows_install, failure)
     home, bindir, _, make, run = windows_install
     listing, _ = make(401)
     assert run(listing).returncode == 0
-    old, wrapper = (home / "current").resolve(), (bindir / "inferssd.cmd").read_bytes()
+    old, wrapper = (home / "current").resolve(), (bindir / "chela-server.cmd").read_bytes()
     member = {
         "traversal": "../outside.txt",
-        "inner-traversal": "inferssd-261109.402-windows-x64-vulkan/../outside.txt",
+        "inner-traversal": "chelaserver-261109.402-windows-x64-vulkan/../outside.txt",
     }.get(failure)
     bad, _ = make(
         402,
@@ -160,7 +160,7 @@ def test_failed_package_keeps_the_working_installation(windows_install, failure)
     result = run(bad, **flags.get(failure, {}))
     assert result.returncode != 0
     assert (home / "current").resolve() == old
-    assert (bindir / "inferssd.cmd").read_bytes() == wrapper
+    assert (bindir / "chela-server.cmd").read_bytes() == wrapper
     assert not (home / "releases/outside.txt").exists()
     assert len(list((home / "releases").iterdir())) == 1
 
@@ -195,7 +195,7 @@ def test_downloads_manifest_and_archive_over_http(windows_install):
         listing.write_text(json.dumps(manifest))
         result = run(base + listing.name)
         assert result.returncode == 0, result.stderr
-        assert (home / "current/bin/inferssd.exe").is_file()
+        assert (home / "current/bin/chela-server.exe").is_file()
     finally:
         server.shutdown()
         server.server_close()
@@ -249,7 +249,7 @@ def test_a_dropped_archive_download_resumes(windows_install):
         archive = [rng for name, rng in requests if name == manifest["file"]]
         half = manifest["size"] // 2
         assert archive == [None, f"bytes={half}-"]
-        assert (home / "current/bin/inferssd.exe").is_file()
+        assert (home / "current/bin/chela-server.exe").is_file()
     finally:
         server.shutdown()
         server.server_close()
@@ -261,7 +261,7 @@ def test_ps5_installs_deep_python_paths_without_duplicate_archive_root(
 ):
     _, _, env, make, run = windows_install
     home = tmp_path_factory.mktemp("deep") / "user data"
-    env["INFERSSD_HOME"] = str(home)
+    env["CHELASERVER_HOME"] = str(home)
     listing, name = make(401)
     relative = (
         "python/Lib/site-packages/huggingface_hub/inference/_providers/__pycache__/"
@@ -292,8 +292,8 @@ def test_installs_the_cuda_package_a_package_list_names(windows_install):
     listing, name = make_package(403, backend="cuda")
     result = run(listing)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Downloading InferSSD 261109.403, cuda" in result.stdout
-    assert (home / "current" / "bin" / "inferssd-server.exe").is_file()
+    assert "Downloading Chela Server 261109.403, cuda" in result.stdout
+    assert (home / "current" / "bin" / "chelaserver.exe").is_file()
 
 
 def test_installs_a_cuda_package_with_its_native_code_driver(windows_install):
@@ -305,7 +305,7 @@ def test_installs_a_cuda_package_with_its_native_code_driver(windows_install):
     listing, _ = make_package(405, backend="cuda", native=native)
     result = run(listing)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (home / "current" / "bin" / "inferssd-server.exe").is_file()
+    assert (home / "current" / "bin" / "chelaserver.exe").is_file()
 
 
 @pytest.mark.parametrize(
@@ -336,7 +336,7 @@ def test_no_windows_build_is_refused_by_its_number(windows_install):
     listing, _ = make_package(407, minimum_windows="10.0.99999")
     result = run(listing)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (home / "current" / "bin" / "inferssd.exe").is_file()
+    assert (home / "current" / "bin" / "chela-server.exe").is_file()
 
 
 # The status Windows' loader ends a process with when it cannot resolve an import: a function

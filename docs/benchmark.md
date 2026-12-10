@@ -16,11 +16,11 @@ The README comparisons use the **4K prompt tier**. This is the input package's l
 | Last 128 output tokens | `128 / (T256 - T128)` |
 | Total request time | Request wall time through 256 output tokens; excludes model loading, pack creation, and weight copying |
 | Speedup (×) | `engine rate / llama.cpp rate`; llama.cpp = 1.00× |
-| Request time saved | `(1 - InferSSD time / llama.cpp time) × 100%` |
+| Request time saved | `(1 - Chela Server time / llama.cpp time) × 100%` |
 
 `T128` and `T256` are cumulative generation times after prefill. The first output token comes from prefill, so the first window contains 127 subsequent decode intervals; these records consistently use the historical `128 / T128` convention. The README comparison tables use the **last 128-token window on every platform**.
 
-README rates are formatted to three decimal places without changing their numeric values; padded zeros do not imply additional measurement precision. Speedup ratios for Colibri and InferSSD use `engine rate / llama.cpp rate`, rounded half up to two decimal places from the supplied summary rates and displayed with the multiplication sign (for example, `3.16×`). The baseline is `1.00×`; ratios below `1.00×` indicate lower throughput. `N/S` means unsupported in the tested version and has no numeric rate or speedup. The ratios may differ slightly from calculations using full-precision records. Different batches, backends, and generated continuations make these comparisons of complete configurations. They do not isolate the benefit of a single optimization or support a pooled speedup across machines.
+README rates are formatted to three decimal places without changing their numeric values; padded zeros do not imply additional measurement precision. Speedup ratios for Colibri and Chela Server use `engine rate / llama.cpp rate`, rounded half up to two decimal places from the supplied summary rates and displayed with the multiplication sign (for example, `3.16×`). The baseline is `1.00×`; ratios below `1.00×` indicate lower throughput. `N/S` means unsupported in the tested version and has no numeric rate or speedup. The ratios may differ slightly from calculations using full-precision records. Different batches, backends, and generated continuations make these comparisons of complete configurations. They do not isolate the benefit of a single optimization or support a pooled speedup across machines.
 
 ## Hardware details
 
@@ -45,13 +45,13 @@ Storage probe rates are omitted from the README because they are workload-depend
 
 The configurations in this section describe the archived benchmark runs. Current deployment uses the typed interface in [Quick start](quickstart.md); the newer README rates are summary values and are not assigned the older runs' timing artifacts.
 
-**MacBook Pro · DeepSeek.** The baseline is the `vcruz305/llama.cpp` DeepSeek-support fork at `5210c7c5ed61dddaee6ed476623abf4b63093d16`. Its batch flags were omitted, giving defaults **2048/512**. InferSSD was tested at predecessor-codebase revision `8010461f77190413416387ce50b86532fad2fdb4` (merged as `aee25da468cbdbb7c72d2293f86262d6933da657`), using **4096/4096**, adaptation off, and an **8 GiB LFU** expert cache. Both use the same GGUF, prompt, template, 8/12 decode/prefill threads, Metal dense computation, and CPU routed experts. Each 4K result is one run. The baseline uses default batching; its context, threads, placement, and sampling are explicitly configured.
+**MacBook Pro · DeepSeek.** The baseline is the `vcruz305/llama.cpp` DeepSeek-support fork at `5210c7c5ed61dddaee6ed476623abf4b63093d16`. Its batch flags were omitted, giving defaults **2048/512**. Chela Server was tested at predecessor-codebase revision `8010461f77190413416387ce50b86532fad2fdb4` (merged as `aee25da468cbdbb7c72d2293f86262d6933da657`), using **4096/4096**, adaptation off, and an **8 GiB LFU** expert cache. Both use the same GGUF, prompt, template, 8/12 decode/prefill threads, Metal dense computation, and CPU routed experts. Each 4K result is one run. The baseline uses default batching; its context, threads, placement, and sampling are explicitly configured.
 
 **MacBook Pro · Colibri.** [Colibri](https://github.com/JustVugg/colibri) at commit `bf2442915d6e3dd4cdfd2eb9c2a3d2aa44a25850`, official safetensors revision `1bae0e1088993b9b82de08f59de5be5a34e42170`, native CPU backend, 8 threads, and 8 cached experts per layer (about **5.60 GiB**). DSpark and Vulkan are disabled. A benchmark patch records token ordinals/timestamps and suppresses EOS without changing compute kernels. Input token IDs match the GGUF runs; precision, backend, cache, batching, and prefill threads differ. The completed run records `passed=true` and describes this CPU configuration.
 
-**MacBook Pro · Muse.** InferSSD uses the Mac revision above, an 8 GiB LFU cache, compact Metal allocations, and `muse-spark.jinja`. The main table retains the supplied baseline prefill rate **3.140**; the archived run rounds to **3.142**.
+**MacBook Pro · Muse.** Chela Server uses the Mac revision above, an 8 GiB LFU cache, compact Metal allocations, and `muse-spark.jinja`. The main table retains the supplied baseline prefill rate **3.140**; the archived run rounds to **3.142**.
 
-**Linux / NVIDIA.** The tester-supplied summary provides 4K prefill and decode rates for all three engines on DeepSeek and for llama.cpp / InferSSD on Muse. On 2026-10-25, the tester confirmed that all three Linux systems generate 256 output tokens and report the last 128-token window. The earlier RTX 5090 thermal observations and Vulkan configuration are historical details; they are not assumed to describe these measurements.
+**Linux / NVIDIA.** The tester-supplied summary provides 4K prefill and decode rates for all three engines on DeepSeek and for llama.cpp / Chela Server on Muse. On 2026-10-25, the tester confirmed that all three Linux systems generate 256 output tokens and report the last 128-token window. The earlier RTX 5090 thermal observations and Vulkan configuration are historical details; they are not assumed to describe these measurements.
 
 Mac GGUF runs used fresh processes without warmup or OS page-cache purging. Model loading and previous I/O can affect cache state; these are not controlled cold-cache measurements.
 
@@ -68,21 +68,21 @@ The verified Mac DeepSeek GGUF runs use `mrfakename/DeepSeek-V4.1-Flash-1017-GGU
 
 The conversion paths are visible in the pinned [DeepSeek converter](https://github.com/vcruz305/llama.cpp/blob/2076412598e99127ea2554467b2b7530856895d3/conversion/deepseek.py). The Mac loading log reports **748.49B parameters** and **1,046 tensors**: 120 MXFP4, 332 Q8_0, 65 BF16, and 529 F32. The official **763B** label describes the full published checkpoint. These figures use different module coverage; the GGUF is not a lossless copy of the complete official release.
 
-The Mac llama.cpp and InferSSD runs use the same GGUF. Mac Colibri uses the official mixed-precision Safetensors described above. This is a throughput comparison of those configurations, not a test of equal model quality. Expert pack creation copies the GGUF expert payload without further quantization.
+The Mac llama.cpp and Chela Server runs use the same GGUF. Mac Colibri uses the official mixed-precision Safetensors described above. This is a throughput comparison of those configurations, not a test of equal model quality. Expert pack creation copies the GGUF expert payload without further quantization.
 
 ## Decode windows and request time
 
-All rows below use the **4K prompt tier**. Rates are token/s; times exclude model loading. Each MacBook Pro row is one archived run. These older timings do not correspond to the newer InferSSD rates in the current README.
+All rows below use the **4K prompt tier**. Rates are token/s; times exclude model loading. Each MacBook Pro row is one archived run. These older timings do not correspond to the newer Chela Server rates in the current README.
 
 | Model / system | Engine | Input tokens | First 128 (token/s) | Last 128 (token/s) | Request time (s) |
 | --- | --- | ---: | ---: | ---: | ---: |
 | DeepSeek / MacBook Pro | llama.cpp | 4104 | 0.892 | 0.873 | 982.29 |
 | DeepSeek / MacBook Pro | Colibri CPU | 4104 | 0.448 | 0.437 | 6370.66 |
-| DeepSeek / MacBook Pro | InferSSD | 4104 | 1.973 | 2.039 | 346.67 |
+| DeepSeek / MacBook Pro | Chela Server | 4104 | 1.973 | 2.039 | 346.67 |
 | Muse / MacBook Pro | llama.cpp historical | 4218 | 0.161 | 0.153 | 2972.35 |
-| Muse / MacBook Pro | InferSSD | 4201 | 0.766 | 0.766 | 862.14 |
+| Muse / MacBook Pro | Chela Server | 4201 | 0.766 | 0.766 | 862.14 |
 
-For MacBook Pro DeepSeek, prefill took **692.14 s** with llama.cpp, **218.96 s** with InferSSD, and **5792.54 s** with Colibri CPU. Colibri's complete request took **1 h 46 min 10.66 s**.
+For MacBook Pro DeepSeek, prefill took **692.14 s** with llama.cpp, **218.96 s** with Chela Server, and **5792.54 s** with Colibri CPU. Colibri's complete request took **1 h 46 min 10.66 s**.
 
 ## Reproducing a result
 

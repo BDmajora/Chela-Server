@@ -8,7 +8,7 @@
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-task.h"
-#include "inferssd/identifiers.h"
+#include "chelaserver/identifiers.h"
 #include "server-prompt-cache-fixture.h"
 #include "chat.h"
 
@@ -97,7 +97,7 @@ struct temp_dir {
 
     temp_dir() {
         path = std::filesystem::temp_directory_path() /
-            ("inferssd-prompt-cache-test-" + std::to_string(std::random_device{}()));
+            ("chelaserver-prompt-cache-test-" + std::to_string(std::random_device{}()));
         std::filesystem::create_directories(path);
     }
 
@@ -444,7 +444,7 @@ static void test_claude_code_user_part() {
     const std::string skills      = "The following skills are available for use with the Skill tool:\n\n";
     const auto env = [&](const std::string & folder, bool own) {
         return "# Environment\n" + invoked + folder + "\n - Is a git repository: " + (own ? "true" : "false") +
-               "\n - Platform: linux\n\nYou are powered by the model inferssd.\n\n" + deferred +
+               "\n - Platform: linux\n\nYou are powered by the model chelaserver.\n\n" + deferred +
                "\nCronCreate\nWebSearch" + (own ? "\nmcp__tickets__lookup_ticket" : "") + "\n\n" + skills +
                (own ? "- release-notes: Write release notes.\nGroup them by area.\n" : "") +
                "- dataviz: Charts.\nTRIGGER when a chart is asked for.\n- init: Initialize.\n\n"
@@ -468,7 +468,7 @@ static void test_claude_code_user_part() {
     };
     const std::string lead   = "You have been invoked in the following environment: \n";
     const std::string shared = "# Environment\n" + lead + " - Platform: linux\n\n"
-                               "You are powered by the model inferssd.\n\n" + deferred + "\nCronCreate\nWebSearch\n\n" +
+                               "You are powered by the model chelaserver.\n\n" + deferred + "\nCronCreate\nWebSearch\n\n" +
                                skills + "- dataviz: Charts.\nTRIGGER when a chart is asked for.\n- init: Initialize.\n\n";
     const std::string user_part = invoked + "/work/project\n - Is a git repository: true\n\n" + deferred +
                                   "\nmcp__tickets__lookup_ticket\n\n" +
@@ -739,7 +739,7 @@ static void test_chat_request_reports_branch_points() {
     require(context_points(data_params) == std::vector<std::string>({ context }), "in the user's context");
     require(!data_params.contains(SERVER_USER_CONTEXT_DATA_CHARS), "the request field is not passed on");
 
-    // data that names the folder of a plugin's version, which the model sees as 0.0.0 (inferssd/identifiers.h): the
+    // data that names the folder of a plugin's version, which the model sees as 0.0.0 (chelaserver/identifiers.h): the
     // data is shorter in the prompt than as sent, and the point is still where it starts
     const std::string plugin_data =
         "\n\n## Approved command prefixes\n- [\"/opt/.codex/plugins/cache/tools/run/26.1123.11515/bin/run\"]";

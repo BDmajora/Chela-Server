@@ -20,11 +20,11 @@ assigns each new issue to an owner.
 
 - Work on a short branch name without `/` and without the name of the tool that produced the change.
 - Keep each pull request to one concern. Separate numerical or algorithm changes from source-layout changes.
-- A fix to code that InferSSD takes from llama.cpp is accepted here when the problem affects InferSSD: show it
-  in InferSSD, keep the change to what the fix needs and say whether current llama.cpp has the same problem.
+- A fix to code that Chela Server takes from llama.cpp is accepted here when the problem affects Chela Server: show it
+  in Chela Server, keep the change to what the fix needs and say whether current llama.cpp has the same problem.
   Sending the fix to [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) as well is welcome; a problem
-  that does not affect InferSSD belongs there only. With the `upstream` alias from [Checks](#checks),
-  `git diff upstream:src/llama-vocab.cpp HEAD:engine/src/llama-vocab.cpp` shows what InferSSD changed in a file.
+  that does not affect Chela Server belongs there only. With the `upstream` alias from [Checks](#checks),
+  `git diff upstream:src/llama-vocab.cpp HEAD:engine/src/llama-vocab.cpp` shows what Chela Server changed in a file.
 - Pull requests are squash-merged, so the pull request title becomes the commit title on `main`.
 - Keep internal code names, task numbers, machine names, run IDs, credentials, personal paths, private
   addresses and links to private repositories out of code, branch names, commits, pull requests and issues.
@@ -61,7 +61,7 @@ cuda, metal: fix expert staging
 | `cpu` | CPU backend and CPU expert executor |
 | `server` | HTTP server, prompt cache and request lifecycle |
 | `model` | Model architectures, chat templates and conversion |
-| `framework` | The `inferssd` Python package |
+| `framework` | The `chelaserver` Python package |
 | `bench` | Benchmark and measurement tools |
 | `ci` | Workflows and CI tooling |
 | `docs` | Documentation |
@@ -92,13 +92,13 @@ git branch upstream 8884f8314ce8ea96d62cd602b6bbf7fc25758a09
 ```
 
 Commit `8884f83` in the history of `main` holds the llama.cpp revision named in [NOTICE](NOTICE) without
-InferSSD changes. No remote `upstream` branch is required.
+Chela Server changes. No remote `upstream` branch is required.
 
 ```sh
 python3 -m pip install ./framework pytest
 python3 -m pytest -q bench/tests framework/tests
-python3 scripts/inferssd/check-layering.py
-python3 scripts/inferssd/check-layout.py
+python3 scripts/chelaserver/check-layering.py
+python3 scripts/chelaserver/check-layout.py
 python3 scripts/public-scan.py --skip upstream origin/main..HEAD
 gitleaks git --log-opts="origin/main..HEAD"
 ```
@@ -130,7 +130,7 @@ to `main`; a failure on `main` is fixed or reverted.
 
 - Explain the concrete behavior, its cause and the evidence for the change.
 - Include a regression test for a behavior fix; use synthetic inputs where possible. Add a test that needs no
-  GPU or model to hosted CI with `inferssd_ci_test` (see [testing](docs/testing.md)).
+  GPU or model to hosted CI with `chelaserver_ci_test` (see [testing](docs/testing.md)).
 - Keep placement decisions general and derived from measured costs, without machine-specific shortcuts.
 - Shared code is built for every backend (CPU, CUDA, ROCm, Vulkan and Metal; the CUDA sources also build
   ROCm) and every operating system (Linux, macOS and Windows). Keep it building on each and say in the pull

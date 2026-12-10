@@ -330,50 +330,50 @@ void server_turn_memory_record(const common_chat_msg & msg, const std::string & 
 // A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the
 // second of its two leading system messages holds the user's context and the first the app's own text, so the
 // shared prefix ends with the first. oaicompat_chat_params_parse reads and removes it.
-inline constexpr const char * SERVER_USER_CONTEXT_SYSTEM_MESSAGE = "inferssd_user_context_system_message";
+inline constexpr const char * SERVER_USER_CONTEXT_SYSTEM_MESSAGE = "chelaserver_user_context_system_message";
 
 // A chat request field set with SERVER_USER_CONTEXT_SYSTEM_MESSAGE: the number of characters at the end of the
 // user's context that are data the user adds to over time or chooses (the commands approved, the tools deferred, the
 // sections of a detail mode), moved there so that the context before them stays the same
 // (server_chat_convert_responses_to_chatcmpl). The server keeps a state where they start. oaicompat_chat_params_parse
-// reads and removes it, and counts the data again once the identifiers' stand-ins are in it (inferssd/identifiers.h).
-inline constexpr const char * SERVER_USER_CONTEXT_DATA_CHARS = "inferssd_user_context_data_chars";
+// reads and removes it, and counts the data again once the identifiers' stand-ins are in it (chelaserver/identifiers.h).
+inline constexpr const char * SERVER_USER_CONTEXT_DATA_CHARS = "chelaserver_user_context_data_chars";
 
 // A chat request field set with SERVER_USER_CONTEXT_DATA_CHARS when the data opens with the sections of a detail mode,
 // which every user of the mode has: their number of characters, from the data's start (after the blank line before
 // it). The user's own data follows them (the skills of the user's own roots, the commands approved, the tools
 // deferred, the tools of the user's MCP servers), and the server keeps a state where it starts as well.
 // oaicompat_chat_params_parse reads and removes it.
-inline constexpr const char * SERVER_USER_CONTEXT_MODE_DATA_CHARS = "inferssd_user_context_mode_data_chars";
+inline constexpr const char * SERVER_USER_CONTEXT_MODE_DATA_CHARS = "chelaserver_user_context_mode_data_chars";
 
 // A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the
 // names of the tools that the request's user context offers as text at its end, with the data there (the tools of the
-// MCP servers that not every user of the app has, see inferssd/app-versions.h). oaicompat_chat_params_parse reads and
+// MCP servers that not every user of the app has, see chelaserver/app-versions.h). oaicompat_chat_params_parse reads and
 // removes it, renders the prompt without them, and builds the grammar and the parser of the reply with every tool.
-inline constexpr const char * SERVER_CONTEXT_TOOLS = "inferssd_context_tools";
+inline constexpr const char * SERVER_CONTEXT_TOOLS = "chelaserver_context_tools";
 
-// A chat request field set when an app profile matched (inferssd/app-versions.h): the canonical rendered tool order
+// A chat request field set when an app profile matched (chelaserver/app-versions.h): the canonical rendered tool order
 // for that app and system, so known tools stay in reference order and new or schema-changed tools move to the end
 // (server_order_tools). oaicompat_chat_params_parse reads and removes it.
-inline constexpr const char * SERVER_CANONICAL_TOOLS = "inferssd_canonical_tools";
+inline constexpr const char * SERVER_CANONICAL_TOOLS = "chelaserver_canonical_tools";
 
 // A chat request field set alongside SERVER_CANONICAL_TOOLS: names of non-context tools whose schema contract did not
 // match the profile (or that are excluded by per-tool max_version), so server_order_tools places them after all
 // matched canonical tools. oaicompat_chat_params_parse reads and removes it.
-inline constexpr const char * SERVER_UNMATCHED_TOOLS = "inferssd_unmatched_tools";
+inline constexpr const char * SERVER_UNMATCHED_TOOLS = "chelaserver_unmatched_tools";
 
 // A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the
 // names of its custom tools as the prompt offers them, each a function of the one string argument "input".
 // oaicompat_chat_params_parse offers them after the other tools (server_order_tools) and passes the field on; the task
 // keeps it (task_params::custom_tools), and the Responses output calls these tools with custom_tool_call items.
-inline constexpr const char * SERVER_CUSTOM_TOOLS = "inferssd_custom_tools";
+inline constexpr const char * SERVER_CUSTOM_TOOLS = "chelaserver_custom_tools";
 
 // A chat request field set by the conversion of a Responses request whose tools hold Codex's code-mode exec
-// (inferssd/code-mode.h): {"exec": <exec as the prompt would name it>, "tools": {<a tool exec declares, offered in
+// (chelaserver/code-mode.h): {"exec": <exec as the prompt would name it>, "tools": {<a tool exec declares, offered in
 // its place>: <whether it takes a string>, ...}}. oaicompat_chat_params_parse offers these tools after the other tools,
 // as it does custom tools (server_order_tools), and passes the field on; the task keeps it (task_params::code_mode),
 // and the Responses output makes each call of one an exec call (server_code_mode_input).
-inline constexpr const char * SERVER_CODE_MODE = "inferssd_code_mode";
+inline constexpr const char * SERVER_CODE_MODE = "chelaserver_code_mode";
 
 // A chat request field set by the conversion of an Anthropic Messages request (server_chat_convert_anthropic_to_oai):
 // the number of characters at the start of the first user message's text (its text parts in order) that are the
@@ -384,27 +384,27 @@ inline constexpr const char * SERVER_CODE_MODE = "inferssd_code_mode";
 // conversation with, up to the date and the time zone, moved to its end. The server keeps a state there, the context
 // prefix.
 // oaicompat_chat_params_parse reads and removes it, and counts the characters again once the identifiers' stand-ins
-// are in them (inferssd/identifiers.h).
-inline constexpr const char * SERVER_FIRST_USER_CONTEXT_CHARS = "inferssd_first_user_context_chars";
+// are in them (chelaserver/identifiers.h).
+inline constexpr const char * SERVER_FIRST_USER_CONTEXT_CHARS = "chelaserver_first_user_context_chars";
 
 // A chat request field set with SERVER_FIRST_USER_CONTEXT_CHARS by the conversion of a Claude Code request whose
 // working directories went to the user's part of the environment, after the state the server keeps
 // (server_chat_convert_anthropic_to_oai): they then keep their place under the home's stand-in, and only the folder
 // of Claude Code's memory for the project, in the system prompt, gets the stand-in of a project folder
-// (inferssd/identifiers.h), so a folder beside the working directory is where the model sees it.
+// (chelaserver/identifiers.h), so a folder beside the working directory is where the model sees it.
 // oaicompat_chat_params_parse reads and removes it.
-inline constexpr const char * SERVER_WORKING_DIRECTORIES_AS_IS = "inferssd_working_directories_as_is";
+inline constexpr const char * SERVER_WORKING_DIRECTORIES_AS_IS = "chelaserver_working_directories_as_is";
 
 // A chat request field set with SERVER_FIRST_USER_CONTEXT_CHARS: sorted non-overlapping [offset, length] byte ranges
 // inside the first user message's concatenated text (at or after SERVER_FIRST_USER_CONTEXT_CHARS) holding optional
 // user-owned context (custom skills, deferred MCP names, CLAUDE.md / gitStatus reminders, user MCP tool text) that
 // may be dropped when first-turn prefill exceeds the time budget. oaicompat_chat_params_parse reads and removes it.
-inline constexpr const char * SERVER_FIRST_USER_TRIM_RANGES = "inferssd_first_user_trim_ranges";
+inline constexpr const char * SERVER_FIRST_USER_TRIM_RANGES = "chelaserver_first_user_trim_ranges";
 
 // A chat request flag set when the caller supplied a published prefix digest (X-WiCi-Prefill-Prefix): instructs
 // oaicompat_chat_params_parse to record generic splice boundaries (and shown-only tool syntax when context tools are
 // separated out). oaicompat_chat_params_parse reads and removes it.
-inline constexpr const char * SERVER_PINNED_PREFIX = "inferssd_pinned_prefix";
+inline constexpr const char * SERVER_PINNED_PREFIX = "chelaserver_pinned_prefix";
 
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */

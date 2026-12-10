@@ -1,7 +1,7 @@
 name: Docker
 
 # The CUDA image for Linux (scripts/docker/cuda.Dockerfile), for x86-64 and arm64, each built on a runner
-# of its own architecture. A release pushes both to ghcr.io/<owner>/inferssd as
+# of its own architecture. A release pushes both to ghcr.io/<owner>/chelaserver as
 # <version>-cuda-<arch>, then one tag of both, <version>-cuda, and moves cuda to it. A pull request
 # that changes the image builds the same two without pushing them. See docs/docker.md.
 on:
@@ -45,7 +45,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || (github.repository == 'wici-ai/inferssd' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (vars.INFERSSD_LINUX_DOCKER_RUNNER || vars.INFERSSD_LINUX_BUILD_RUNNER)) || ((github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository)) && vars.INFERSSD_LINUX_HEAVY_TEST_RUNNER) || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || (github.repository == 'wici-ai/inferssd' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (vars.CHELASERVER_LINUX_DOCKER_RUNNER || vars.CHELASERVER_LINUX_BUILD_RUNNER)) || ((github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CHELASERVER_LINUX_HEAVY_TEST_RUNNER) || 'ubuntu-24.04' }}
     timeout-minutes: 300
     permissions:
       contents: read
@@ -69,10 +69,10 @@ jobs:
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           tag="${RELEASE_TAG:-pr}-cuda-${{ matrix.arch }}"
-          docker build -f scripts/docker/cuda.Dockerfile --build-arg INFERSSD_RELEASE_TAG="$RELEASE_TAG" -t "$image:$tag" .
+          docker build -f scripts/docker/cuda.Dockerfile --build-arg CHELASERVER_RELEASE_TAG="$RELEASE_TAG" -t "$image:$tag" .
           docker run --rm "$image:$tag" serve --help > /dev/null
           version=$(docker run --rm --entrypoint python3 "$image:$tag" -c \
-            'import json; print(json.load(open("/opt/inferssd/engine-resources.json"))["version"])')
+            'import json; print(json.load(open("/opt/chelaserver/engine-resources.json"))["version"])')
           echo "Built $image:$tag, engine $version."
           if [ -n "$RELEASE_TAG" ] && [ "$version" != "$RELEASE_TAG" ]; then
             echo "::error::The engine's version $version is not the release's, $RELEASE_TAG."

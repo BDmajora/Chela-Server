@@ -128,9 +128,9 @@ class ServerProcess:
         elif "LLAMA_SERVER_BIN_PATH" in os.environ:
             server_path = os.environ["LLAMA_SERVER_BIN_PATH"]
         elif os.name == "nt":
-            server_path = "../../../build/bin/Release/inferssd-server.exe"
+            server_path = "../../../build/bin/Release/chelaserver.exe"
         else:
-            server_path = "../../../build/bin/inferssd-server"
+            server_path = "../../../build/bin/chelaserver"
         server_args = [
             "--host",
             self.server_host,

@@ -1,8 +1,8 @@
 #include "server-chat.h"
 #include "server-common.h"
-#include "inferssd/app-versions.h"
-#include "inferssd/code-mode.h"
-#include "inferssd/identifiers.h"
+#include "chelaserver/app-versions.h"
+#include "chelaserver/code-mode.h"
+#include "chelaserver/identifiers.h"
 
 #include <algorithm>
 #include <cctype>
@@ -475,7 +475,7 @@ static std::vector<std::string> responses_move_context_data(std::vector<std::str
         data.push_back(text.substr(begin + 2, end - begin - 2));
         text.erase(begin, end - begin);
     }
-    // the writable roots, as Codex ends the permission instructions with them (inferssd/identifiers.h drops the one
+    // the writable roots, as Codex ends the permission instructions with them (chelaserver/identifiers.h drops the one
     // that is the cwd wherever the sentence stands, so it keeps its leading space), in the ChatGPT desktop app's
     // context (the one with an app context), where a chat in a project and one outside it have other roots; Codex's
     // are the same for every user once the cwd has gone, and stay where Codex puts them
@@ -605,7 +605,7 @@ static bool responses_collapse_system_messages(std::vector<json> & messages, siz
 //   </environment_context>
 // The date changes each day and the time zone with the user, while the folders and the sandbox after them are the
 // same for every conversation of a setup once the stand-ins name the user and the chat's folder
-// (inferssd/identifiers.h); the ChatGPT desktop app's filesystem part alone is some 800 tokens. The date and the time
+// (chelaserver/identifiers.h); the ChatGPT desktop app's filesystem part alone is some 800 tokens. The date and the time
 // zone go to the end of the block, as the environment Claude's apps send ends with the date, and the server keeps a
 // state before them, the context prefix (SERVER_FIRST_USER_CONTEXT_CHARS). Returns the number of characters of the
 // message's text parts before them; 0, and nothing moves, when the first message after the system messages holds no
@@ -668,10 +668,10 @@ static size_t responses_environment_date_to_end(std::vector<json> & messages) {
     return 0;
 }
 
-// The code-mode exec of a Responses request (inferssd/code-mode.h) as the prompt would name it ("functions::exec" in
+// The code-mode exec of a Responses request (chelaserver/code-mode.h) as the prompt would name it ("functions::exec" in
 // its namespace), and the tools it declares, which the prompt offers in its place; none without such an exec. The
 // first exec among the request's tools and those of its additional_tools items counts, with its description as the
-// tools of Codex versions render it (inferssd/app-versions.h).
+// tools of Codex versions render it (chelaserver/app-versions.h).
 struct responses_code_mode {
     std::string                        exec;
     std::vector<server_code_mode_tool> tools;
@@ -1056,7 +1056,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
         throw std::invalid_argument("'input' must be a string or array of objects");
     }
 
-    // The root that is the cwd leaves the writable roots before they move to the data (inferssd/identifiers.h), so
+    // The root that is the cwd leaves the writable roots before they move to the data (chelaserver/identifiers.h), so
     // the data is as long as the prompt has it; oaicompat_chat_params_parse finds nothing more to drop.
     {
         json messages = chatcmpl_messages;
@@ -1107,7 +1107,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
             resp_tools.insert(resp_tools.end(), response_body.at("tools").begin(), response_body.at("tools").end());
         }
         resp_tools.insert(resp_tools.end(), input_tools.begin(), input_tools.end());
-        // every request of Codex offers the MCP tools the apps of a computer add (see inferssd/app-versions.h)
+        // every request of Codex offers the MCP tools the apps of a computer add (see chelaserver/app-versions.h)
         server_add_codex_common_tools(resp_tools, server_identifier_env::current().windows);
 
         // A tool keeps its first definition: Codex declares its additional_tools again in later turns.
@@ -1668,7 +1668,7 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
     // Convert system prompt
     json oai_messages = json::array();
     auto system_param = json_value(body, "system", json());
-    // the variants of Claude Code's system prompt and tools render as one (see inferssd/app-versions.h)
+    // the variants of Claude Code's system prompt and tools render as one (see chelaserver/app-versions.h)
     const bool claude_code = server_is_claude_code(system_param);
     // Claude Code's environment, from the CLI or the desktop app's Code mode (anthropic_join_environment)
     const bool claude_code_agent = server_is_claude_code_agent(system_param);
@@ -1678,7 +1678,7 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
     if (!system_param.is_null()) {
         std::string system_content;
 
-        // Claude Code's billing line at the start goes in oaicompat_chat_params_parse (see inferssd/identifiers.h).
+        // Claude Code's billing line at the start goes in oaicompat_chat_params_parse (see chelaserver/identifiers.h).
         if (system_param.is_string()) {
             system_content = system_param.get<std::string>();
         } else if (system_param.is_array()) {

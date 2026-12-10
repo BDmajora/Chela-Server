@@ -8,7 +8,7 @@
 #include "base64.hpp"
 
 #include "server-common.h"
-#include "inferssd/identifiers.h"
+#include "chelaserver/identifiers.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1349,7 +1349,7 @@ static constexpr size_t SERVER_TOOL_SUBGROUP_CHARS      = 18000;
 static constexpr size_t SERVER_TOOL_SUBGROUP_TAIL_CHARS = 9000;
 
 // The tools in the order every user of an app shares the most of. When canonical_tools is non-empty (from a matched
-// app profile, inferssd/app-versions.h), tools in canonical_tools whose schema contract matched (not in
+// app profile, chelaserver/app-versions.h), tools in canonical_tools whose schema contract matched (not in
 // unmatched_tools) come first in canonical_tools order, and any unknown or schema-changed tools follow them sorted
 // deterministically by (is_custom, server_tool_set, name). Without canonical_tools: the client's own tools as sent,
 // then MCP servers sorted by server name, then custom and code-mode tools as sent. Returns the end of each group and
@@ -1478,7 +1478,7 @@ json oaicompat_chat_params_parse(
     // The line Claude Code bills by goes, so do the time zone and the account name in the Claude desktop app's
     // environment block and the writable root of Codex that is its cwd, and stand-ins take the place of the
     // identifiers of the user and the session, so that the context an app starts every conversation with is the same
-    // prompt (see inferssd/identifiers.h).
+    // prompt (see chelaserver/identifiers.h).
     const bool user_context_system = json_value(body, SERVER_USER_CONTEXT_SYSTEM_MESSAGE, false);
     body.erase(SERVER_USER_CONTEXT_SYSTEM_MESSAGE);
     size_t user_context_data_chars = user_context_system ? json_value(body, SERVER_USER_CONTEXT_DATA_CHARS, (size_t) 0) : 0;

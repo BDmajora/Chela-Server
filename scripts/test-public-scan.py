@@ -92,7 +92,7 @@ class CompanyNameTests(unittest.TestCase):
                     self.assertEqual(self.findings(text, strict), (0, ""))
 
     def test_other_company_spellings_are_blocked(self):
-        for text in ("WI" + "CI-InferSSD", "WI" + "CI InferSSD", "wi" + "ci.air", "wi" + "ci.ai.example"):
+        for text in ("WI" + "CI-ChelaServer", "WI" + "CI Chela Server", "wi" + "ci.air", "wi" + "ci.ai.example"):
             with self.subTest(text=text):
                 self.assertEqual(self.findings(text, True)[0], 1)
                 result, output = self.findings(text, False)

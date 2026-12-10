@@ -3,7 +3,7 @@
 #include "../../../ggml/src/ggml-cpu/ggml-cpu.c"
 #include "routed-math.inc"
 
-bool inferssd_test_routed_matmul(struct ggml_tensor * output, void * work, size_t work_size) {
+bool chelaserver_test_routed_matmul(struct ggml_tensor * output, void * work, size_t work_size) {
     if (!output || !work || output->op != GGML_OP_MUL_MAT_ID) { return false; }
     struct ggml_threadpool_params options = ggml_threadpool_params_default(1);
     struct ggml_threadpool * pool = ggml_threadpool_new(&options);

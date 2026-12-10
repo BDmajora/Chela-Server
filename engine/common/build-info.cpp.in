@@ -7,7 +7,7 @@ int LLAMA_BUILD_NUMBER = @LLAMA_BUILD_NUMBER@;
 char const * LLAMA_COMMIT = "@LLAMA_BUILD_COMMIT@";
 char const * LLAMA_COMPILER = "@BUILD_COMPILER@";
 char const * LLAMA_BUILD_TARGET = "@BUILD_TARGET@";
-char const * INFERSSD_VERSION = "@INFERSSD_VERSION@";
+char const * CHELASERVER_VERSION = "@CHELASERVER_VERSION@";
 
 int llama_build_number(void) {
     return LLAMA_BUILD_NUMBER;
@@ -25,22 +25,22 @@ const char * llama_build_target(void) {
     return LLAMA_BUILD_TARGET;
 }
 
-const char * inferssd_version(void) {
-    return INFERSSD_VERSION;
+const char * chelaserver_version(void) {
+    return CHELASERVER_VERSION;
 }
 
-const char * inferssd_build_name(void) {
-    static std::string s = std::string("InferSSD ") +
-        (*INFERSSD_VERSION ? std::string(INFERSSD_VERSION) + " " : "") + "(" + LLAMA_COMMIT + ")";
+const char * chelaserver_build_name(void) {
+    static std::string s = std::string("Chela Server ") +
+        (*CHELASERVER_VERSION ? std::string(CHELASERVER_VERSION) + " " : "") + "(" + LLAMA_COMMIT + ")";
     return s.c_str();
 }
 
 const char * llama_build_info(void) {
-    static std::string s = *INFERSSD_VERSION ? std::string(INFERSSD_VERSION) + "-" + LLAMA_COMMIT : LLAMA_COMMIT;
+    static std::string s = *CHELASERVER_VERSION ? std::string(CHELASERVER_VERSION) + "-" + LLAMA_COMMIT : LLAMA_COMMIT;
     return s.c_str();
 }
 
 void llama_print_build_info(void) {
-    fprintf(stderr, "%s: %s\n",                   __func__, inferssd_build_name());
+    fprintf(stderr, "%s: %s\n",                   __func__, chelaserver_build_name());
     fprintf(stderr, "%s: built with %s for %s\n", __func__, llama_compiler(), llama_build_target());
 }

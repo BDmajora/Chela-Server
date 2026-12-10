@@ -38,7 +38,7 @@
 #include <time.h>
 #include <unistd.h>
 #else
-#error "InferSSD platform layer: unsupported OS"
+#error "Chela Server platform layer: unsupported OS"
 #endif
 
 namespace ssd { namespace platform {

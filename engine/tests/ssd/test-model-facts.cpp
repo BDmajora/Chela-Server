@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // llama_ssd_model_facts: a model's facts as the engine would load it, from its headers alone.
 // usage: test-ssd-model-facts FIXTURE   (FIXTURE: the split toy model's facts, which the framework's tests read too;
-//        INFERSSD_UPDATE_FIXTURES=1 rewrites it)
+//        CHELASERVER_UPDATE_FIXTURES=1 rewrites it)
 #include "llama-ssd.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -99,7 +99,7 @@ static uint64_t read_of(uint64_t offset, uint64_t bytes) { return ssd_expert_rea
 // MODEL with its files named in FIXTURE's directory, "<dir>", equals FIXTURE: the facts are one format for both sides.
 static void contract(json model, const std::string & fixture) {
     for (auto & file : model["files"]) { file = "<dir>/" + std::filesystem::path(file.get<std::string>()).filename().string(); }
-    const char * update = std::getenv("INFERSSD_UPDATE_FIXTURES");
+    const char * update = std::getenv("CHELASERVER_UPDATE_FIXTURES");
     if (update && std::string(update) == "1") {
         std::ofstream(fixture, std::ios::binary) << model.dump(1) << "\n";
         return;
@@ -365,7 +365,7 @@ int main(int argc, char ** argv) {
     }
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const std::filesystem::path directory =
-        std::filesystem::temp_directory_path() / ("inferssd-model-facts-" + std::to_string(stamp));
+        std::filesystem::temp_directory_path() / ("chelaserver-model-facts-" + std::to_string(stamp));
     std::filesystem::create_directories(directory);
     int status = 0;
     try {

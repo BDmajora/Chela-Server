@@ -19,24 +19,24 @@ from test_machine_probes import FakeRunner
 from test_strategy_estimate import MAC
 from test_strategy_inputs import Q8_0, EngineHost, engine_facts, moe, recorded_facts
 
-from inferssd.app import catalog, hub
-from inferssd.engine import decode_steps
-from inferssd.launch.live import LiveArtifacts
-from inferssd.launch.recorded import RecordedArtifacts
-from inferssd.launch.typed import draft_head, head_model
-from inferssd.launch.types import Fact, LaunchInput
-from inferssd.machine.characteristics import dumps
-from inferssd.machine.identity import Command
-from inferssd.machine.store import save
-from inferssd.strategy.drafting import drafting, routed_ms
-from inferssd.strategy.estimate import decode_estimate
-from inferssd.strategy.inputs import (
+from chelaserver.app import catalog, hub
+from chelaserver.engine import decode_steps
+from chelaserver.launch.live import LiveArtifacts
+from chelaserver.launch.recorded import RecordedArtifacts
+from chelaserver.launch.typed import draft_head, head_model
+from chelaserver.launch.types import Fact, LaunchInput
+from chelaserver.machine.characteristics import dumps
+from chelaserver.machine.identity import Command
+from chelaserver.machine.store import save
+from chelaserver.strategy.drafting import drafting, routed_ms
+from chelaserver.strategy.estimate import decode_estimate
+from chelaserver.strategy.inputs import (
     RuntimeFacts,
     facts_from_engine,
     model_facts_from,
     model_facts_json,
 )
-from inferssd.strategy.weights import dense_weights
+from chelaserver.strategy.weights import dense_weights
 
 FLASH = "Qwen3.8-Flash-Next-IQ4_XS-00001-of-00003.gguf"
 
@@ -499,7 +499,7 @@ def test_the_estimates_take_a_kept_measurement_of_the_model(tmp_path):
     profile, runtime = gpu_machine()
     saved = tmp_path / "machine.json"
     save(profile, saved)
-    server = build / "bin" / "inferssd-server"
+    server = build / "bin" / "chelaserver"
     server.write_bytes(b"server build")
     raw = engine_facts(*moe("qwen4exp", layers=2, **FLASH_SHAPE), path=paths[0])
     exported = tmp_path / "facts.json"
@@ -515,7 +515,7 @@ def test_the_estimates_take_a_kept_measurement_of_the_model(tmp_path):
 
     priced = dense_ms()
     # A launch on this machine and engine measured the model with any arguments.
-    kept = tmp_path / "state" / "inferssd" / decode_steps.FILENAME
+    kept = tmp_path / "state" / "chelaserver" / decode_steps.FILENAME
     entry = {
         "key": "k",
         "server_sha256": decode_steps.file_sha256(str(server)),
@@ -732,12 +732,12 @@ def test_gpu_homed_kept_measurement_avoids_double_counting_and_skips_spilled_bud
     profile, runtime = gpu_machine()
     saved = tmp_path / "machine.json"
     save(profile, saved)
-    server = build / "bin" / "inferssd-server"
+    server = build / "bin" / "chelaserver"
     server.write_bytes(b"server build")
     raw = engine_facts(*moe("qwen4exp", layers=2, **FLASH_SHAPE), path=paths[0])
     exported = tmp_path / "facts.json"
     exported.write_text(json.dumps(raw))
-    kept = tmp_path / "state" / "inferssd" / decode_steps.FILENAME
+    kept = tmp_path / "state" / "chelaserver" / decode_steps.FILENAME
     gpu_homed_measurement = {
         "version": 1,
         "steps": 8,
@@ -845,7 +845,7 @@ def test_cold_one_row_outlier_is_clamped_while_preserving_raw_probe_log(tmp_path
 
 @linux_launch
 def test_breakeven_acceptance_gate_rejects_marginal_heads_and_admits_strong_ones(tmp_path):
-    from inferssd.strategy.launch import MAX_BREAKEVEN_ACCEPTANCE
+    from chelaserver.strategy.launch import MAX_BREAKEVEN_ACCEPTANCE
 
     assert MAX_BREAKEVEN_ACCEPTANCE == 0.88
 
@@ -893,7 +893,7 @@ def test_breakeven_acceptance_gate_rejects_marginal_heads_and_admits_strong_ones
 
 
 def test_decode_steps_optional_homes_validation():
-    from inferssd.contracts import ContractError
+    from chelaserver.contracts import ContractError
 
     assert decode_steps.validate(PAYS) == PAYS
     with_homes = dict(PAYS, homes={"held": 0, "target": 40, "total": 41, "plain_target_fits": True})

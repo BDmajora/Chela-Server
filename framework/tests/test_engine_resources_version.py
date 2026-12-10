@@ -51,7 +51,7 @@ def clone(tmp_path):
     git(engine, "commit", "-q", "--allow-empty", "-m", "first")
     build = tmp_path / "build"
     (build / "bin").mkdir(parents=True)
-    server = build / "bin/inferssd-server"
+    server = build / "bin/chelaserver"
     server.write_text("#!/bin/sh\nexit 0\n")
     server.chmod(0o755)
     (build / "CMakeCache.txt").write_text("")
@@ -61,7 +61,7 @@ def clone(tmp_path):
 def resources(clone, **environ):
     engine, build = clone
     output = build / "resources.json"
-    inherited = {k: v for k, v in os.environ.items() if k != "INFERSSD_RELEASE_TAG"}
+    inherited = {k: v for k, v in os.environ.items() if k != "CHELASERVER_RELEASE_TAG"}
     result = subprocess.run(
         [
             sys.executable,
@@ -110,8 +110,8 @@ def test_a_tagged_commit_is_its_release(clone):
 
 def test_the_release_workflow_names_the_tag_it_is_about_to_create(clone):
     commits(clone, 1)
-    assert resources(clone, INFERSSD_RELEASE_TAG="261119.2") == ("261119.2", "261119.2")
-    refused = resources(clone, INFERSSD_RELEASE_TAG="261119.1")
+    assert resources(clone, CHELASERVER_RELEASE_TAG="261119.2") == ("261119.2", "261119.2")
+    refused = resources(clone, CHELASERVER_RELEASE_TAG="261119.1")
     assert refused.returncode != 0 and "not this build's version" in refused.stderr
 
 

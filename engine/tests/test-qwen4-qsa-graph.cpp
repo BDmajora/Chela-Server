@@ -768,7 +768,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     llama_backend_init();
 
-    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "inferssd-test-qwen4-qsa-graph";
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "chelaserver-test-qwen4-qsa-graph";
     std::filesystem::create_directories(tmp);
     const auto small_path = tmp / "qwen4exp-4l-small.gguf";
     const auto long4_path = tmp / "qwen4exp-4l-long.gguf";

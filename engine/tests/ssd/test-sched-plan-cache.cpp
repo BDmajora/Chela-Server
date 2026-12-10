@@ -198,7 +198,7 @@ bool test_plan_detach_swap_and_epoch(ggml_backend_t cpu) {
 
 // Verifies unified SSD scheduler compatibility:
 // 1. plan_detach / plan_swap succeeds when ssd_hooks != NULL and n_stream == 0 (the unified
-//    --defer-experts / inferssd path with GPU-resident dense weights) via prepare/reserve/alloc_prepared.
+//    --defer-experts / chelaserver path with GPU-resident dense weights) via prepare/reserve/alloc_prepared.
 // 2. ggml_gallocr_alloc_reserved growth bumps ggml_gallocr_get_buffer_epoch and invalidates a detached plan.
 bool test_ssd_hooks_prepared_plan_and_alloc_reserved_epoch(ggml_backend_t cpu) {
     constexpr int32_t k = 16;

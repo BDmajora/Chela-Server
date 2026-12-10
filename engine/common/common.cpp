@@ -5,6 +5,7 @@
 #include "common.h"
 #include "fit.h"
 #include "log.h"
+#include "model-files.h"
 #include "llama.h"
 #include "sampling.h"
 #include "unicode.h"
@@ -444,7 +445,7 @@ void common_init() {
     const char * build_type = " (debug)";
 #endif
 
-    LOG_DBG("%s with %s for %s%s\n", inferssd_build_name(), llama_compiler(), llama_build_target(), build_type);
+    LOG_DBG("%s with %s for %s%s\n", chelaserver_build_name(), llama_compiler(), llama_build_target(), build_type);
 }
 
 std::string common_params_get_system_info(const common_params & params) {
@@ -1215,6 +1216,13 @@ common_init_result::common_init_result(
         common_params & params,
         const common_before_context_fn & before_context) :
     pimpl(new impl{}) {
+    try {
+        common_model_resolve_files(params.model);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return;
+    }
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 

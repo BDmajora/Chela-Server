@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Build inferssd-server for AMD GPUs through ROCm. See ./build.sh --help.
+# Build chelaserver for AMD GPUs through ROCm. See ./build.sh --help.
 set -euo pipefail
 
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 build_dir=$repo_dir/build-linux-rocm
-binary=$build_dir/bin/inferssd-server
+binary=$build_dir/bin/chelaserver
 
 usage() {
     cat <<'EOF'
 Usage: ./build.sh [options] [-- extra cmake arguments]
 
-Checks the prerequisites, finds your AMD GPU, builds build-linux-rocm/bin/inferssd-server
+Checks the prerequisites, finds your AMD GPU, builds build-linux-rocm/bin/chelaserver
 and confirms that the server can see the GPU.
 
 Options:
@@ -173,7 +173,7 @@ fi
 
 cd "$repo_dir"
 cmake --preset linux-rocm "-DGPU_TARGETS=$gpu" "${cmake_args[@]}"
-cmake --build "$build_dir" --parallel "$jobs" --target inferssd-server
+cmake --build "$build_dir" --parallel "$jobs" --target chelaserver
 
 devices=''
 if [ -e /dev/kfd ]; then

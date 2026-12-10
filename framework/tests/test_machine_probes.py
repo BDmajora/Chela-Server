@@ -10,9 +10,9 @@ import sys
 
 import pytest
 
-from inferssd.machine import probes as module
-from inferssd.machine.identity import Drive
-from inferssd.machine.probes import (
+from chelaserver.machine import probes as module
+from chelaserver.machine.identity import Drive
+from chelaserver.machine.probes import (
     Completed,
     ProbeError,
     Probes,
@@ -44,7 +44,7 @@ def run(rate, base=1000.0):
 
 # The contracts of the native probes, as their outputs are specified.
 SSD_REPORT = {
-    "schema": "inferssd-ssdprobe/1",
+    "schema": "chelaserver-ssdprobe/1",
     "reader": "io_uring",
     "alignment_bytes": 4096,
     "qd_cap": None,
@@ -61,7 +61,7 @@ SSD_REPORT = {
     ],
 }
 CPU_REPORT = {
-    "schema": "inferssd-cpuprobe/2",
+    "schema": "chelaserver-cpuprobe/2",
     "ggml_features": ["AVX2", "FMA", "F16C"],
     "dram": [
         {"threads": 1, "bytes": 1073741824, "Bps": 1.2e10},
@@ -83,7 +83,7 @@ CPU_REPORT = {
     "skipped": [{"format": "MXFP4", "reason": "no CPU kernel"}],
 }
 MEMORY_REPORT = {
-    "schema": "inferssd-memprobe/1",
+    "schema": "chelaserver-memprobe/1",
     "devices": [
         {
             "index": 0,
@@ -124,7 +124,7 @@ class FakeRunner:
 
 def replies(**overrides):
     value = {
-        "inferssd-" + name + "probe": Completed(0, json.dumps(report))
+        "chelaserver-" + name + "probe": Completed(0, json.dumps(report))
         for name, report in {"ssd": SSD_REPORT, "cpu": CPU_REPORT, "mem": MEMORY_REPORT}.items()
     }
     value.update(overrides)
@@ -132,34 +132,34 @@ def replies(**overrides):
 
 
 PATHS = (
-    ("ssd", "/opt/inferssd/bin/inferssd-ssdprobe"),
-    ("cpu", "/opt/inferssd/bin/inferssd-cpuprobe"),
-    ("memory", "/opt/inferssd/bin/inferssd-memprobe"),
+    ("ssd", "/opt/chelaserver/bin/chelaserver-ssdprobe"),
+    ("cpu", "/opt/chelaserver/bin/chelaserver-cpuprobe"),
+    ("memory", "/opt/chelaserver/bin/chelaserver-memprobe"),
 )
 
 
 def test_locate_from_resources_build_and_path(tmp_path):
     bin_dir = tmp_path / "build" / "bin"
     bin_dir.mkdir(parents=True)
-    for name in ("inferssd-server", "inferssd-ssdprobe", "inferssd-cpuprobe", "inferssd-ioreplay"):
+    for name in ("chelaserver", "chelaserver-ssdprobe", "chelaserver-cpuprobe", "chelaserver-ioreplay"):
         (bin_dir / name).write_text("")
     descriptor = tmp_path / "engine.json"
     descriptor.write_text(
         json.dumps(
             {
-                "schema": "inferssd-engine 1",
-                "binary": "build/bin/inferssd-server",
-                "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
-                "templates": {"muse": "build/bin/inferssd-server"},
+                "schema": "chelaserver-engine 1",
+                "binary": "build/bin/chelaserver",
+                "capabilities": {"settings": "chelaserver-settings 1", "telemetry": 1},
+                "templates": {"muse": "build/bin/chelaserver"},
                 "probes": {
-                    "io": "build/bin/inferssd-ioreplay",
-                    "ssd": "build/bin/inferssd-ssdprobe",
-                    "cpu": "build/bin/inferssd-cpuprobe",
+                    "io": "build/bin/chelaserver-ioreplay",
+                    "ssd": "build/bin/chelaserver-ssdprobe",
+                    "cpu": "build/bin/chelaserver-cpuprobe",
                 },
             }
         )
     )
-    expected = {"ssd": bin_dir / "inferssd-ssdprobe", "cpu": bin_dir / "inferssd-cpuprobe"}
+    expected = {"ssd": bin_dir / "chelaserver-ssdprobe", "cpu": bin_dir / "chelaserver-cpuprobe"}
     assert locate(descriptor) == {name: str(path.resolve()) for name, path in expected.items()}
     assert locate(build=tmp_path / "build") == {name: str(path) for name, path in expected.items()}
     assert locate() == {}
@@ -178,7 +178,7 @@ def test_reports_may_carry_more_fields():
 @pytest.mark.parametrize(
     "name,change,message",
     [
-        ("ssd", {"schema": "inferssd-ssdprobe/2"}, "schema must be 'inferssd-ssdprobe/1'"),
+        ("ssd", {"schema": "chelaserver-ssdprobe/2"}, "schema must be 'chelaserver-ssdprobe/1'"),
         ("ssd", {"reader": "mmap"}, "reader must be one of"),
         (
             "ssd",
@@ -207,7 +207,7 @@ def test_report_errors_name_the_field(name, change, message):
 
 
 def test_report_must_be_one_json_object():
-    with pytest.raises(ProbeError, match="inferssd-cpuprobe output"):
+    with pytest.raises(ProbeError, match="chelaserver-cpuprobe output"):
         parse("cpu", "AVX2 yes\n")
     with pytest.raises(ProbeError, match="one JSON object"):
         parse("cpu", "[]")
@@ -217,7 +217,7 @@ def test_run_passes_arguments_and_timeout():
     runner = FakeRunner(replies())
     probes = Probes(PATHS, runner)
     assert probes.run("cpu", ["--threads", "1,4"]) == CPU_REPORT
-    assert runner.calls == [(["/opt/inferssd/bin/inferssd-cpuprobe", "--threads", "1,4"], 1800.0)]
+    assert runner.calls == [(["/opt/chelaserver/bin/chelaserver-cpuprobe", "--threads", "1,4"], 1800.0)]
 
 
 def test_memory_probe_sees_every_gpu():
@@ -240,36 +240,36 @@ def test_memory_report_lists_skipped_devices():
 
 
 def test_run_failures_are_probe_errors():
-    with pytest.raises(ProbeError, match="inferssd-ssdprobe not found; pass --build"):
+    with pytest.raises(ProbeError, match="chelaserver-ssdprobe not found; pass --build"):
         Probes((), FakeRunner({})).run("ssd", [])
     failing = FakeRunner(
         replies(
-            **{"inferssd-ssdprobe": Completed(2, "", "warming up\ncannot open /x for direct I/O\n")}
+            **{"chelaserver-ssdprobe": Completed(2, "", "warming up\ncannot open /x for direct I/O\n")}
         )
     )
     with pytest.raises(ProbeError, match="exited with status 2: cannot open /x for direct I/O$"):
         Probes(PATHS, failing).run("ssd", ["--file", "/x"])
     timeout = FakeRunner(
-        replies(**{"inferssd-memprobe": ProbeError("inferssd-memprobe timed out")})
+        replies(**{"chelaserver-memprobe": ProbeError("chelaserver-memprobe timed out")})
     )
     with pytest.raises(ProbeError, match="timed out"):
         Probes(PATHS, timeout).run("memory", [])
     for code in (0xC0000135, -1073741515):
-        missing_dll = FakeRunner(replies(**{"inferssd-cpuprobe": Completed(code, "", "")}))
+        missing_dll = FakeRunner(replies(**{"chelaserver-cpuprobe": Completed(code, "", "")}))
         with pytest.raises(ProbeError, match="STATUS_DLL_NOT_FOUND") as raised:
             Probes(PATHS, missing_dll).run("cpu", [])
         assert raised.value.status == code and raised.value.reason == ""
 
 
 def test_run_process_captures_output_and_times_out():
-    env = dict(os.environ, INFERSSD_TEST_VALUE="x")
-    script = "import os, sys; print('{}'); sys.stderr.write(os.environ['INFERSSD_TEST_VALUE'])"
+    env = dict(os.environ, CHELASERVER_TEST_VALUE="x")
+    script = "import os, sys; print('{}'); sys.stderr.write(os.environ['CHELASERVER_TEST_VALUE'])"
     result = run_process([sys.executable, "-c", script], 30, env)
     assert result == Completed(0, "{}\n", "x")
     with pytest.raises(ProbeError, match="timed out after 0.5 s"):
         run_process([sys.executable, "-c", "import time; time.sleep(5)"], 0.5, os.environ)
     with pytest.raises(ProbeError, match="cannot run"):
-        run_process(["/nonexistent/inferssd-cpuprobe"], 1, os.environ)
+        run_process(["/nonexistent/chelaserver-cpuprobe"], 1, os.environ)
 
 
 def test_run_process_replaces_bytes_that_are_not_utf8():

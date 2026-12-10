@@ -964,7 +964,7 @@ kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes) : 
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     std::filesystem::path created_path;
     for (int attempt = 0; attempt < 128; ++attempt) {
-        const auto path = directory / ("inferssd-kv-" + std::to_string(GetCurrentProcessId()) + "-" +
+        const auto path = directory / ("chelaserver-kv-" + std::to_string(GetCurrentProcessId()) + "-" +
             std::to_string(stamp) + "-" + std::to_string(next.fetch_add(1)) + ".tmp");
         // Omit FILE_ATTRIBUTE_TEMPORARY (which instructs Windows Cache Manager to keep pages
         // resident in RAM aggressively) and FILE_FLAG_RANDOM_ACCESS on the mapped handle (which
@@ -1064,7 +1064,7 @@ kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes) : 
     if (bytes > size_t(std::numeric_limits<off_t>::max()) - pimpl->page_size) {
         throw std::invalid_argument("SSD-backed KV cache: file size exceeds the platform limit");
     }
-    auto name = (directory / "inferssd-kv-XXXXXX").string();
+    auto name = (directory / "chelaserver-kv-XXXXXX").string();
     std::vector<char> path(name.begin(), name.end());
     path.push_back('\0');
     pimpl->file = mkstemp(path.data()); // private mode 0600, exclusive creation

@@ -208,7 +208,7 @@ static void compare(const common_params & params, bool post_sampling) {
 }
 
 int main() {
-    const auto work = fs::temp_directory_path() / ("inferssd-draft-probs-" + std::to_string(std::random_device{}()));
+    const auto work = fs::temp_directory_path() / ("chelaserver-draft-probs-" + std::to_string(std::random_device{}()));
     try {
         require(fs::create_directory(work), "could not create the test directory");
         struct cleanup {

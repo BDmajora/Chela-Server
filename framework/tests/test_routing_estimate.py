@@ -6,11 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from inferssd.app import catalog
-from inferssd.machine.store import load
-from inferssd.strategy.estimate import decode_estimate
-from inferssd.strategy.inputs import Experts, Role, RuntimeFacts
-from inferssd.strategy.routing import cache_slot_bytes, hit_at_slots, rank_hit_curve
+from chelaserver.app import catalog
+from chelaserver.machine.store import load
+from chelaserver.strategy.estimate import decode_estimate
+from chelaserver.strategy.inputs import Experts, Role, RuntimeFacts
+from chelaserver.strategy.routing import cache_slot_bytes, hit_at_slots, rank_hit_curve
 
 
 @pytest.mark.parametrize(("count", "used"), [(1, 1), (4, 4), (16, 8), (384, 6)])

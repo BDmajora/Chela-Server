@@ -29,7 +29,7 @@ class TitleTests(unittest.TestCase):
         # The blocked company-name fixture is split so that this file passes public-scan.
         for title in ("Compare reviewed PR performance",
                       "test: freeze reference settings",
-                      "docs: WI" + "CI-InferSSD",
+                      "docs: WI" + "CI-ChelaServer",
                       "docs: Add the quickstart guide",
                       "docs: added the quickstart guide",
                       "docs: updates the quickstart guide",
@@ -52,7 +52,7 @@ class TitleTests(unittest.TestCase):
 
     def test_public_scan_rejects_internal_name(self):
         self.assertTrue(any(problem.startswith("public-scan:")
-                            for problem in self.problems("docs: WI" + "CI-InferSSD")))
+                            for problem in self.problems("docs: WI" + "CI-ChelaServer")))
 
 
 if __name__ == "__main__":

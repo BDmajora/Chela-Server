@@ -45,11 +45,11 @@ upstream llama.cpp). It may have any name and live in any directory or on
 another drive:
 
 ```sh
-inferssd serve -m /models/ISTA-IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf \
+chela-server serve -m /models/ISTA-IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf \
   --ple /tables/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf
 ```
 
-`inferssd serve`, `inferssd cli` and `inferssd launch` pass the values to the
+`chela-server serve`, `chela-server cli` and `chelaserver launch` pass the values to the
 engine as given, for the model's facts and for the server. The engine takes them
 the way upstream llama.cpp does:
 
@@ -71,7 +71,7 @@ open:
 error: …-00001-of-00006.gguf: llama_model_loader: failed to load GGUF split from …-00006-of-00006.gguf
 ```
 
-`inferssd-server --ssd-model-facts MODEL --ple TABLE` lists the table among the
+`chelaserver --ssd-model-facts MODEL --ple TABLE` lists the table among the
 model's files. For the IQ2_XXS backbone it lists six files and 120 routed-expert
 tensors: 40 layers of 384 experts, 46,080 expert roles in all, whose up, gate
 and down mix IQ1_M, IQ2_XXS and IQ2_XS in eight formats.

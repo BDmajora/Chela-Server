@@ -11,7 +11,7 @@
 using json = nlohmann::ordered_json;
 
 // Convert OpenAI Responses API format to OpenAI Chat Completions API format. user_agent is the request's User-Agent
-// header, which names the app and its version (server_app_texts_of in inferssd/app-versions.h).
+// header, which names the app and its version (server_app_texts_of in chelaserver/app-versions.h).
 json server_chat_convert_responses_to_chatcmpl(const json & body, const std::string & user_agent = std::string());
 
 // The input of a call to a custom tool of a Responses request, which the model writes as the string argument "input"

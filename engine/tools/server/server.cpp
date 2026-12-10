@@ -3,7 +3,7 @@
 #include "server-models.h"
 #include "server-cors-proxy.h"
 #include "server-tools.h"
-#include "inferssd/decode-probe.h"
+#include "chelaserver/decode-probe.h"
 
 #include "arg.h"
 #include "build-info.h"

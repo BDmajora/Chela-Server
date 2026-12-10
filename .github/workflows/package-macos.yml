@@ -38,7 +38,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ vars.INFERSSD_MACOS_PACKAGE_RUNNER || vars.INFERSSD_MACOS_BUILD_RUNNER || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
+    runs-on: ${{ vars.CHELASERVER_MACOS_PACKAGE_RUNNER || vars.CHELASERVER_MACOS_BUILD_RUNNER || vars.CHELASERVER_MACOS_CI_RUNNER || 'macos-15' }}
     timeout-minutes: 90
     env:
       SCCACHE_GHA_ENABLED: "true"
@@ -61,18 +61,18 @@ jobs:
       - name: Configure compiler and package cache
         shell: bash
         env:
-          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.CHELASERVER_SCCACHE_GCS_BUCKET }}
         run: |
           if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
-            printf 'INFERSSD_PACKAGE_CACHE=%s/inferssd-package-macos\n' "${RUNNER_TOOL_CACHE:?}" >> "$GITHUB_ENV"
+            printf 'CHELASERVER_PACKAGE_CACHE=%s/chelaserver-package-macos\n' "${RUNNER_TOOL_CACHE:?}" >> "$GITHUB_ENV"
             printf 'SCCACHE_GHA_ENABLED=false\nSCCACHE_BASEDIRS=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
             if [[ -n "$GCS_BUCKET" ]]; then
-              printf 'SCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=inferssd/macos/%s/package\n' "$GCS_BUCKET" "$(uname -m)" >> "$GITHUB_ENV"
+              printf 'SCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=chelaserver/macos/%s/package\n' "$GCS_BUCKET" "$(uname -m)" >> "$GITHUB_ENV"
             else
-              printf 'SCCACHE_DIR=%s/inferssd-sccache/package-macos\nSCCACHE_CACHE_SIZE=2G\n' "${RUNNER_TOOL_CACHE:?}" >> "$GITHUB_ENV"
+              printf 'SCCACHE_DIR=%s/chelaserver-sccache/package-macos\nSCCACHE_CACHE_SIZE=2G\n' "${RUNNER_TOOL_CACHE:?}" >> "$GITHUB_ENV"
             fi
           else
-            printf 'INFERSSD_PACKAGE_CACHE=%s/.cache/package-macos\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+            printf 'CHELASERVER_PACKAGE_CACHE=%s/.cache/package-macos\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           fi
       - name: Restore macOS Python package cache
         if: runner.environment != 'self-hosted'
@@ -95,14 +95,14 @@ jobs:
         env:
           CMAKE_C_COMPILER_LAUNCHER: sccache
           CMAKE_CXX_COMPILER_LAUNCHER: sccache
-          INFERSSD_RELEASE_TAG: ${{ inputs.release_tag }}
-          INFERSSD_ARCHIVE_FAST: ${{ !inputs.release_tag && '1' || '0' }}
+          CHELASERVER_RELEASE_TAG: ${{ inputs.release_tag }}
+          CHELASERVER_ARCHIVE_FAST: ${{ !inputs.release_tag && '1' || '0' }}
         run: scripts/package-macos.sh dist
       - name: Verify the test package inline without developer tools
         if: ${{ !inputs.release_tag && inputs.fast_check != false }}
         env:
-          INFERSSD_CHECK_SKIP_PROFILE: "1"
-        run: scripts/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
+          CHELASERVER_CHECK_SKIP_PROFILE: "1"
+        run: scripts/check-package-macos.sh dist/chelaserver-*-macos-arm64.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package-macos
@@ -131,6 +131,6 @@ jobs:
           path: dist
       - name: Install and run the package without developer tools
         env:
-          INFERSSD_CHECK_SKIP_PROFILE: ${{ inputs.fast_check && '1' || '0' }}
-        run: scripts/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
+          CHELASERVER_CHECK_SKIP_PROFILE: ${{ inputs.fast_check && '1' || '0' }}
+        run: scripts/check-package-macos.sh dist/chelaserver-*-macos-arm64.tar.gz
 

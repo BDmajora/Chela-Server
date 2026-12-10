@@ -3,11 +3,11 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "inferssd"
+name = "chelaserver"
 # The engine's version, <yymmdd>.<build>, comes from its Git history when it is installed
 # (scripts/engine-resources.py); this one stands only for a source tree that has none.
 version = "0+unknown"
-description = "InferSSD typed settings and owned inference runtime"
+description = "Chela Server typed settings and owned inference runtime"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.9"
 dependencies = []
@@ -16,13 +16,13 @@ dependencies = []
 hf = ["huggingface_hub>=0.27,<2"]
 
 [project.scripts]
-inferssd = "inferssd.cli:main"
+chela-server = "chelaserver.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-inferssd = ["py.typed", "configuration/schema.json"]
+chelaserver = ["py.typed", "configuration/schema.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -30,7 +30,7 @@ testpaths = ["tests"]
 [tool.mypy]
 python_version = "3.9"
 strict = true
-files = ["src/inferssd"]
+files = ["src/chelaserver"]
 
 [[tool.mypy.overrides]]
 module = ["huggingface_hub", "huggingface_hub.*"]

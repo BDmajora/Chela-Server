@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Codex's code mode (tools/server/inferssd/code-mode.h): the tools its exec declares in TypeScript are offered as
+// Codex's code mode (tools/server/chelaserver/code-mode.h): the tools its exec declares in TypeScript are offered as
 // functions, a call of one goes out as an exec call of a fixed script, and that exec call comes back as the call. Runs on
 // the "functions" namespace of the ChatGPT desktop app 26.1120 as it sends it on macOS (50957) and on Windows (41243),
 // on the tools Codex 0.172 sends itself with a model it does not run in code mode, and on the server's own request and
@@ -9,7 +9,7 @@
 #include "server-task.h"
 #include "chat.h"
 #include "llama-cpp.h"
-#include "inferssd/code-mode.h"
+#include "chelaserver/code-mode.h"
 
 #include <cstdio>
 #include <fstream>

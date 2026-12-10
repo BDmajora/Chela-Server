@@ -13,9 +13,9 @@ from pathlib import Path
 import pytest
 from test_machine_characteristics import DRIVE, sample
 
-from inferssd.contracts import ContractError
-from inferssd.machine import store
-from inferssd.machine.store import (
+from chelaserver.contracts import ContractError
+from chelaserver.machine import store
+from chelaserver.machine.store import (
     LockBusy,
     default_path,
     exclusive,
@@ -29,22 +29,22 @@ OTHER = "linux:sata:Example SSD:" + "cd" * 32
 
 def test_default_locations(tmp_path):
     home = tmp_path / "home"
-    assert default_path("linux", {}, home) == home / ".local/state/inferssd/machine.json"
+    assert default_path("linux", {}, home) == home / ".local/state/chelaserver/machine.json"
     state = str(tmp_path / "state")
     assert default_path("linux", {"XDG_STATE_HOME": state}, home) == Path(
-        state, "inferssd/machine.json"
+        state, "chelaserver/machine.json"
     )
     assert default_path("linux", {"XDG_STATE_HOME": "relative"}, home) == (
-        home / ".local/state/inferssd/machine.json"
+        home / ".local/state/chelaserver/machine.json"
     )
     assert default_path("darwin", {}, home) == (
-        home / "Library/Application Support/inferssd/machine.json"
+        home / "Library/Application Support/chelaserver/machine.json"
     )
     local = str(tmp_path / "Local")
     assert default_path("windows", {"LOCALAPPDATA": local}, home) == Path(
-        local, "inferssd", "machine.json"
+        local, "chelaserver", "machine.json"
     )
-    assert default_path("windows", {}, home) == home / "AppData/Local/inferssd/machine.json"
+    assert default_path("windows", {}, home) == home / "AppData/Local/chelaserver/machine.json"
 
 
 def test_default_location_follows_this_host(tmp_path):
@@ -104,7 +104,7 @@ def test_lock_excludes_other_holders_and_is_reentrant(tmp_path):
     holder = os.open(tmp_path / "machine.json.lock", os.O_RDWR)
     try:
         fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(LockBusy, match="another inferssd profile holds"):
+        with pytest.raises(LockBusy, match="another chela-server profile holds"):
             save(sample(), path, wait_s=0)
         ticks = iter([0.0, 0.05, 0.2])
         naps = []
@@ -126,7 +126,7 @@ def test_machine_profile_lock_remains_exclusive_across_threads(tmp_path):
         next_sample = sample()
         next_sample["created_utc"] = "2026-10-30T00:00:00Z"
         pending = worker.submit(save, next_sample, path, wait_s=0)
-        with pytest.raises(LockBusy, match="another inferssd profile holds"):
+        with pytest.raises(LockBusy, match="another chela-server profile holds"):
             pending.result(timeout=5)
         assert path.read_bytes() == before
 
@@ -197,11 +197,11 @@ def test_driver_change_measures_gpus():
 )
 def test_probe_schema_change_measures_its_sections(probe, sections, stale):
     live = identity()
-    live["soft"]["probe_versions"][probe] = f"inferssd-{probe}/2"
+    live["soft"]["probe_versions"][probe] = f"chelaserver-{probe}/2"
     plan = plan_refresh(sample(), live, [DRIVE], False)
     assert [name for name, _ in plan.sections] == sections
     assert (
-        plan.reason(sections[0]).startswith("probe schema inferssd-")
+        plan.reason(sections[0]).startswith("probe schema chelaserver-")
         and plan.stale_storage == stale
     )
 

@@ -15,10 +15,10 @@ import pytest
 from test_machine_identity import SMI, FakeHost, darwin_commands, linux_tree, nvme_key, ok
 from test_machine_probes import CPU_REPORT, MEMORY_REPORT, PATHS, FakeRunner, replies
 
-from inferssd.machine.characteristics import validate
-from inferssd.machine.identity import Command, Drive
-from inferssd.machine.probes import Completed, Probes
-from inferssd.machine.profile import (
+from chelaserver.machine.characteristics import validate
+from chelaserver.machine.identity import Command, Drive
+from chelaserver.machine.probes import Completed, Probes
+from chelaserver.machine.profile import (
     ModelDrive,
     darwin_topology,
     linux_topology,
@@ -93,9 +93,9 @@ def test_linux_profile_end_to_end(tmp_path):
     }
     # The first shard brings its set; the two shards of at least 1 GiB are read, largest first.
     assert runner.calls == [
-        (["/opt/inferssd/bin/inferssd-cpuprobe", "--threads", "1,2,3,4"], 1800.0),
-        (["/opt/inferssd/bin/inferssd-memprobe"], 900.0),
-        (["/opt/inferssd/bin/inferssd-ssdprobe", "--file", files[1], "--file", files[0]], 1800.0),
+        (["/opt/chelaserver/bin/chelaserver-cpuprobe", "--threads", "1,2,3,4"], 1800.0),
+        (["/opt/chelaserver/bin/chelaserver-memprobe"], 900.0),
+        (["/opt/chelaserver/bin/chelaserver-ssdprobe", "--file", files[1], "--file", files[0]], 1800.0),
     ]
     assert value["identity"]["hard"]["cpu_brand"] == "Example CPU 9000"
     assert value["cpu"]["clusters"] == [{"id": 0, "cpus": [0, 1, 2, 3], "kind": "uniform"}]
@@ -117,7 +117,7 @@ def test_linux_profile_end_to_end(tmp_path):
         "io_uring",
     )
     assert value["sections"]["storage:" + nvme_key()]["method"] == (
-        "inferssd-ssdprobe/1 read-only random extents in 2 existing files, io_uring reader"
+        "chelaserver-ssdprobe/1 read-only random extents in 2 existing files, io_uring reader"
     )
     text = json.dumps(value)
     assert "vram_free" not in text and "available" not in text and "model-0000" not in text
@@ -145,7 +145,7 @@ def test_kernel_change_measures_storage_only(tmp_path):
     saved["sections"]["storage:" + stale["drive_key"]] = saved["sections"]["cpu"]
     runner = FakeRunner(replies())
     value, _ = run(host, files, runner, previous=saved)
-    assert executables(runner) == ["inferssd-ssdprobe"]
+    assert executables(runner) == ["chelaserver-ssdprobe"]
     for name in ("cpu", "memory", "compute", "gpus"):
         assert value["sections"][name] is saved["sections"][name]
     # A drive not measured now is dropped: its numbers predate the kernel change.
@@ -175,7 +175,7 @@ def test_new_drive_keeps_the_other_drives(tmp_path):
     saved["sections"]["storage:" + other["drive_key"]] = saved["sections"]["cpu"]
     runner = FakeRunner(replies())
     value, _ = run(host, files, runner, previous=saved)
-    assert executables(runner) == ["inferssd-ssdprobe"]
+    assert executables(runner) == ["chelaserver-ssdprobe"]
     assert [entry["drive_key"] for entry in value["storage"]] == sorted(
         [nvme_key(), other["drive_key"]]
     )
@@ -193,7 +193,7 @@ def test_missing_probes_record_failed_sections(tmp_path):
     validate(value)
     sections = value["sections"]
     assert sections["compute"]["status"] == "failed"
-    assert "inferssd-cpuprobe not found" in sections["compute"]["detail"]
+    assert "chelaserver-cpuprobe not found" in sections["compute"]["detail"]
     assert sections["cpu"]["status"] == "partial" and sections["memory"]["status"] == "partial"
     assert sections["gpus"] == dict(
         sections["gpus"], status="ok", detail="no GPU on CUDA (nvidia-smi) or ROCm (amdkfd) found"
@@ -211,8 +211,8 @@ def test_failing_probe_reports_its_reason(tmp_path):
     runner = FakeRunner(
         replies(
             **{
-                "inferssd-ssdprobe": Completed(2, "", "cannot open for direct I/O: /models/x\n"),
-                "inferssd-memprobe": Completed(0, json.dumps(dict(MEMORY_REPORT, devices=[]))),
+                "chelaserver-ssdprobe": Completed(2, "", "cannot open for direct I/O: /models/x\n"),
+                "chelaserver-memprobe": Completed(0, json.dumps(dict(MEMORY_REPORT, devices=[]))),
             }
         )
     )
@@ -221,7 +221,7 @@ def test_failing_probe_reports_its_reason(tmp_path):
     assert storage["status"] == "failed"
     assert (
         storage["detail"]
-        == "inferssd-ssdprobe exited with status 2: cannot open for direct I/O: /models/x"
+        == "chelaserver-ssdprobe exited with status 2: cannot open for direct I/O: /models/x"
     )
     assert host.test_files == [], "only the page-cache case falls back to a test file"
     assert value["sections"]["gpus"]["detail"] == "the probe found no GPU"
@@ -243,12 +243,12 @@ def test_a_directory_without_large_files_is_measured_with_a_test_file(tmp_path):
     assert (os.path.dirname(test_file), size, existed) == (str(empty), 4 * GIB, True)
     assert not os.path.exists(test_file) and sorted(os.listdir(empty)) == ["sub"]
     assert runner.calls[-1] == (
-        ["/opt/inferssd/bin/inferssd-ssdprobe", "--file", test_file],
+        ["/opt/chelaserver/bin/chelaserver-ssdprobe", "--file", test_file],
         1800.0,
     )
     section = value["sections"]["storage:" + nvme_key()]
     assert section["status"] == "ok" and section["method"] == (
-        "inferssd-ssdprobe/1 random extents in a 4294967296-byte test file of random data, "
+        "chelaserver-ssdprobe/1 random extents in a 4294967296-byte test file of random data, "
         "removed after, io_uring reader"
     )
     assert any(line.startswith("SSD probe: random reads in a 4 GiB test file") for line in lines)
@@ -269,12 +269,12 @@ class CachedFilesRunner(FakeRunner):
     past the cache, measures fine."""
 
     def __call__(self, argv, timeout_s, env):
-        if argv[0].endswith("inferssd-ssdprobe") and not any(
-            ".inferssd-drive-test-" in argument for argument in argv
+        if argv[0].endswith("chelaserver-ssdprobe") and not any(
+            ".chelaserver-drive-test-" in argument for argument in argv
         ):
             self.calls.append((list(argv), timeout_s))
             self.environments.append(dict(env))
-            return Completed(2, "", "inferssd-ssdprobe: " + CACHED + "\n")
+            return Completed(2, "", "chelaserver-ssdprobe: " + CACHED + "\n")
         return super().__call__(argv, timeout_s, env)
 
 
@@ -282,16 +282,16 @@ def test_files_in_the_page_cache_are_measured_with_a_test_file_beside_them(tmp_p
     host, files = linux_machine(tmp_path)
     runner = CachedFilesRunner(replies())
     value, lines = run(host, files, runner)
-    ssd_calls = [argv for argv, _ in runner.calls if argv[0].endswith("inferssd-ssdprobe")]
+    ssd_calls = [argv for argv, _ in runner.calls if argv[0].endswith("chelaserver-ssdprobe")]
     ((test_file, size, existed),) = host.test_files
     # The model's files were tried first; the test file lives next to the largest of them.
     assert ssd_calls[0][1:] == ["--file", files[1], "--file", files[0]]
-    assert ssd_calls[1] == ["/opt/inferssd/bin/inferssd-ssdprobe", "--file", test_file]
+    assert ssd_calls[1] == ["/opt/chelaserver/bin/chelaserver-ssdprobe", "--file", test_file]
     assert (os.path.dirname(test_file), size, existed) == (os.path.dirname(files[1]), 4 * GIB, True)
     assert not os.path.exists(test_file)
     section = value["sections"]["storage:" + nvme_key()]
     assert section["status"] == "ok" and section["method"] == (
-        "inferssd-ssdprobe/1 random extents in a 4294967296-byte test file of random data, "
+        "chelaserver-ssdprobe/1 random extents in a 4294967296-byte test file of random data, "
         "removed after, since the given files were in the page cache, io_uring reader"
     )
     assert "SSD probe: every given file is in the page cache; measuring in a test file" in lines
@@ -313,7 +313,7 @@ def test_a_killed_runs_test_file_beside_cached_files_is_removed(tmp_path):
     host, files = linux_machine(tmp_path)
     child = subprocess.Popen([sys.executable, "-c", ""])
     child.wait()
-    left = os.path.join(os.path.dirname(files[1]), f".inferssd-drive-test-{child.pid}-x")
+    left = os.path.join(os.path.dirname(files[1]), f".chelaserver-drive-test-{child.pid}-x")
     with open(left, "wb") as stream:
         stream.truncate(4 * GIB)
     value, _ = run(host, files, CachedFilesRunner(replies()))
@@ -328,7 +328,7 @@ def test_a_killed_runs_test_file_is_neither_read_nor_kept(tmp_path):
     empty.mkdir()
     child = subprocess.Popen(["true"])
     child.wait()
-    left = empty / f".inferssd-drive-test-{child.pid}-x"
+    left = empty / f".chelaserver-drive-test-{child.pid}-x"
     with open(left, "wb") as stream:
         stream.truncate(4 * GIB)
     runner = FakeRunner(replies())
@@ -376,7 +376,7 @@ def test_isa_leaves_out_build_options(tmp_path):
     host, _ = linux_machine(tmp_path)
     features = ["AVX2", "FMA", "LLAMAFILE", "OPENMP", "F16C", "REPACK"]
     report = dict(CPU_REPORT, ggml_features=features)
-    runner = FakeRunner(replies(**{"inferssd-cpuprobe": Completed(0, json.dumps(report))}))
+    runner = FakeRunner(replies(**{"chelaserver-cpuprobe": Completed(0, json.dumps(report))}))
     assert run(host, [], runner)[0]["cpu"]["isa"] == ["AVX2", "FMA", "F16C"]
 
 
@@ -387,7 +387,7 @@ def test_gpu_the_probe_skipped_is_named_and_measured_again(tmp_path):
     host, _ = linux_machine(tmp_path)
     host.commands[SMI] = Command(0, host.commands[SMI].stdout + SECOND_GPU)
     busy = dict(MEMORY_REPORT, skipped=[{"index": 1, "reason": "only 300 MiB of VRAM free"}])
-    runner = FakeRunner(replies(**{"inferssd-memprobe": Completed(0, json.dumps(busy))}))
+    runner = FakeRunner(replies(**{"chelaserver-memprobe": Completed(0, json.dumps(busy))}))
     first, _ = run(host, [], runner)
     assert [gpu["uuid"] for gpu in first["gpus"]] == ["GPU-1111"]
     assert first["sections"]["gpus"]["status"] == "partial"
@@ -401,9 +401,9 @@ def test_gpu_the_probe_skipped_is_named_and_measured_again(tmp_path):
             dict(MEMORY_REPORT["devices"][0], index=1, uuid="GPU-2222"),
         ],
     )
-    runner = FakeRunner(replies(**{"inferssd-memprobe": Completed(0, json.dumps(both))}))
+    runner = FakeRunner(replies(**{"chelaserver-memprobe": Completed(0, json.dumps(both))}))
     value, lines = run(host, [], runner, previous=json.loads(json.dumps(first)))
-    assert executables(runner) == ["inferssd-memprobe"]
+    assert executables(runner) == ["chelaserver-memprobe"]
     assert "will measure gpus: last attempt was partial" in lines
     assert [gpu["uuid"] for gpu in value["gpus"]] == ["GPU-1111", "GPU-2222"]
     assert value["sections"]["gpus"]["status"] == "ok"
@@ -430,7 +430,7 @@ def test_failing_nvidia_smi_keeps_the_saved_gpus(tmp_path):
     host.commands[SMI] = working
     runner = FakeRunner(replies())
     again, _ = run(host, files, runner, previous=json.loads(json.dumps(value)))
-    assert executables(runner) == ["inferssd-memprobe"]
+    assert executables(runner) == ["chelaserver-memprobe"]
     assert again["sections"]["gpus"]["status"] == "ok" and len(again["gpus"]) == 1
 
 
@@ -438,7 +438,7 @@ def test_failing_nvidia_smi_keeps_saved_unified_memory(tmp_path):
     host, _ = linux_machine(tmp_path)
     device = dict(MEMORY_REPORT["devices"][0], integrated=True)
     report = dict(MEMORY_REPORT, devices=[device])
-    runner = FakeRunner(replies(**{"inferssd-memprobe": Completed(0, json.dumps(report))}))
+    runner = FakeRunner(replies(**{"chelaserver-memprobe": Completed(0, json.dumps(report))}))
     saved = json.loads(json.dumps(run(host, [], runner)[0]))
     host.commands[SMI] = Command(18, "Failed to initialize NVML: Driver/library version mismatch\n")
     value, _ = run(host, [], FakeRunner(replies()), previous=saved, reprofile=True)
@@ -459,7 +459,7 @@ def test_integrated_gpu_means_unified_memory(tmp_path):
     device = dict(MEMORY_REPORT["devices"][0], integrated=True)
     runner = FakeRunner(
         replies(
-            **{"inferssd-memprobe": Completed(0, json.dumps(dict(MEMORY_REPORT, devices=[device])))}
+            **{"chelaserver-memprobe": Completed(0, json.dumps(dict(MEMORY_REPORT, devices=[device])))}
         )
     )
     assert run(host, [], runner)[0]["memory"]["unified"] is True
@@ -532,12 +532,12 @@ def test_darwin_profile_end_to_end(tmp_path):
     host = FakeHost(
         tmp_path / "root", "darwin", "arm64", commands, devices={os.path.realpath(models): (1, 5)}
     )
-    ssd = json.loads(replies()["inferssd-ssdprobe"].stdout)
+    ssd = json.loads(replies()["chelaserver-ssdprobe"].stdout)
     ssd.update(reader="pool", alignment_bytes=16384, qd_cap=8)
-    runner = FakeRunner(replies(**{"inferssd-ssdprobe": Completed(0, json.dumps(ssd))}))
+    runner = FakeRunner(replies(**{"chelaserver-ssdprobe": Completed(0, json.dumps(ssd))}))
     value, _ = run(host, [str(models)], runner)
     validate(value)
-    assert executables(runner) == ["inferssd-cpuprobe", "inferssd-ssdprobe"]
+    assert executables(runner) == ["chelaserver-cpuprobe", "chelaserver-ssdprobe"]
     assert runner.calls[0][0][1:] == ["--threads", "1,2,4,8,9,10"]
     assert value["cpu"]["affinity_supported"] is False
     assert [(row["kind"], len(row["cpus"])) for row in value["cpu"]["clusters"]] == [
@@ -739,10 +739,10 @@ def test_driver_change_reports_cleared_decode_compute(tmp_path):
     saved["gpus"][0]["decode_compute"] = copy.deepcopy(CPU_REPORT["compute"])
     runner = FakeRunner(replies())
     value, lines = run(host, files, runner, previous=saved)
-    assert executables(runner) == ["inferssd-memprobe"]
+    assert executables(runner) == ["chelaserver-memprobe"]
     assert "decode_compute" not in value["gpus"][0]
     assert (
         "cleared saved GPU decode_compute (GPU driver changed); "
-        "run 'inferssd profile --estimate-compute' to measure it again"
+        "run 'chela-server profile --estimate-compute' to measure it again"
     ) in lines
     validate(value)

@@ -1,14 +1,14 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Machine profile
 
-InferSSD measures each machine once and keeps the result in a characteristics
+Chela Server measures each machine once and keeps the result in a characteristics
 file. The file describes the machine only: its CPUs, memory, GPUs and
 the drives that hold models. It holds no model data, no placement and no cache
 sizes; each launch works those out from the engine's facts of the model and this file.
 
-You do not need to run anything for this: the first `inferssd serve` or `cli` on
+You do not need to run anything for this: the first `chela-server serve` or `cli` on
 a machine measures it, and later launches reuse the file (see
-[launches](#launches)). `inferssd profile` measures or shows it on its own.
+[launches](#launches)). `chela-server profile` measures or shows it on its own.
 
 Linux, macOS and Windows are supported. On Linux and Windows the GPU transfer
 probe measures CUDA and ROCm GPUs; Vulkan-only display adapters are recorded
@@ -19,24 +19,24 @@ memory and is not measured separately.
 
 ```sh
 # Measure the machine and the drive that holds a model.
-inferssd profile --model /models/model-00001-of-00004.gguf --build build-linux-cuda
+chela-server profile --model /models/model-00001-of-00004.gguf --build build-linux-cuda
 
 # Print the saved profile without measuring anything.
-inferssd profile --show
+chela-server profile --show
 
 # Measure the drive of a models directory, then print the profile and the
 # supported models' speed estimates as one JSON object.
-inferssd profile --model ~/models --json
+chela-server profile --model ~/models --json
 
 # Measure every section again.
-inferssd profile --reprofile --model /models/model-00001-of-00004.gguf
+chela-server profile --reprofile --model /models/model-00001-of-00004.gguf
 ```
 
 | Option | Meaning |
 | --- | --- |
 | `--model PATH` | A model file or directory whose drive is measured. Repeat it for models on other drives. A file named like `name-00001-of-00004.gguf` brings all shards of its set; a directory brings every file below it, and one without a file of 1 GiB is measured with a test file (see [drive measurement](#drive-measurement)). The [speed estimates](#speed-estimates) take the models to be on the drive that holds most of the given files, or with none, on the first directory's. |
 | `--resources FILE` | An [engine resource descriptor](engine-resources.md) whose `probes` map names the probe executables. |
-| `--build DIR` | An engine build directory; the probes are `DIR/bin/inferssd-*probe` (`inferssd-*probe.exe` on Windows). |
+| `--build DIR` | An engine build directory; the probes are `DIR/bin/chelaserver-*probe` (`chelaserver-*probe.exe` on Windows). |
 | `--estimate-compute` | Measure single-token matrix throughput on idle CUDA/ROCm GPUs with synthetic weights. |
 | `--memory-gib`, `--host-work-mib`, `--gpu-work-mib` | Set the host memory the estimates plan with, in place of the memory available now, and additional known working-memory reservations for estimation. |
 | `--estimate-gguf FILE` | Estimate a specific GGUF. The engine reads its headers and discovers standard shards. Pass extra tables or nonstandard shards with repeatable `--shard` or `--ple`. |
@@ -47,7 +47,7 @@ inferssd profile --reprofile --model /models/model-00001-of-00004.gguf
 | `--json` | Print the summary and the estimates as one JSON object on stdout instead of the text lines. |
 
 Without `--resources` or `--build`, the command uses the installed engine, as
-`cli` and `serve` do: `INFERSSD_RESOURCES` when nonempty (set by the one-command
+`cli` and `serve` do: `CHELASERVER_RESOURCES` when nonempty (set by the one-command
 installer's wrapper), otherwise `current/engine-resources.json` in the data
 directory. Without an installed engine it exits with status 2. `--show` only
 reads the saved profile. Adding `--estimate-gguf` also needs the engine header reader.
@@ -63,7 +63,7 @@ names the sections of this run that are partial or failed (on stderr with
 `--json`). It exits with status 1 when a section measured in this run failed
 (the file is still saved, with the reason recorded), and with status 2 on a
 usage error, a `--model` path that does not exist, or when another
-`inferssd profile` is running.
+`chela-server profile` is running.
 
 ## Launches
 
@@ -85,7 +85,7 @@ what it would have measured.
 | `--machine PATH` | Use this characteristics file as it is and measure nothing, for example one file measured once and shared by several runs. A dry-run reads it too. |
 
 Each launch then combines the file with the engine's facts of the model (its
-server reads the GGUF headers, `inferssd-server --ssd-model-facts`) and with what
+server reads the GGUF headers, `chelaserver --ssd-model-facts`) and with what
 it reads at that moment (the CPUs it may use, the usable GPUs and their free
 memory, the available memory) to choose:
 
@@ -138,11 +138,11 @@ directory and to the settings file the launch generates.
 
 | Section | Source | Content |
 | --- | --- | --- |
-| `cpu` | sysfs on Linux, `sysctl` on macOS, CPU Sets on Windows; ISA from `inferssd-cpuprobe` | Logical CPUs with core, package, SMT siblings, `cpu_capacity` and maximum frequency; performance and efficiency clusters; whether threads can be pinned; the instruction-set features ggml reports (build options such as OpenMP or repacking are left out) |
-| `memory` | `/proc/meminfo`, `hw.memsize` or `GlobalMemoryStatusEx`; `inferssd-cpuprobe` | Total memory, page size, whether the GPU shares system memory, DRAM read bandwidth per thread count |
-| `compute` | `inferssd-cpuprobe` | ggml CPU matrix-multiply speed per weight format at 1, 2, 4, ... threads up to every CPU, at the performance cluster's size and at every CPU but one: weight bytes per second for one token, FLOP/s for more tokens, with each point's median call and quartiles; on Linux machines with several CPU clusters, also one token with a thread pinned to each CPU of each cluster and of every CPU, and on the performance cluster's first 1, 2, 4, ... CPUs (rows with `cpus`) |
-| `gpus` | `inferssd-memprobe` (Linux with NVIDIA GPUs, or AMD GPUs on ROCm) | VRAM size, host-to-device (pinned and pageable), device-to-host and device-to-device copy rates, and device read bandwidth, for every GPU the engine's CUDA or ROCm runtime finds |
-| `storage:<drive>` | `inferssd-ssdprobe`, one per drive | Random-read bandwidth and latency by request size and queue depth, read with the engine's own reader; the knee queue depth per size |
+| `cpu` | sysfs on Linux, `sysctl` on macOS, CPU Sets on Windows; ISA from `chelaserver-cpuprobe` | Logical CPUs with core, package, SMT siblings, `cpu_capacity` and maximum frequency; performance and efficiency clusters; whether threads can be pinned; the instruction-set features ggml reports (build options such as OpenMP or repacking are left out) |
+| `memory` | `/proc/meminfo`, `hw.memsize` or `GlobalMemoryStatusEx`; `chelaserver-cpuprobe` | Total memory, page size, whether the GPU shares system memory, DRAM read bandwidth per thread count |
+| `compute` | `chelaserver-cpuprobe` | ggml CPU matrix-multiply speed per weight format at 1, 2, 4, ... threads up to every CPU, at the performance cluster's size and at every CPU but one: weight bytes per second for one token, FLOP/s for more tokens, with each point's median call and quartiles; on Linux machines with several CPU clusters, also one token with a thread pinned to each CPU of each cluster and of every CPU, and on the performance cluster's first 1, 2, 4, ... CPUs (rows with `cpus`) |
+| `gpus` | `chelaserver-memprobe` (Linux with NVIDIA GPUs, or AMD GPUs on ROCm) | VRAM size, host-to-device (pinned and pageable), device-to-host and device-to-device copy rates, and device read bandwidth, for every GPU the engine's CUDA or ROCm runtime finds |
+| `storage:<drive>` | `chelaserver-ssdprobe`, one per drive | Random-read bandwidth and latency by request size and queue depth, read with the engine's own reader; the knee queue depth per size |
 
 The identity lists the GPUs, each with the backend the engine runs it on: the
 NVIDIA GPUs `nvidia-smi` reports, on CUDA; on Linux with ROCm installed (its
@@ -212,10 +212,10 @@ probe reads the eight largest files of at least 1 GiB among the given paths.
 
 A given directory with no such file below it, such as an empty models directory
 before the first download, has its drive measured in a test file instead:
-`inferssd profile` writes 4 GiB of random data into it, past the page cache
+`chela-server profile` writes 4 GiB of random data into it, past the page cache
 (`F_NOCACHE` on macOS), has the probe read it, and removes it, also when the
 probe fails. It needs 5 GiB free there. The file's name
-(`.inferssd-drive-test-<pid>-*`) carries the run's process ID: test files are never
+(`.chelaserver-drive-test-<pid>-*`) carries the run's process ID: test files are never
 read as model files, and the next run removes those whose process has ended.
 When no such directory is given, or there is not enough room, the drive's section
 is recorded as failed with the reason.
@@ -250,12 +250,12 @@ supplies tensor roles, sizes, formats, layer counts and routed expert layouts,
 and the same formulas apply to every checkpoint.
 
 ```sh
-inferssd profile --estimate-gguf /models/model.gguf --estimate-compute --json
-inferssd profile --show --estimate-gguf /models/model.gguf --ple /models/table.gguf --json
+chela-server profile --estimate-gguf /models/model.gguf --estimate-compute --json
+chela-server profile --show --estimate-gguf /models/model.gguf --ple /models/table.gguf --json
 
 # The GGUF can be on another machine. Select the target drive in the saved profile.
-inferssd-server --ssd-model-facts /models/model.gguf > model-facts.json
-inferssd profile --show --estimate-facts model-facts.json --model /models --json
+chelaserver --ssd-model-facts /models/model.gguf > model-facts.json
+chela-server profile --show --estimate-facts model-facts.json --model /models --json
 ```
 
 The JSON row gives the reference speed in `decode_tokens_per_second` and its
@@ -357,17 +357,17 @@ Raw rates, provenance and failed prefill attempts are in the
 
 | System | Default path |
 | --- | --- |
-| Linux | `$XDG_STATE_HOME/inferssd/machine.json`, by default `~/.local/state/inferssd/machine.json` |
-| macOS | `~/Library/Application Support/inferssd/machine.json` |
-| Windows | `%LOCALAPPDATA%\inferssd\machine.json` |
+| Linux | `$XDG_STATE_HOME/chelaserver/machine.json`, by default `~/.local/state/chelaserver/machine.json` |
+| macOS | `~/Library/Application Support/chelaserver/machine.json` |
+| Windows | `%LOCALAPPDATA%\chelaserver\machine.json` |
 
-The file is JSON with schema `inferssd-machine/1`. It is replaced atomically,
+The file is JSON with schema `chelaserver-machine/1`. It is replaced atomically,
 and a `machine.json.lock` file next to it keeps two profiles from running at
 once. Each section records when it was measured, how long it took, the method,
 its status (`ok`, `partial` or `failed`) and, when relevant, why.
 
 The decode steps a launch measured with a draft head are kept next to it in
-`decode-steps.json` (schema `inferssd-decode-steps/1`), each with what it holds for:
+`decode-steps.json` (schema `chelaserver-decode-steps/1`), each with what it holds for:
 the server build, the characteristics, the model's and the head's files and sizes, and
 the launch's arguments other than its port and run files. A launch with all of them the
 same reuses the measurement.

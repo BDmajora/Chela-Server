@@ -29,7 +29,7 @@ static BOOL WINAPI control(DWORD event) {
 int wmain(int argc, wchar_t ** argv) {
     // The portable x64 build uses the AVX2 baseline rather than the CI host's native ISA.
     if (!IsProcessorFeaturePresent(40 /* PF_AVX2_INSTRUCTIONS_AVAILABLE */)) {
-        std::wcerr << L"inferssd: this Windows x64 package requires an AVX2-capable CPU.\n";
+        std::wcerr << L"chelaserver: this Windows x64 package requires an AVX2-capable CPU.\n";
         return 2;
     }
     std::vector<wchar_t> filename(32768);
@@ -40,11 +40,11 @@ int wmain(int argc, wchar_t ** argv) {
         std::filesystem::path(filename.data()).parent_path().parent_path());
     auto python = root / L"python" / L"python.exe";
     auto resources = root / L"engine-resources.json";
-    if (!GetEnvironmentVariableW(L"INFERSSD_RESOURCES", nullptr, 0)) {
-        SetEnvironmentVariableW(L"INFERSSD_RESOURCES", resources.c_str());
+    if (!GetEnvironmentVariableW(L"CHELASERVER_RESOURCES", nullptr, 0)) {
+        SetEnvironmentVariableW(L"CHELASERVER_RESOURCES", resources.c_str());
     }
     std::wstring command = quoted(python.wstring()) + L" -I -X utf8 -c " + quoted(
-        L"import sys;sys.argv[0]='inferssd';from inferssd.cli import main;sys.exit(main())");
+        L"import sys;sys.argv[0]='chela-server';from chelaserver.cli import main;sys.exit(main())");
     for (int i = 1; i < argc; ++i) command += L" " + quoted(argv[i]);
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
@@ -56,7 +56,7 @@ int wmain(int argc, wchar_t ** argv) {
     SetConsoleCtrlHandler(control, TRUE);
     if (!CreateProcessW(python.c_str(), command.data(), nullptr, nullptr, TRUE, 0,
                         nullptr, nullptr, &startup, &process)) {
-        std::wcerr << L"inferssd: cannot start the packaged Python (Windows error "
+        std::wcerr << L"chelaserver: cannot start the packaged Python (Windows error "
                    << GetLastError() << L")\n";
         return 2;
     }

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from inferssd.telemetry.observations import LocalObservations, NativeObservationSession
+from chelaserver.telemetry.observations import LocalObservations, NativeObservationSession
 
 
 def events(turns):

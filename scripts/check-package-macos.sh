@@ -8,7 +8,7 @@
 # Usage: scripts/check-package-macos.sh [--skip-profile] PACKAGE.tar.gz   (its .json beside it)
 set -euo pipefail
 
-skip_profile=${INFERSSD_CHECK_SKIP_PROFILE:-0}
+skip_profile=${CHELASERVER_CHECK_SKIP_PROFILE:-0}
 if [ "${1:-}" = "--skip-profile" ]; then
     skip_profile=1
     shift
@@ -23,7 +23,7 @@ field() { /usr/bin/plutil -extract "$1" raw -o - "$listing"; }
 name=$(field name)
 minimum=$(field minimum_macos)
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/inferssd-check.XXXXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/chelaserver-check.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 # A path with a space in it, unlike the build's.
 place="$work/unpacked here"
@@ -62,21 +62,21 @@ for tool in git cc c++ clang clang++ gcc python python3 pip pip3 xcrun xcode-sel
 done
 export PATH="$work/tools:/usr/bin:/bin:/usr/sbin:/sbin"
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home"
-export INFERSSD_HOME="$HOME/.local/share/inferssd" INFERSSD_BIN_DIR="$HOME/.local/bin"
-unset PYTHONPATH PYTHONHOME VIRTUAL_ENV INFERSSD_RESOURCES INFERSSD_REF INFERSSD_FROM_SOURCE
+export CHELASERVER_HOME="$HOME/.local/share/chelaserver" CHELASERVER_BIN_DIR="$HOME/.local/bin"
+unset PYTHONPATH PYTHONHOME VIRTUAL_ENV CHELASERVER_RESOURCES CHELASERVER_REF CHELASERVER_FROM_SOURCE
 mkdir -p "$HOME"
 
 echo "== Unpacked"
-"$package/bin/inferssd" --version
-"$package/bin/inferssd" serve --help >/dev/null
-"$package/bin/inferssd-server" --list-devices 2>&1 | grep -A3 '^Available devices'
+"$package/bin/chela-server" --version
+"$package/bin/chela-server" serve --help >/dev/null
+"$package/bin/chelaserver" --list-devices 2>&1 | grep -A3 '^Available devices'
 
 echo "== Installed by scripts/install.sh from a package list"
 /usr/bin/plutil -replace url -string "file://$archive" -o "$work/latest.json" "$listing"
-INFERSSD_PACKAGES="file://$work/latest.json" sh "$root/scripts/install.sh" >"$work/install.log" 2>&1 ||
+CHELASERVER_PACKAGES="file://$work/latest.json" sh "$root/scripts/install.sh" >"$work/install.log" 2>&1 ||
     { cat "$work/install.log"; fail 'scripts/install.sh failed'; }
 grep -E '^(Downloading|Installed)' "$work/install.log"
-installed=$("$INFERSSD_BIN_DIR/inferssd" --version --json)
+installed=$("$CHELASERVER_BIN_DIR/chela-server" --version --json)
 echo "$installed"
 [ "$(printf '%s' "$installed" | /usr/bin/plutil -extract label raw -o - -)" = "$(field label)" ] ||
     fail 'the installed engine does not report the package label'
@@ -85,7 +85,7 @@ if [ "$skip_profile" = 1 ]; then
     echo "== Profile (skipped for fast check)"
 else
     echo "== Profile"
-    "$INFERSSD_BIN_DIR/inferssd" profile --json >"$work/profile.json" 2>"$work/profile.log" ||
+    "$CHELASERVER_BIN_DIR/chela-server" profile --json >"$work/profile.json" 2>"$work/profile.log" ||
         { tail -20 "$work/profile.log"; fail 'profile failed'; }
     /usr/bin/plutil -extract machine.cpu raw -o - "$work/profile.json"
     /usr/bin/plutil -extract machine.gpus.0.name raw -o - "$work/profile.json" 2>/dev/null || true

@@ -4909,7 +4909,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
-// What the chat template inferssd serve runs for each supported model offers for thinking: the models' own templates
+// What the chat template chela-server serve runs for each supported model offers for thinking: the models' own templates
 // for DeepSeek and Muse, which replace the GGUF's, and the template in Qwen3.6's GGUF.
 static void test_template_reasoning() {
     printf("[%s]\n", __func__);

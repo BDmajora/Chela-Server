@@ -20,7 +20,7 @@
 // Port of upstream src/llama-kv-cache-dsv4.cpp (DeepSeek-V4 / V4.1). Fork adaptations are marked "fork:".
 
 static constexpr uint32_t DSV4_CSA_RATIO = 4;
-#include "inferssd/state-dsv4-constants.h"
+#include "chelaserver/state-dsv4-constants.h"
 
 static uint32_t dsv4_comp_size(uint32_t kv_size, uint32_t ratio) {
     return std::max<uint32_t>(1, (kv_size + ratio - 1)/ratio);

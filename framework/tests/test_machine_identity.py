@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from inferssd.machine.backend import machine_backend
-from inferssd.machine.identity import (
+from chelaserver.machine.backend import machine_backend
+from chelaserver.machine.identity import (
     Command,
     Drive,
     GPUQueryFailed,
@@ -113,7 +113,7 @@ class FakeHost(NativeHost):
     @contextlib.contextmanager
     def test_file(self, directory, size):
         # Sparse, so a test writes nothing; the real host fills it with random bytes.
-        path = os.path.join(directory, f".inferssd-drive-test-{os.getpid()}-fake")
+        path = os.path.join(directory, f".chelaserver-drive-test-{os.getpid()}-fake")
         with open(path, "wb") as stream:
             stream.truncate(size)
         try:
@@ -219,9 +219,9 @@ def test_linux_identity(tmp_path):
             "kernel": "6.8.0-50-generic",
             "gpu_driver": "580.65.06",
             "probe_versions": {
-                "ssd": "inferssd-ssdprobe/1",
-                "cpu": "inferssd-cpuprobe/2",
-                "memory": "inferssd-memprobe/1",
+                "ssd": "chelaserver-ssdprobe/1",
+                "cpu": "chelaserver-cpuprobe/2",
+                "memory": "chelaserver-memprobe/1",
             },
         },
     }
@@ -435,7 +435,7 @@ def test_darwin_identity(tmp_path):
             "os_release": "macOS 26.4 (25E246)",
             "kernel": "25.4.0",
             "gpu_driver": None,
-            "probe_versions": {"ssd": "inferssd-ssdprobe/1", "cpu": "inferssd-cpuprobe/2"},
+            "probe_versions": {"ssd": "chelaserver-ssdprobe/1", "cpu": "chelaserver-cpuprobe/2"},
         },
     }
 
@@ -636,7 +636,7 @@ def test_native_test_file_is_random_uncompressible_and_removed(tmp_path):
     with NativeHost().test_file(str(tmp_path), (3 << 20) + 5) as path:
         data = Path(path).read_bytes()
         assert len(data) == (3 << 20) + 5 and len(set(data[:65536])) == 256
-        assert os.path.basename(path).startswith(f".inferssd-drive-test-{os.getpid()}-")
+        assert os.path.basename(path).startswith(f".chelaserver-drive-test-{os.getpid()}-")
         assert owner_of_test_file(path) == os.getpid() and is_test_file(path)
         assert sorted(os.listdir(tmp_path)) == sorted([os.path.basename(path), "model.gguf"])
     assert os.listdir(tmp_path) == ["model.gguf"]
@@ -644,9 +644,9 @@ def test_native_test_file_is_random_uncompressible_and_removed(tmp_path):
 
 def test_only_test_files_of_ended_runs_are_cleared(tmp_path):
     names = [
-        f".inferssd-drive-test-{ended_process()}-a",  # a killed run's
-        ".inferssd-drive-test-left",  # from before names carried a process
-        f".inferssd-drive-test-{os.getpid()}-b",  # a live run's
+        f".chelaserver-drive-test-{ended_process()}-a",  # a killed run's
+        ".chelaserver-drive-test-left",  # from before names carried a process
+        f".chelaserver-drive-test-{os.getpid()}-b",  # a live run's
         "model.gguf",
     ]
     for name in names:
@@ -656,7 +656,7 @@ def test_only_test_files_of_ended_runs_are_cleared(tmp_path):
 
 
 def test_memory_probe_wherever_cuda_runs():
-    from inferssd.machine.identity import probe_versions
+    from chelaserver.machine.identity import probe_versions
 
     cuda = [{"backend": "CUDA", "uuid": "GPU-1", "name": "GPU", "vram_bytes": 1}]
     vulkan = [{"backend": "Vulkan", "uuid": "PCI-1", "name": "iGPU", "vram_bytes": 0}]

@@ -11,10 +11,10 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
-#include "inferssd/adaptive-prefill.h"
-#include "inferssd/identifiers.h"
-#include "inferssd/prompt-cache.h"
-#include "inferssd/usage.h"
+#include "chelaserver/adaptive-prefill.h"
+#include "chelaserver/identifiers.h"
+#include "chelaserver/prompt-cache.h"
+#include "chelaserver/usage.h"
 
 using json = nlohmann::ordered_json;
 
@@ -99,7 +99,7 @@ struct task_params {
     bool tool_call_required = false; // tool_choice=required with declared tools
 
     // the stand-ins the prompt has in place of the request's identifiers, taken back out of what the model writes
-    // (see inferssd/identifiers.h)
+    // (see chelaserver/identifiers.h)
     server_identifier_map identifiers;
 
     // the messages of the request, the turn generated for it is recorded under (see server_turn_memory_record)

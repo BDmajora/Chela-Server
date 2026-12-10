@@ -183,7 +183,7 @@ def validate_profile(profile):
 
 def typed_snapshot(profile):
     try:
-        from inferssd.configuration.settings import parse
+        from chelaserver.configuration.settings import parse
     except ImportError as error:
         raise ValueError("typed profiles require the installed settings framework") from error
     snapshot = parse(Path(profile["typed_settings"]["path"]).read_text(encoding="utf-8"),
@@ -215,7 +215,7 @@ def verify_inputs(profile):
 
 
 def inherited_lock(environment):
-    fd = int(environment["INFERSSD_LOCK_FD"])
+    fd = int(environment["CHELASERVER_LOCK_FD"])
     if fd < 3 or not stat.S_ISREG(os.fstat(fd).st_mode):
         raise ValueError("an inherited regular-file device-lock descriptor is required")
     # The existing open-file-description is reused. Never open a second lock.

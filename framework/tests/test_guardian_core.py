@@ -11,12 +11,12 @@ import pytest
 from observe_guardian_reference import CASES, observe
 from test_ownership_core import WithoutTypes
 
-from inferssd.platform import guardian
+from chelaserver.platform import guardian
 
 # The recorded caller passes these variables under their historical names.
 HISTORICAL = {
-    "INFERSSD_RUN_DIR": "SSDASH_RUN_DIR",
-    "INFERSSD_WRAPPER_RECEIPT": "SSDASH_WRAPPER_RECEIPT",
+    "CHELASERVER_RUN_DIR": "SSDASH_RUN_DIR",
+    "CHELASERVER_WRAPPER_RECEIPT": "SSDASH_WRAPPER_RECEIPT",
 }
 
 

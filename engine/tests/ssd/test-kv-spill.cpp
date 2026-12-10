@@ -3946,7 +3946,7 @@ int main() {
 
     std::error_code error;
     const auto directory = std::filesystem::temp_directory_path() /
-        ("inferssd-kv-spill-test-" + std::to_string(std::rand()));
+        ("chelaserver-kv-spill-test-" + std::to_string(std::rand()));
     std::filesystem::create_directories(directory, error);
 
     fake_gpu_growable gpu(cpu);
@@ -3977,7 +3977,7 @@ int main() {
         if (is_linux_ram_fs(directory)) {
             std::error_code cwd_err;
             const auto disk_dir = std::filesystem::current_path(cwd_err) /
-                ("inferssd-kv-dio-test-" + std::to_string(std::rand()));
+                ("chelaserver-kv-dio-test-" + std::to_string(std::rand()));
             if (!cwd_err && !is_linux_ram_fs(std::filesystem::current_path(cwd_err))) {
                 std::filesystem::create_directories(disk_dir, cwd_err);
                 if (!cwd_err) {

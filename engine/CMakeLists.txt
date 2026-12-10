@@ -135,10 +135,10 @@ if (NOT DEFINED LLAMA_BUILD_COMMIT)
     set(LLAMA_BUILD_COMMIT        ${BUILD_COMMIT})
 endif()
 set(LLAMA_INSTALL_VERSION 0.0.${LLAMA_BUILD_NUMBER})
-# The InferSSD release version reported by the binaries. It stays empty until
+# The Chela Server release version reported by the binaries. It stays empty until
 # the first release, when the root project declares a VERSION.
-if (NOT DEFINED INFERSSD_VERSION)
-    set(INFERSSD_VERSION "${InferSSD_VERSION}")
+if (NOT DEFINED CHELASERVER_VERSION)
+    set(CHELASERVER_VERSION "${ChelaServer_VERSION}")
 endif()
 
 # override ggml options

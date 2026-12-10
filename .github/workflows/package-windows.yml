@@ -65,7 +65,7 @@ jobs:
       fail-fast: false
       matrix:
         backend: ${{ fromJSON(inputs.backends || '["vulkan", "cuda"]') }}
-    runs-on: ${{ matrix.backend == 'cuda' && (vars.INFERSSD_WINDOWS_CUDA_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows') || (vars.INFERSSD_WINDOWS_VULKAN_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows') }}
+    runs-on: ${{ matrix.backend == 'cuda' && (vars.CHELASERVER_WINDOWS_CUDA_BUILD_RUNNER || vars.CHELASERVER_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows') || (vars.CHELASERVER_WINDOWS_VULKAN_BUILD_RUNNER || vars.CHELASERVER_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows') }}
     timeout-minutes: 240
     env:
       CUDA_REDIST: 12.9.1
@@ -84,7 +84,7 @@ jobs:
           $sha256 = '94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141'
           $sdk = Join-Path $env:RUNNER_TEMP 'vulkan-sdk'
           if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
-            $sdk = Join-Path $env:RUNNER_TOOL_CACHE "inferssd-vulkan/$version-$($sha256.Substring(0, 12))"
+            $sdk = Join-Path $env:RUNNER_TOOL_CACHE "chelaserver-vulkan/$version-$($sha256.Substring(0, 12))"
             if ((Test-Path "$sdk/.ready" -PathType Leaf) -and (Test-Path "$sdk/Bin/glslc.exe" -PathType Leaf) -and
                 (Get-Content -LiteralPath "$sdk/.ready" -Raw).Trim() -eq $sha256) {
               "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
@@ -94,7 +94,7 @@ jobs:
             New-Item -ItemType Directory -Force (Split-Path -Parent $sdk) | Out-Null
           }
           $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
-          Invoke-WebRequest -UserAgent 'inferssd-build' -Uri "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer
+          Invoke-WebRequest -UserAgent 'chelaserver-build' -Uri "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer
           if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $sha256) { throw 'Vulkan SDK checksum mismatch' }
           $stdout = Join-Path $env:RUNNER_TEMP 'vulkan-sdk-install.stdout.txt'
           $stderr = Join-Path $env:RUNNER_TEMP 'vulkan-sdk-install.stderr.txt'
@@ -131,8 +131,8 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'cuda'
           $archives = '.cache/cuda-archives'
           if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
-            $root = Join-Path $env:RUNNER_TOOL_CACHE "inferssd-cuda/$env:CUDA_REDIST-$env:INSTALLER_HASH"
-            $archives = Join-Path $env:RUNNER_TOOL_CACHE 'inferssd-cuda/archives'
+            $root = Join-Path $env:RUNNER_TOOL_CACHE "chelaserver-cuda/$env:CUDA_REDIST-$env:INSTALLER_HASH"
+            $archives = Join-Path $env:RUNNER_TOOL_CACHE 'chelaserver-cuda/archives'
             if ((Test-Path "$root/.ready") -and (Test-Path "$root/bin/nvcc.exe")) {
               "CUDA_PATH=$root" >> $env:GITHUB_ENV
               return
@@ -164,7 +164,7 @@ jobs:
         with:
           backend: package-${{ matrix.backend }}
           source-revision: ${{ inputs.source_ref || github.sha }}
-          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.CHELASERVER_SCCACHE_GCS_BUCKET }}
       - name: Select the Windows package build directory
         if: runner.environment == 'self-hosted'
         uses: ./.workflow-tools/.github/actions/native-build-directory
@@ -179,17 +179,17 @@ jobs:
           CMAKE_CXX_COMPILER_LAUNCHER: sccache
           # Leave CUDA compilation off sccache: sccache v0.21 deadlocks on 8-arch Windows nvcc
           # builds (run 48233522631); incremental builds rely on the persistent Ninja directory.
-          INFERSSD_RELEASE_TAG: ${{ inputs.release_tag }}
-          INFERSSD_PACKAGE_COMPRESSION: Fast
+          CHELASERVER_RELEASE_TAG: ${{ inputs.release_tag }}
+          CHELASERVER_PACKAGE_COMPRESSION: Fast
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 > nul || exit /b 1
           if defined VULKAN_SDK set "PATH=%VULKAN_SDK%\Bin;%PATH%"
           if defined CUDA_PATH set "PATH=%CUDA_PATH%\bin;%PATH%"
           set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
-          if defined INFERSSD_BUILD_DIR (
-            set "INFERSSD_PACKAGE_CACHE=%RUNNER_TOOL_CACHE%\wp"
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS% -BuildDirectory "%INFERSSD_BUILD_DIR%"
+          if defined CHELASERVER_BUILD_DIR (
+            set "CHELASERVER_PACKAGE_CACHE=%RUNNER_TOOL_CACHE%\wp"
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS% -BuildDirectory "%CHELASERVER_BUILD_DIR%"
           ) else (
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS%
           )
@@ -198,7 +198,7 @@ jobs:
         if: ${{ !inputs.release_tag && inputs.fast_check != false }}
         shell: powershell
         run: |
-          $zip = @(Get-ChildItem -LiteralPath dist -Filter 'inferssd-*-windows-x64-${{ matrix.backend }}.zip')
+          $zip = @(Get-ChildItem -LiteralPath dist -Filter 'chelaserver-*-windows-x64-${{ matrix.backend }}.zip')
           if ($zip.Count -ne 1) { throw 'Expected one Windows engine archive' }
           & scripts/check-package-windows.ps1 -Archive $zip[0].FullName -Phase Relocate
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -224,7 +224,7 @@ jobs:
     concurrency:
       group: windows-signing
       cancel-in-progress: false
-    runs-on: ${{ vars.INFERSSD_WINDOWS_SIGN_RUNNER || 'windows-2025' }}
+    runs-on: ${{ vars.CHELASERVER_WINDOWS_SIGN_RUNNER || 'windows-2025' }}
     timeout-minutes: 60
     environment: windows-signing
     steps:
@@ -298,7 +298,7 @@ jobs:
         # GitHub's runner has no GPU, so the CUDA package's check also shows it starts without NVIDIA's driver.
         shell: powershell
         run: |
-          $zip = @(Get-ChildItem -LiteralPath dist -Filter 'inferssd-*-windows-x64-${{ matrix.backend }}.zip')
+          $zip = @(Get-ChildItem -LiteralPath dist -Filter 'chelaserver-*-windows-x64-${{ matrix.backend }}.zip')
           if ($zip.Count -ne 1) { throw 'Expected one Windows engine archive' }
           $checker = 'scripts/check-package-windows.ps1'
           if ((Get-Command $checker).Parameters.ContainsKey('Phase')) {

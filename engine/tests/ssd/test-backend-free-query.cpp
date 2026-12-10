@@ -22,7 +22,7 @@ static void verify_exit() {
 }
 
 // Declared by the test-only forced-include header, not a backend DLL export.
-void inferssd_test_backend_load_all() {
+void chelaserver_test_backend_load_all() {
     loaded_backend = true;
     if (!expect_backend) {
         std::fputs("the query attempted to load compute backends\n", stderr);

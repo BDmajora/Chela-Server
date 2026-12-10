@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from observe_ownership_reference import GROUP_CASES, LEASE_CASES, group_case, lease_case
 
-from inferssd.platform import lease, process
+from chelaserver.platform import lease, process
 
 
 class WithoutTypes(ast.NodeTransformer):

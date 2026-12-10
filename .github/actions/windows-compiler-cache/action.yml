@@ -34,11 +34,11 @@ runs:
         if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted' -and $env:GCS_BUCKET) {
           "SCCACHE_GCS_BUCKET=$env:GCS_BUCKET" >> $env:GITHUB_ENV
           "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $env:GITHUB_ENV
-          "SCCACHE_GCS_KEY_PREFIX=inferssd/windows/$($env:RUNNER_ARCH.ToLowerInvariant())/$env:BACKEND" >> $env:GITHUB_ENV
+          "SCCACHE_GCS_KEY_PREFIX=chelaserver/windows/$($env:RUNNER_ARCH.ToLowerInvariant())/$env:BACKEND" >> $env:GITHUB_ENV
           return
         }
         $directory = if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
-          Join-Path $env:RUNNER_TOOL_CACHE 'inferssd-sccache'
+          Join-Path $env:RUNNER_TOOL_CACHE 'chelaserver-sccache'
         } else {
           Join-Path $env:GITHUB_WORKSPACE '.cache/compiler'
         }

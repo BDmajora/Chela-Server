@@ -64,12 +64,12 @@ elif name in ("python3", "python"):
         bin = pathlib.Path(args[2]) / "bin"
         bin.mkdir(parents=True)
         (bin / "python").symlink_to(os.path.realpath(sys.argv[0]))
-        app = bin / "inferssd"
-        app.write_text("#!/bin/sh\nprintf '%s\\n' \"$INFERSSD_RESOURCES\"\n")
+        app = bin / "chela-server"
+        app.write_text("#!/bin/sh\nprintf '%s\\n' \"$CHELASERVER_RESOURCES\"\n")
         app.chmod(0o755)
     elif args[:2] == ["-m", "pip"]:
         pass
-    elif args[:2] == ["-m", "inferssd.machine.backend"]:
+    elif args[:2] == ["-m", "chelaserver.machine.backend"]:
         assert os.environ["PYTHONPATH"].endswith("/source/framework/src")
         print(os.environ.get("TEST_GPU_BACKEND", "CUDA"))
     elif args and args[0] == "scripts/engine-resources.py":
@@ -87,8 +87,8 @@ elif name in ("python3", "python"):
     env = dict(
         os.environ,
         PATH=str(tools) + os.pathsep + os.environ["PATH"],
-        INFERSSD_HOME=str(home),
-        INFERSSD_BIN_DIR=str(bindir),
+        CHELASERVER_HOME=str(home),
+        CHELASERVER_BIN_DIR=str(bindir),
         CMAKE_LOG=str(tmp_path / "cmake.log"),
         CALL_LOG=str(tmp_path / "calls.log"),
     )
@@ -101,19 +101,19 @@ def test_piped_install_and_upgrade(installation, system):
     home, bindir, env = installation
     env["TEST_SYSTEM"] = system
     # From main a Mac installs the prebuilt package unless asked to build.
-    env["INFERSSD_FROM_SOURCE"] = "1"
+    env["CHELASERVER_FROM_SOURCE"] = "1"
     result = subprocess.run(
         ["sh"], input=INSTALLER.read_text(), text=True, env=env, capture_output=True
     )
     assert result.returncode == 0, result.stderr
-    app = bindir / "inferssd"
+    app = bindir / "chela-server"
     previous = app.read_text()
     descriptor = subprocess.check_output([str(app), "serve", "--help"], env=env, text=True).strip()
     assert Path(descriptor).is_file()
     assert home.joinpath("current/engine-resources.json").is_file()
     assert "export PATH=" in result.stdout
     log = Path(env["CMAKE_LOG"]).read_text()
-    assert ("inferssd-memprobe" in log) == (system == "Linux")
+    assert ("chelaserver-memprobe" in log) == (system == "Linux")
     result = subprocess.run(
         ["sh"],
         input=INSTALLER.read_text(),
@@ -149,7 +149,7 @@ def test_linux_builds_for_the_machines_gpus(installation, backend, glslc, preset
     )
     assert result.returncode == 0, result.stderr
     log = Path(env["CMAKE_LOG"]).read_text()
-    assert preset in log and "inferssd-memprobe" not in log
+    assert preset in log and "chelaserver-memprobe" not in log
     assert ("install the Vulkan SDK" in result.stderr) == warned
 
 
@@ -170,7 +170,7 @@ def test_linux_builds_for_amd_gpus_on_rocm(installation, hipcxx):
     log = Path(env["CMAKE_LOG"]).read_text()
     # ROCm's clang++, from hipconfig unless HIPCXX names one; the tier's build has the memory probe.
     assert f"HIPCXX={hipcxx or '/rocm/llvm/bin/clang++'}\n--preset linux-rocm\n" in log
-    assert "inferssd-memprobe" in log
+    assert "chelaserver-memprobe" in log
 
 
 @posix_installer
@@ -180,7 +180,7 @@ def test_mac_asks_for_the_command_line_tools(installation):
         ["sh"],
         input=INSTALLER.read_text(),
         text=True,
-        env=dict(env, NO_COMMAND_LINE_TOOLS="1", INFERSSD_FROM_SOURCE="1"),
+        env=dict(env, NO_COMMAND_LINE_TOOLS="1", CHELASERVER_FROM_SOURCE="1"),
         capture_output=True,
     )
     assert result.returncode != 0
@@ -196,7 +196,7 @@ def test_release_workflow_can_pin_the_installer():
 def test_install_help_needs_no_toolchain():
     result = subprocess.run(["sh", str(INSTALLER), "--help"], text=True, capture_output=True)
     assert result.returncode == 0
-    assert "INFERSSD_REF" in result.stdout
+    assert "CHELASERVER_REF" in result.stdout
 
 
 WINDOWS_INSTALLER = INSTALLER.with_name("install.ps1")
@@ -214,9 +214,9 @@ def test_windows_installer_builds_the_preset_the_framework_looks_in():
     assert '"cmake --preset $preset$vulkan || exit /b 1"' in text
     assert '"cmake --build build-$preset --parallel $jobs --target $targets || exit /b 1"' in text
     # The same targets as the POSIX installer, the GPU memory probe only with CUDA.
-    assert "$targets = 'inferssd-server inferssd-cpuprobe inferssd-ssdprobe'" in text
-    assert "$targets += ' inferssd-memprobe'" in text
-    for name in ("INFERSSD_HOME", "INFERSSD_BIN_DIR", "INFERSSD_REF", "INFERSSD_JOBS"):
+    assert "$targets = 'chelaserver chelaserver-cpuprobe chelaserver-ssdprobe'" in text
+    assert "$targets += ' chelaserver-memprobe'" in text
+    for name in ("CHELASERVER_HOME", "CHELASERVER_BIN_DIR", "CHELASERVER_REF", "CHELASERVER_JOBS"):
         assert name in text and name in INSTALLER.read_text()
 
 
@@ -253,7 +253,7 @@ def test_windows_installer_keeps_selected_branch_history_for_build_number(tmp_pa
 
 def package_name(version):
     """The archive's name as scripts/package-macos.sh writes it."""
-    return f"inferssd-{version}-macos-arm64"
+    return f"chelaserver-{version}-macos-arm64"
 
 
 def make_package(tmp_path, version, sha256=None, *, minimum_macos="15.0"):
@@ -268,16 +268,16 @@ def make_package(tmp_path, version, sha256=None, *, minimum_macos="15.0"):
     (root / "python/bin").mkdir(parents=True)
     (root / "python/bin/python3").symlink_to(sys.executable)
     (root / "engine-resources.json").write_text("{}")
-    command = root / "bin/inferssd"
-    command.write_text("#!/bin/sh\nprintf '%s\\n' \"$INFERSSD_RESOURCES\"\n")
+    command = root / "bin/chela-server"
+    command.write_text("#!/bin/sh\nprintf '%s\\n' \"$CHELASERVER_RESOURCES\"\n")
     activate = root / "activate"
     activate.write_text(
         "#!/bin/sh\nset -eu\n"
         'root=$(cd -P "$(dirname "$0")" && pwd)\n'
-        'ln -sfn "$root" "$INFERSSD_HOME/current"\n'
-        'printf \'#!/bin/sh\\nexport INFERSSD_RESOURCES="%s/engine-resources.json"\\n'
-        'exec "%s/bin/inferssd" "$@"\\n\' "$root" "$root" >"$INFERSSD_BIN_DIR/inferssd"\n'
-        'chmod 755 "$INFERSSD_BIN_DIR/inferssd"\n'
+        'ln -sfn "$root" "$CHELASERVER_HOME/current"\n'
+        'printf \'#!/bin/sh\\nexport CHELASERVER_RESOURCES="%s/engine-resources.json"\\n'
+        'exec "%s/bin/chela-server" "$@"\\n\' "$root" "$root" >"$CHELASERVER_BIN_DIR/chela-server"\n'
+        'chmod 755 "$CHELASERVER_BIN_DIR/chela-server"\n'
     )
     command.chmod(0o755)
     activate.chmod(0o755)
@@ -288,7 +288,7 @@ def make_package(tmp_path, version, sha256=None, *, minimum_macos="15.0"):
     listing.write_text(
         json.dumps(
             {
-                "schema": "inferssd-package 1",
+                "schema": "chelaserver-package 1",
                 "name": name,
                 "version": version,
                 "label": version + ".84bcc56",
@@ -312,15 +312,15 @@ def install(env, **extra):
 @posix_installer
 def test_mac_installs_the_package_without_developer_tools(installation, tmp_path):
     home, bindir, env = installation
-    result = install(env, INFERSSD_PACKAGES=make_package(tmp_path, "261107.207"))
+    result = install(env, CHELASERVER_PACKAGES=make_package(tmp_path, "261107.207"))
     assert result.returncode == 0, result.stderr
-    assert "Downloading InferSSD 261107.207" in result.stdout
+    assert "Downloading Chela Server 261107.207" in result.stdout
     assert "Building" not in result.stdout
     assert "export PATH=" in result.stdout
     current = home.joinpath("current").resolve()
-    assert current.name == "inferssd-261107.207-macos-arm64"
+    assert current.name == "chelaserver-261107.207-macos-arm64"
     assert current.parent.parent == home.resolve() / "releases"
-    descriptor = subprocess.check_output([str(bindir / "inferssd"), "serve", "--help"], text=True)
+    descriptor = subprocess.check_output([str(bindir / "chela-server"), "serve", "--help"], text=True)
     assert Path(descriptor.strip()) == current / "engine-resources.json"
     called = set(Path(env["CALL_LOG"]).read_text().split())
     assert not called & {"git", "cc", "c++", "xcode-select", "python3", "cmake"}
@@ -334,11 +334,11 @@ def test_tagged_mac_installer_still_uses_its_prebuilt_package(installation, tmp_
         ["sh"],
         input=text,
         text=True,
-        env=dict(env, INFERSSD_PACKAGES=make_package(tmp_path, "261107.207")),
+        env=dict(env, CHELASERVER_PACKAGES=make_package(tmp_path, "261107.207")),
         capture_output=True,
     )
     assert result.returncode == 0, result.stderr
-    assert "Downloading InferSSD" in result.stdout and "Building" not in result.stdout
+    assert "Downloading Chela Server" in result.stdout and "Building" not in result.stdout
     assert home.joinpath("current").is_dir()
     called = set(Path(env["CALL_LOG"]).read_text().split())
     assert not called & {"git", "cc", "c++", "xcode-select", "python3", "cmake"}
@@ -348,12 +348,12 @@ def test_tagged_mac_installer_still_uses_its_prebuilt_package(installation, tmp_
 def test_mac_refuses_a_package_that_does_not_match_its_list(installation, tmp_path):
     home, bindir, env = installation
     first = make_package(tmp_path, "261106.202")
-    assert install(env, INFERSSD_PACKAGES=first).returncode == 0
-    previous = (bindir / "inferssd").read_text()
-    result = install(env, INFERSSD_PACKAGES=make_package(tmp_path, "261107.207", "0" * 64))
+    assert install(env, CHELASERVER_PACKAGES=first).returncode == 0
+    previous = (bindir / "chela-server").read_text()
+    result = install(env, CHELASERVER_PACKAGES=make_package(tmp_path, "261107.207", "0" * 64))
     assert result.returncode != 0
     assert "does not match the package list" in result.stderr
-    assert (bindir / "inferssd").read_text() == previous
+    assert (bindir / "chela-server").read_text() == previous
     assert len(list((home / "releases").iterdir())) == 1
 
 
@@ -361,10 +361,10 @@ def test_mac_refuses_a_package_that_does_not_match_its_list(installation, tmp_pa
 def test_mac_package_needs_the_macos_it_was_built_for(installation, tmp_path):
     _, _, env = installation
     listing = make_package(tmp_path, "261107.207")
-    result = install(env, INFERSSD_PACKAGES=listing, TEST_MACOS="14.7.1")
+    result = install(env, CHELASERVER_PACKAGES=listing, TEST_MACOS="14.7.1")
     assert result.returncode != 0
     assert "needs macOS 15.0 or later" in result.stderr
-    assert "INFERSSD_FROM_SOURCE=1" in result.stderr
+    assert "CHELASERVER_FROM_SOURCE=1" in result.stderr
 
 
 @posix_installer
@@ -383,16 +383,16 @@ def test_mac_package_minimum_compares_minor_and_patch_versions(
 ):
     home, _, env = installation
     listing = make_package(tmp_path, "261107.207", minimum_macos=minimum)
-    result = install(env, INFERSSD_PACKAGES=listing, TEST_MACOS=installed)
+    result = install(env, CHELASERVER_PACKAGES=listing, TEST_MACOS=installed)
     assert (result.returncode == 0) == compatible, result
     assert home.joinpath("current").exists() == compatible
     if not compatible:
         assert f"needs macOS {minimum} or later" in result.stderr
-        assert "Downloading InferSSD" not in result.stdout
+        assert "Downloading Chela Server" not in result.stdout
 
 
 @posix_installer
-@pytest.mark.parametrize("asked", [{"INFERSSD_FROM_SOURCE": "1"}, {"INFERSSD_REF": "main"}])
+@pytest.mark.parametrize("asked", [{"CHELASERVER_FROM_SOURCE": "1"}, {"CHELASERVER_REF": "main"}])
 def test_mac_builds_from_source_when_asked(installation, asked):
     _, _, env = installation
     result = install(env, **asked)
@@ -406,11 +406,11 @@ def test_an_install_keeps_the_one_it_replaced_and_removes_older(installation, tm
     # The installation reached through a link: the package's activate names its real path.
     (tmp_path / "real").mkdir()
     (tmp_path / "linked").symlink_to(tmp_path / "real")
-    home = tmp_path / "linked" / "inferssd"
-    env["INFERSSD_HOME"] = str(home)
+    home = tmp_path / "linked" / "chelaserver"
+    env["CHELASERVER_HOME"] = str(home)
     versions = ["261105.190", "261106.202", "261107.207"]
     for version in versions:
-        assert install(env, INFERSSD_PACKAGES=make_package(tmp_path, version)).returncode == 0
+        assert install(env, CHELASERVER_PACKAGES=make_package(tmp_path, version)).returncode == 0
     releases = (home / "releases").iterdir()
     kept = sorted(path.name for release in releases for path in release.iterdir())
     assert kept == [package_name(version) for version in versions[1:]]
@@ -430,7 +430,7 @@ def test_mac_builds_from_source_until_a_package_is_published(installation, tmp_p
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         listing = f"http://127.0.0.1:{server.server_port}/latest-macos.json"
-        result = install(env, INFERSSD_PACKAGES=listing)
+        result = install(env, CHELASERVER_PACKAGES=listing)
     finally:
         server.shutdown()
     assert result.returncode == 0, result.stderr
@@ -441,7 +441,7 @@ def test_mac_builds_from_source_until_a_package_is_published(installation, tmp_p
 @posix_installer
 def test_mac_stops_when_the_package_list_cannot_be_read(installation, tmp_path):
     home, _, env = installation
-    result = install(env, INFERSSD_PACKAGES=(tmp_path / "missing.json").as_uri())
+    result = install(env, CHELASERVER_PACKAGES=(tmp_path / "missing.json").as_uri())
     assert result.returncode != 0
     assert "Cannot read the package list" in result.stderr
     assert not list((home / "releases").iterdir())

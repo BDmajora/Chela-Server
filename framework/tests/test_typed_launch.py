@@ -13,14 +13,14 @@ import pytest
 from test_engine_runtime import Effects, Owner, policy
 from test_strategy_inputs import F32, Q8_0, deepseek_like, moe, muse_like, recorded_facts
 
-from inferssd.configuration.settings import parse
-from inferssd.engine import runtime
-from inferssd.launch import typed_command
-from inferssd.launch.prepare import prepare
-from inferssd.launch.recorded import RecordedArtifacts
-from inferssd.launch.typed import LaunchSpec, reject_legacy_environment, resolve_typed
-from inferssd.launch.typed_command import main
-from inferssd.launch.types import LaunchInput, Threads
+from chelaserver.configuration.settings import parse
+from chelaserver.engine import runtime
+from chelaserver.launch import typed_command
+from chelaserver.launch.prepare import prepare
+from chelaserver.launch.recorded import RecordedArtifacts
+from chelaserver.launch.typed import LaunchSpec, reject_legacy_environment, resolve_typed
+from chelaserver.launch.typed_command import main
+from chelaserver.launch.types import LaunchInput, Threads
 
 
 def model_file(path, host, tensors, kv):
@@ -42,7 +42,7 @@ def setup(tmp_path, platform="linux", automatic=False):
     settings = root / "input.ssd"
     source = root / "provided.tsv"
     source.write_text("explicit source fixture; resolver does not validate payloads")
-    text = "inferssd-settings 1\nprefetch.depth=4 # measured predictor depth\n"
+    text = "chelaserver-settings 1\nprefetch.depth=4 # measured predictor depth\n"
     if not automatic:
         text += "expert.source=" + json.dumps([str(source)]) + " # provided index\n"
     settings.write_text(text)
@@ -128,13 +128,13 @@ def test_settings_file_and_cli_provenance_reach_native_argv(tmp_path, platform):
 def test_repo_adapter_prefers_preset_build_directories(tmp_path, platform, present, chosen):
     inputs, spec, _, adapter, out = setup(tmp_path, platform)
     for name in present:
-        binary = Path(inputs.repo) / name / "bin/inferssd-server"
+        binary = Path(inputs.repo) / name / "bin/chelaserver"
         binary.parent.mkdir(parents=True)
         binary.write_text("must never execute")
         binary.chmod(0o755)
     result = resolve(inputs, replace(spec, binary=None), adapter, out, platform)
     assert result.code == 0
-    assert str((Path(inputs.repo) / chosen / "bin/inferssd-server").resolve()) in result.argv
+    assert str((Path(inputs.repo) / chosen / "bin/chelaserver").resolve()) in result.argv
 
 
 @pytest.mark.parametrize(
@@ -143,7 +143,7 @@ def test_repo_adapter_prefers_preset_build_directories(tmp_path, platform, prese
 def test_repo_adapter_reports_the_preset_build_when_none_exists(tmp_path, platform, first):
     inputs, spec, _, adapter, out = setup(tmp_path, platform)
     missing = "missing server executable: .*" + re.escape(
-        os.sep + os.path.join(first, "bin", "inferssd-server")
+        os.sep + os.path.join(first, "bin", "chelaserver")
     )
     with pytest.raises(ValueError, match=missing):
         resolve(inputs, replace(spec, binary=None), adapter, out, platform)
@@ -350,7 +350,7 @@ def test_runtime_uses_typed_resolution_and_keeps_owned_process_port(
         and captured["bind_address"] == host
     )
     env = dict(captured["result"].effective_environment)
-    assert "INFERSSD_DEBUG" not in env  # controller observes JSONL without debug logging
+    assert "CHELASERVER_DEBUG" not in env  # controller observes JSONL without debug logging
     assert "GGML_KIMI_CPU_SINK_TRACE" not in env and "LLAMA_SERVER_PORT" not in env
     engine.stop()
     assert effects.events[-1] == ("busy", 8080)
@@ -422,7 +422,7 @@ def test_typed_command_prepares_native_file_without_executing_or_recording_secre
         )
         == 0
     )
-    assert (out / "settings.ssd").exists() and (out / ".inferssd-owner").exists()
+    assert (out / "settings.ssd").exists() and (out / ".chelaserver-owner").exists()
     assert not (out / "runtime.json").exists()
     assert "never-persist" not in receipt.read_text()
     argv = json.loads(receipt.read_text())["argv"]

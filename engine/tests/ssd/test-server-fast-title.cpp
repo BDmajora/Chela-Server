@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Tests for immediate Responses API title synthesis (inferssd/fast-title.h), covering ChatGPT desktop app and Codex
+// Tests for immediate Responses API title synthesis (chelaserver/fast-title.h), covering ChatGPT desktop app and Codex
 // CLI schemas, streaming and non-streaming wire formats, UTF-8 / CJK / emoji truncation, multiline prompts, negative
-// non-title requests, and the INFERSSD_DISABLE_FAST_TITLE escape hatch.
-#include "inferssd/fast-title.h"
+// non-title requests, and the CHELASERVER_DISABLE_FAST_TITLE escape hatch.
+#include "chelaserver/fast-title.h"
 #include "server-common.h"
 
 #include <cstdio>
@@ -235,13 +235,13 @@ static void test_negative_cases_and_disable_env() {
     require(!server_responses_fast_title(multi_turn).has_value(), "multi-turn request does not match");
 
     // 5. Escape hatch disables fast title synthesis
-    set_env_var("INFERSSD_DISABLE_FAST_TITLE", "1");
+    set_env_var("CHELASERVER_DISABLE_FAST_TITLE", "1");
     require(!server_responses_fast_title(chatgpt_title_request("hello", true)).has_value(),
-            "INFERSSD_DISABLE_FAST_TITLE=1 disables fast title");
-    set_env_var("INFERSSD_DISABLE_FAST_TITLE", "0");
+            "CHELASERVER_DISABLE_FAST_TITLE=1 disables fast title");
+    set_env_var("CHELASERVER_DISABLE_FAST_TITLE", "0");
     require(server_responses_fast_title(chatgpt_title_request("hello", true)).has_value(),
-            "INFERSSD_DISABLE_FAST_TITLE=0 keeps fast title enabled");
-    set_env_var("INFERSSD_DISABLE_FAST_TITLE", nullptr);
+            "CHELASERVER_DISABLE_FAST_TITLE=0 keeps fast title enabled");
+    set_env_var("CHELASERVER_DISABLE_FAST_TITLE", nullptr);
 }
 
 static json claude_cli_title_request(const std::string & session_text, bool stream = true, bool with_output_config = true) {
@@ -458,12 +458,12 @@ static void test_anthropic_claude_cli_and_desktop() {
         with_image["messages"][0]["content"].push_back({{"type", "image"}, {"source", {{"type", "base64"}}}});
         require(!server_anthropic_fast_title(with_image).has_value(), "non-text content block rejected");
 
-        set_env_var("INFERSSD_DISABLE_FAST_TITLE", "1");
+        set_env_var("CHELASERVER_DISABLE_FAST_TITLE", "1");
         require(!server_anthropic_fast_title(claude_cli_title_request("hello", true, true)).has_value(),
-                "INFERSSD_DISABLE_FAST_TITLE=1 disables anthropic fast title");
+                "CHELASERVER_DISABLE_FAST_TITLE=1 disables anthropic fast title");
         require(!server_anthropic_fast_title(claude_desktop_title_request("hello", false, true, true)).has_value(),
-                "INFERSSD_DISABLE_FAST_TITLE=1 disables desktop fast title");
-        set_env_var("INFERSSD_DISABLE_FAST_TITLE", nullptr);
+                "CHELASERVER_DISABLE_FAST_TITLE=1 disables desktop fast title");
+        set_env_var("CHELASERVER_DISABLE_FAST_TITLE", nullptr);
     }
 }
 

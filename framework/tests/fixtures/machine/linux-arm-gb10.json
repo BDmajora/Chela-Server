@@ -876,9 +876,9 @@
       "kernel": "6.11.0-1014-nvidia",
       "os_release": "Ubuntu 24.04.3 LTS",
       "probe_versions": {
-        "cpu": "inferssd-cpuprobe/1",
-        "memory": "inferssd-memprobe/1",
-        "ssd": "inferssd-ssdprobe/1"
+        "cpu": "chelaserver-cpuprobe/1",
+        "memory": "chelaserver-memprobe/1",
+        "ssd": "chelaserver-ssdprobe/1"
       }
     }
   },
@@ -901,41 +901,41 @@
     "total_bytes": 130669424640,
     "unified": true
   },
-  "schema": "inferssd-machine/1",
+  "schema": "chelaserver-machine/1",
   "sections": {
     "compute": {
       "detail": "",
       "duration_s": 37.948,
       "measured_utc": "2026-10-29T07:47:31Z",
-      "method": "inferssd-cpuprobe/1 ggml_mul_mat, threads 1,10,20",
+      "method": "chelaserver-cpuprobe/1 ggml_mul_mat, threads 1,10,20",
       "status": "ok"
     },
     "cpu": {
       "detail": "",
       "duration_s": 0.003,
       "measured_utc": "2026-10-29T07:47:31Z",
-      "method": "sysfs topology; ISA from inferssd-cpuprobe/1",
+      "method": "sysfs topology; ISA from chelaserver-cpuprobe/1",
       "status": "ok"
     },
     "gpus": {
       "detail": "",
       "duration_s": 3.304,
       "measured_utc": "2026-10-29T07:48:09Z",
-      "method": "inferssd-memprobe/1",
+      "method": "chelaserver-memprobe/1",
       "status": "ok"
     },
     "memory": {
       "detail": "",
       "duration_s": 37.951,
       "measured_utc": "2026-10-29T07:47:31Z",
-      "method": "sysfs memory size; DRAM read from inferssd-cpuprobe/1",
+      "method": "sysfs memory size; DRAM read from chelaserver-cpuprobe/1",
       "status": "ok"
     },
     "storage:linux:nvme:SAMSUNG MZALC4T0HBL1-00B07:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2": {
       "detail": "",
       "duration_s": 8.795,
       "measured_utc": "2026-10-29T07:48:12Z",
-      "method": "inferssd-ssdprobe/1 read-only random extents in 8 existing files, io_uring reader",
+      "method": "chelaserver-ssdprobe/1 read-only random extents in 8 existing files, io_uring reader",
       "status": "ok"
     }
   },

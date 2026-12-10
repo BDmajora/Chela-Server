@@ -1,11 +1,11 @@
-"""The inferssd command offers serve, cli and profile, and lists all three."""
+"""The chelaserver command offers serve, cli and profile, and lists all three."""
 
 import json
 from importlib import metadata
 
 import pytest
 
-from inferssd.cli import main
+from chelaserver.cli import main
 
 
 def test_help_lists_every_command(capsys):
@@ -30,9 +30,9 @@ def test_removed_commands_are_refused(capsys, command):
 
 def test_version_is_the_installed_packages(capsys, monkeypatch, tmp_path):
     # Without a descriptor, the release alone.
-    monkeypatch.setenv("INFERSSD_RESOURCES", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("CHELASERVER_RESOURCES", str(tmp_path / "missing.json"))
     assert main(["--version"]) == 0
-    assert capsys.readouterr().out == f"inferssd {metadata.version('inferssd')}\n"
+    assert capsys.readouterr().out == f"chelaserver {metadata.version('chelaserver')}\n"
 
 
 def test_version_names_the_build_the_installer_recorded(capsys, monkeypatch, tmp_path):
@@ -41,7 +41,7 @@ def test_version_names_the_build_the_installer_recorded(capsys, monkeypatch, tmp
     descriptor.write_text(
         json.dumps(
             {
-                "schema": "inferssd-engine 1",
+                "schema": "chelaserver-engine 1",
                 "binary": "bin/server",
                 "revision": revision,
                 "version": "261106.202",
@@ -51,9 +51,9 @@ def test_version_names_the_build_the_installer_recorded(capsys, monkeypatch, tmp
             }
         )
     )
-    monkeypatch.setenv("INFERSSD_RESOURCES", str(descriptor))
+    monkeypatch.setenv("CHELASERVER_RESOURCES", str(descriptor))
     assert main(["--version"]) == 0
-    assert capsys.readouterr().out == "inferssd 261106.202 (03af979)\n"
+    assert capsys.readouterr().out == "chelaserver 261106.202 (03af979)\n"
     assert main(["--version", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "version": "261106.202",
@@ -74,7 +74,7 @@ def test_version_from_a_source_archive_has_no_label(capsys, monkeypatch, tmp_pat
     descriptor.write_text(
         json.dumps(
             {
-                "schema": "inferssd-engine 1",
+                "schema": "chelaserver-engine 1",
                 "binary": "bin/server",
                 "revision": "unknown",
                 "build": None,
@@ -83,12 +83,12 @@ def test_version_from_a_source_archive_has_no_label(capsys, monkeypatch, tmp_pat
             }
         )
     )
-    monkeypatch.setenv("INFERSSD_RESOURCES", str(descriptor))
+    monkeypatch.setenv("CHELASERVER_RESOURCES", str(descriptor))
     assert main(["--version", "--json"]) == 0
     value = json.loads(capsys.readouterr().out)
     assert value["label"] is None and value["revision"] is None
     assert main(["--version"]) == 0
-    assert capsys.readouterr().out == f"inferssd {metadata.version('inferssd')}\n"
+    assert capsys.readouterr().out == f"chelaserver {metadata.version('chelaserver')}\n"
 
 
 def test_version_rejects_other_arguments(capsys):

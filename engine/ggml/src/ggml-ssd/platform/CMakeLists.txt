@@ -1,5 +1,5 @@
 # The per-OS platform layer: one interface, one implementation per OS. Every
-# InferSSD consumer reaches the OS only through this library.
+# Chela Server consumer reaches the OS only through this library.
 add_library(ggml-ssd-platform STATIC)
 target_compile_features(ggml-ssd-platform PUBLIC cxx_std_17)
 target_include_directories(ggml-ssd-platform PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")

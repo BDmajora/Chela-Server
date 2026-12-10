@@ -75,7 +75,7 @@ memory, staging spilled attention inputs back to their existing devices. Existin
 backends that cannot grow their cache keep their normal fitted context.
 
 ```sh
-inferssd serve -m /path/to/model.gguf --set 'kv.spill_directory=["/path/to/kv-ssd"]'
+chela-server serve -m /path/to/model.gguf --set 'kv.spill_directory=["/path/to/kv-ssd"]'
 ```
 
 Dense attention can read the entire active KV of spilled layers on each decode token, so
@@ -239,7 +239,7 @@ where a measurement on the real model and link says it pays.
 ## File and CLI contract
 
 ```text
-inferssd-settings 1
+chelaserver-settings 1
 cpu.io_cpus = "3"  # source=derived; input=measured CPU placement
 cpu.decode_participants = 2
 expert.source = ["/path/to/index # 1.tsv", "/path/to/other.tsv"]
@@ -276,16 +276,16 @@ explicit content, source name, overrides and platform. `schema_json`, `help`,
 guard accepts an explicit list of environment names and rejects the declared old
 prefixes plus `TASK[0-9]+_`; it accepts `TASKRC` and `TASKDATA`.
 
-`inferssd serve` and `cli` take a file with `--settings settings.ssd` and single
+`chela-server serve` and `cli` take a file with `--settings settings.ssd` and single
 values with `--set key=value`:
 
 ```sh
-inferssd serve -hf REPO --settings settings.ssd --set prefetch.depth=4
+chela-server serve -hf REPO --settings settings.ssd --set prefetch.depth=4
 ```
 
 The launch checks both before it starts the server, and an invalid file or value
 stops it with the key and its source. The table above lists every setting; the
-machine-readable schema is `framework/src/inferssd/configuration/schema.json`.
+machine-readable schema is `framework/src/chelaserver/configuration/schema.json`.
 Settings are never translated to environment variables. The launch
 passes the settings file to the server with `--ssd-settings`, and each setting
 with a command-line origin as the matching `--ssd-*` option. CPU thread counts and

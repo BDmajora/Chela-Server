@@ -729,7 +729,7 @@ bool test_context_enforcement_end_to_end() {
 
     // Create temp directory for kv.spill_directory tests.
     const std::filesystem::path spill_dir =
-        std::filesystem::temp_directory_path() / "inferssd_test_kv_tensor_limit_spill";
+        std::filesystem::temp_directory_path() / "chelaserver_test_kv_tensor_limit_spill";
     std::error_code ec;
     std::filesystem::remove_all(spill_dir, ec);
     std::filesystem::create_directories(spill_dir, ec);

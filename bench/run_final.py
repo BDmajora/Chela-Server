@@ -255,13 +255,13 @@ def run(config, output, lock_path, stop_path, *, order=ORDER, purpose="formal", 
                         arm_dir = output / tier
                         arm_dir.mkdir()
                         result_path, receipt_path = arm_dir / "result.json", arm_dir / "wrapper.json"
-                        env = dict(os.environ if environment is None else environment, INFERSSD_RUN_ID=run_id, INFERSSD_RUN_DIR=str(arm_dir),
-                                   INFERSSD_RESULT_PATH=str(result_path), INFERSSD_WRAPPER_RECEIPT=str(receipt_path),
-                                   INFERSSD_TIER=tier, INFERSSD_PROMPT_PATH=str(final_chat.prompt_path(tier)),
-                                   INFERSSD_REQUEST_TIMEOUT=str(config["request_timeout_s"]),
-                                   INFERSSD_OUTPUT_TOKENS="256", INFERSSD_DEVICE=config["device"],
-                                   INFERSSD_MODEL=config["model"], INFERSSD_REVISION=config["revision"],
-                                   INFERSSD_LOCK_FD=str(lock.fileno()))
+                        env = dict(os.environ if environment is None else environment, CHELASERVER_RUN_ID=run_id, CHELASERVER_RUN_DIR=str(arm_dir),
+                                   CHELASERVER_RESULT_PATH=str(result_path), CHELASERVER_WRAPPER_RECEIPT=str(receipt_path),
+                                   CHELASERVER_TIER=tier, CHELASERVER_PROMPT_PATH=str(final_chat.prompt_path(tier)),
+                                   CHELASERVER_REQUEST_TIMEOUT=str(config["request_timeout_s"]),
+                                   CHELASERVER_OUTPUT_TOKENS="256", CHELASERVER_DEVICE=config["device"],
+                                   CHELASERVER_MODEL=config["model"], CHELASERVER_REVISION=config["revision"],
+                                   CHELASERVER_LOCK_FD=str(lock.fileno()))
                         process, start = None, time.monotonic()
                         try:
                             with (arm_dir / "stdout.log").open("xb") as log:

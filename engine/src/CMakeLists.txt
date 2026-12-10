@@ -37,10 +37,10 @@ add_library(llama
             llama-kv-cache-iswa.cpp
             llama-kv-cache-dsa.cpp
             llama-kv-cache-dsv4.cpp
-            inferssd/state-range.cpp
-            inferssd/state-iswa.cpp
-            inferssd/state-dsv4.cpp
-            inferssd/state-dsv4-constants.h
+            chelaserver/state-range.cpp
+            chelaserver/state-iswa.cpp
+            chelaserver/state-dsv4.cpp
+            chelaserver/state-dsv4-constants.h
             llama-memory.cpp
             llama-memory-hybrid-idx.cpp
             llama-memory-hybrid.cpp

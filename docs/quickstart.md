@@ -3,7 +3,7 @@
 
 [Back to README](../README.md)
 
-Every platform uses `wici-ai/inferssd`. A release has one version, `<yymmdd>.<build>`, and one tagged commit across platforms. Use the
+Every platform uses `BDmajora/Chela-Server`. A build has one version, `<yymmdd>.<build>`, and one tagged commit across platforms. Use the
 [one-command installation](#one-command-installation), or build manually for
 **[Apple Silicon](#apple-silicon)** / **[Linux / NVIDIA](#linux--nvidia)** / **[Linux / AMD](#linux--amd)** /
 **[Windows](#windows)** and [prepare a launch](#prepare-a-launch).
@@ -18,35 +18,17 @@ Every platform uses `wici-ai/inferssd`. A release has one version, `<yymmdd>.<bu
 ## One-command installation
 
 ```sh
-curl -fsSL https://github.com/wici-ai/inferssd/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/BDmajora/Chela-Server/main/scripts/install.sh | sh
 ```
 
 On Windows, in PowerShell:
 
 ```powershell
-irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | iex
+irm https://raw.githubusercontent.com/BDmajora/Chela-Server/main/scripts/install.ps1 | iex
 ```
 
-A release includes prebuilt [macOS](macos-package.md) and [Windows](windows-package.md)
-packages from the same tagged commit. Its installers download that version without developer
-tools on Apple Silicon macOS 15 or later and Windows 10 or 11 x64. Linux builds from source, or
-runs the release's [Docker image](docker.md) on a machine with an NVIDIA GPU.
-The installer on `main` installs the latest published package:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/wici-ai/inferssd/main/scripts/install.sh | sh
-```
-
-The Windows installer downloads the precompiled [Windows package](windows-package.md),
-including its own Python runtime, native engine, probes and runtime DLLs. It does not compile
-or require Git, Python, Visual Studio or a Vulkan SDK. On a machine with an NVIDIA GPU whose
-driver is at least the CUDA package's minimum it installs the CUDA package; otherwise the
-Vulkan package, which also runs on the CPU, and it says when a newer NVIDIA driver would give
-CUDA. Its package lists are `latest-windows-cuda.json` and `latest-windows-vulkan.json` under
-`https://appapi.wici.ai/versioning/inferssd/config/` on `main`; a release's installer
-pins its own release manifests instead.
-`INFERSSD_PACKAGES` can select another list. A missing package list reports an error rather
-than silently starting a source build.
+The installers build from source. `CHELASERVER_PACKAGES` can name a list of prebuilt
+[macOS](macos-package.md) or [Windows](windows-package.md) packages to install instead.
 
 A source build checks for a C/C++
 compiler, Git, Python 3.9+ with `venv`, and the platform toolchain. On macOS,
@@ -58,27 +40,27 @@ ROCm (ROCm installed, so its `rocminfo` is on PATH) with ROCm, which needs the H
 with Vulkan, when the Vulkan SDK's `glslc` is on PATH; and for the CPU alone otherwise.
 The [Linux runtime requirements](#linux-requirements) still apply. On Windows,
 see the [Windows requirements](#windows); there the installation root is
-`%LOCALAPPDATA%\inferssd` and the command is `inferssd.cmd` in its `bin` directory.
+`%LOCALAPPDATA%\chelaserver` and the command is `chela-server.cmd` in its `bin` directory.
 
 CMake, Ninja, Hugging Face support and the framework are installed into a private
-virtual environment under `~/.local/share/inferssd/releases`. The installer
+virtual environment under `~/.local/share/chelaserver/releases`. The installer
 builds the server and machine probes, creates the engine descriptor, and installs
-`~/.local/bin/inferssd`. If that directory is not on PATH, run the export printed
+`~/.local/bin/chela-server`. If that directory is not on PATH, run the export printed
 by the installer and add it to your shell profile. It does not edit shell profiles
 or install system packages.
 
 ```sh
-inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
-inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+chela-server cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+chela-server serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 
 # Muse selects UD-Q4_K_XL automatically
-inferssd cli -hf unsloth/Muse-Spark-Open-816B-A42B-GGUF
+chela-server cli -hf unsloth/Muse-Spark-Open-816B-A42B-GGUF
 
 # One response, then stop the owned server
-inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF -p 'Explain MoE.' -n 256
+chela-server cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF -p 'Explain MoE.' -n 256
 
 # Existing local weights, including fully offline launches after installation
-inferssd serve -m /path/on/ssd/model-00001-of-00010.gguf
+chela-server serve -m /path/on/ssd/model-00001-of-00010.gguf
 ```
 
 `-hf` accepts these repositories and their tested quantizations only;
@@ -108,18 +90,18 @@ also accepts other devices on your network, without authentication: anyone who
 can reach the port can use the API. Terminal chat keeps
 conversation history; `/clear` starts a new conversation, `/exit` or EOF stops
 the service. Ctrl+C also stops it, including during startup or generation.
-Each launch keeps its receipts under `~/.local/share/inferssd/state/runs`.
+Each launch keeps its receipts under `~/.local/share/chelaserver/state/runs`.
 
-`inferssd --version` prints the installed version. Rerun the installer to upgrade. Builds and
+`chela-server --version` prints the installed version. Rerun the installer to upgrade. Builds and
 packages use a new release directory and publish the command only after their checks; a failed
 build or download keeps the previous command. Windows retains prior release directories;
 macOS keeps the release it replaced and removes older ones. Model downloads are retained.
 For a branch or tag, download the installer
-and set `INFERSSD_REF` when running it; `INFERSSD_FROM_SOURCE=1` builds `main` from source on a
-Mac or Windows too. Optional `INFERSSD_HOME`, `INFERSSD_BIN_DIR`, and `INFERSSD_JOBS` select the
+and set `CHELASERVER_REF` when running it; `CHELASERVER_FROM_SOURCE=1` builds `main` from source on a
+Mac or Windows too. Optional `CHELASERVER_HOME`, `CHELASERVER_BIN_DIR`, and `CHELASERVER_JOBS` select the
 installation root, command directory and compilation parallelism (default 4).
 
-To uninstall, stop active sessions, remove the `inferssd` command from the chosen
+To uninstall, stop active sessions, remove the `chela-server` command from the chosen
 bin directory, and remove the installation's `releases`, `current` and `state`
 entries. Keep `models` to preserve downloaded weights. Prompt caches and machine
 measurements use the framework's existing cache locations; see
@@ -128,8 +110,8 @@ measurements use the framework's existing cache locations; see
 ## Manual source installation
 
 ```sh
-git clone --branch main https://github.com/wici-ai/inferssd.git
-cd inferssd
+git clone --branch main https://github.com/BDmajora/Chela-Server.git
+cd Chela-Server
 python3 -m venv .venv
 . .venv/bin/activate
 python3 -m pip install ./framework
@@ -148,7 +130,7 @@ Build the Metal backend and describe the resulting deployment:
 
 ```sh
 cmake --preset macos-metal
-cmake --build build-macos-metal --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe --parallel 4
+cmake --build build-macos-metal --target chelaserver chelaserver-cpuprobe chelaserver-ssdprobe --parallel 4
 python3 scripts/engine-resources.py \
   --build build-macos-metal --output engine-resources.json
 ```
@@ -163,28 +145,28 @@ Use the same Metal build and point `-m` at the first Muse GGUF shard; the launch
 
 The prebuilt packages run on Windows 10 and later x64 and use GPU drivers for GPU
 inference: an NVIDIA GPU runs the CUDA package, any other GPU the Vulkan package; CPU inference
-is also available. It runs the same `inferssd profile`, `inferssd cli` and
-`inferssd serve` as the other platforms. The desktop app uses the real executable at
-`%LOCALAPPDATA%\inferssd\current\bin\inferssd.exe`; the installer also supplies
-`%LOCALAPPDATA%\inferssd\bin\inferssd.cmd` for terminal use.
+is also available. It runs the same `chela-server profile`, `chela-server cli` and
+`chela-server serve` as the other platforms. The desktop app uses the real executable at
+`%LOCALAPPDATA%\chelaserver\current\bin\chela-server.exe`; the installer also supplies
+`%LOCALAPPDATA%\chelaserver\bin\chela-server.cmd` for terminal use.
 
 An explicit source build needs Git, Python 3.9 or later, LLVM clang and the Visual Studio C++
 build tools with a Windows SDK of 10.0.22000 or later, for the `IoRing` read path. It builds
 for the machine's GPUs, as on Linux: with an NVIDIA GPU it uses CUDA and needs the CUDA
 toolkit (`CUDA_PATH`); with another GPU it uses Vulkan when the
 [Vulkan SDK](https://vulkan.lunarg.com/) is installed (`VULKAN_SDK` set). Set
-`INFERSSD_FROM_SOURCE=1` or `INFERSSD_REF` to request this developer path.
+`CHELASERVER_FROM_SOURCE=1` or `CHELASERVER_REF` to request this developer path.
 
 From a Visual Studio x64 developer prompt, with CMake and Ninja on PATH:
 
 ```bat
 cmake --preset windows-llvm
-cmake --build build-windows-llvm --parallel 4 --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe
+cmake --build build-windows-llvm --parallel 4 --target chelaserver chelaserver-cpuprobe chelaserver-ssdprobe
 python scripts\engine-resources.py --build build-windows-llvm --output engine-resources.json
 ```
 
 Add `-DGGML_VULKAN=ON` to the first command to build the Vulkan backend. For an NVIDIA GPU use
-the `windows-cuda` preset and build directory instead, and add the `inferssd-memprobe` target.
+the `windows-cuda` preset and build directory instead, and add the `chelaserver-memprobe` target.
 
 ## Linux / NVIDIA
 
@@ -193,13 +175,13 @@ The launcher has [system requirements](#linux-requirements). Ensure the CUDA com
 ```sh
 cmake --preset linux-cuda
 cmake --build build-linux-cuda --parallel 4 \
-  --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-memprobe
+  --target chelaserver chelaserver-cpuprobe chelaserver-ssdprobe chelaserver-memprobe
 python3 scripts/engine-resources.py \
   --build build-linux-cuda --output engine-resources.json
 ```
 
 For an AMD GPU on ROCm, see [Linux / AMD](#linux--amd). Without either, build
-`--preset linux-cpu` and leave out `inferssd-memprobe`; add `-DGGML_VULKAN=ON` with the
+`--preset linux-cpu` and leave out `chelaserver-memprobe`; add `-DGGML_VULKAN=ON` with the
 Vulkan SDK to run an AMD or Intel GPU through Vulkan.
 
 ### Try Kimi K3 text generation on one NVIDIA GPU
@@ -208,13 +190,13 @@ Keep all 14 shards of the [UD-IQ1_S GGUF](https://huggingface.co/unsloth/Kimi-K3
 Use the first shard with the Python package and CUDA engine built from this checkout:
 
 ```sh
-CUDA_VISIBLE_DEVICES=0 inferssd cli --resources engine-resources.json \
+CUDA_VISIBLE_DEVICES=0 chela-server cli --resources engine-resources.json \
   -m /path/to/UD-IQ1_S/Kimi-K3-UD-IQ1_S-00001-of-00014.gguf \
   --context 512 -p "What is 2 + 3? Reply with just the number." -n 32
 ```
 
 K3 can spend a short output budget on reasoning. If the command stops before printing a final answer,
-increase `-n`. For repeated prompts, use `inferssd serve` to keep the expert cache loaded between requests.
+increase `-n`. For repeated prompts, use `chela-server serve` to keep the expert cache loaded between requests.
 
 The launcher fits the backbone layers to available GPU memory and uses SSD-backed routed experts.
 If part of the backbone stays on the CPU and decode repeatedly faults its weights back in,
@@ -235,7 +217,7 @@ allocation before the graph runs, as the CUDA backend's pool maps it.
 ```sh
 HIPCXX="$(hipconfig -l)/clang++" cmake --preset linux-rocm
 cmake --build build-linux-rocm --parallel 4 \
-  --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-memprobe
+  --target chelaserver chelaserver-cpuprobe chelaserver-ssdprobe chelaserver-memprobe
 python3 scripts/engine-resources.py \
   --build build-linux-rocm --output engine-resources.json
 ```
@@ -246,36 +228,36 @@ The [Linux resource prerequisites](testing.md#linux-resource-prerequisites) desc
 
 ## Linux / AMD ROCm
 
-The server, the CPU sink and the GPU expert tier also build through ROCm's HIP. The `inferssd` launcher reads NVIDIA devices only, so start the server directly or from your own service. Its numerical tests run on NVIDIA through the same sources, and it has run on one AMD card, an RX 6800 (gfx1030), where `--fit on` beat the sink on a 58 GB model: 15 tok/s decode against 10 in one benchmark client, and a first token in 12 s against 58 on a 4,180-token prompt.
+The server, the CPU sink and the GPU expert tier also build through ROCm's HIP. The `chela-server` launcher reads NVIDIA devices only, so start the server directly or from your own service. Its numerical tests run on NVIDIA through the same sources, and it has run on one AMD card, an RX 6800 (gfx1030), where `--fit on` beat the sink on a 58 GB model: 15 tok/s decode against 10 in one benchmark client, and a first token in 12 s against 58 on a 4,180-token prompt.
 
 ```sh
 ./build.sh
 ```
 
-The script checks the prerequisites and prints an install command for anything missing, finds your GPU, builds `build-linux-rocm/bin/inferssd-server`, and confirms that the server can see the GPU. `./build.sh --check` stops before building, and `./build.sh --help` lists the options, including `--gpu` to build for another GPU and `--clean` to start again.
+The script checks the prerequisites and prints an install command for anything missing, finds your GPU, builds `build-linux-rocm/bin/chelaserver`, and confirms that the server can see the GPU. `./build.sh --check` stops before building, and `./build.sh --help` lists the options, including `--gpu` to build for another GPU and `--clean` to start again.
 
 To build by hand, set `GPU_TARGETS` to your GPU; `rocminfo | grep gfx` names it:
 
 ```sh
 cmake --preset linux-rocm -DGPU_TARGETS=gfx1030
-cmake --build build-linux-rocm --parallel 4 --target inferssd-server
+cmake --build build-linux-rocm --parallel 4 --target chelaserver
 ```
 
 Then compare the two offload routes on your own model before choosing one. `--fit on` lets the scheduler keep what fits, and an expert source sends routed experts through the sink:
 
 ```sh
-build-linux-rocm/bin/inferssd-server -m MODEL.gguf --fit on
+build-linux-rocm/bin/chelaserver -m MODEL.gguf --fit on
 ```
 
 The sink reads experts through an alias index, a table of their file ranges that copies no weights, so build that first. It lands in `INDEX_DIR/experts.tsv`:
 
 ```sh
-inferssd source index MODEL.gguf INDEX_DIR
+chelaserver source index MODEL.gguf INDEX_DIR
 ```
 
 ```sh
 systemd-run --user --scope -p MemoryMax=56G -p MemorySwapMax=0 \
-  build-linux-rocm/bin/inferssd-server -m MODEL.gguf --gpu-layers 99 --fit off --mmap --no-repack --defer-experts \
+  build-linux-rocm/bin/chelaserver -m MODEL.gguf --gpu-layers 99 --fit off --mmap --no-repack --defer-experts \
   --ssd-expert-source '["INDEX_DIR/experts.tsv"]' --ssd-vram-budget auto --ssd-vram-reserve-mib 1024 \
   --ssd-trace-file '["TRACE.bin"]'
 ```
@@ -294,21 +276,21 @@ The launcher checks these before it starts the server and reports the first one 
 
 ## Prepare a launch
 
-A source build runs with `inferssd serve` or `inferssd cli`, like an installed one. Point `--resources` at the descriptor written above and `-m` at the model's first GGUF shard.
+A source build runs with `chela-server serve` or `chela-server cli`, like an installed one. Point `--resources` at the descriptor written above and `-m` at the model's first GGUF shard.
 
-The first launch on a machine starts by measuring it: CPUs, memory, GPUs and the drive that holds the model. This takes one to three minutes and prints its progress; the result is saved, and later launches reuse it. Each launch then chooses thread counts, CPU placement and similar machine-dependent settings from that measurement and the model. These choices do not change the model's output. The launch finds the measuring tools next to `inferssd-server`, which is why the build commands above build them too. See [machine profile](machine-profile.md) for what is measured, `--reprofile` and `--machine`.
+The first launch on a machine starts by measuring it: CPUs, memory, GPUs and the drive that holds the model. This takes one to three minutes and prints its progress; the result is saved, and later launches reuse it. Each launch then chooses thread counts, CPU placement and similar machine-dependent settings from that measurement and the model. These choices do not change the model's output. The launch finds the measuring tools next to `chelaserver`, which is why the build commands above build them too. See [machine profile](machine-profile.md) for what is measured, `--reprofile` and `--machine`.
 
 Settings are optional. A settings file fixes every value it lists, so list only the values you want to fix; the rest are chosen for your machine at each launch. The [configuration guide](configuration.md) lists every setting and its default. Pass your file with `--settings settings.ssd`, or one value with `--set key=value`.
 
 For DeepSeek:
 
 ```sh
-inferssd serve \
+chela-server serve \
   --resources engine-resources.json \
   -m /path/to/model-00001-of-00010.gguf
 ```
 
-For Muse, Qwen4-35B-A3B, Qwen3.8-Flash-Next or Qwen3.6-35B-A3B, select that model's first GGUF shard instead. The launch picks the model profile from the GGUF's `general.architecture`: `dsv` for DeepSeek-V4.1 (with its own sampling defaults, temperature 1.0, top-p 0.95), `muse` for Muse Spark, `qwen4exp` for Qwen3.8-Flash-Next and Qwen4-35B-A3B, `qwen35moe` for Qwen3.6-35B-A3B and `gemma4` for Gemma 4; the Qwen and Gemma profiles keep the chat template embedded in their GGUF. A model with routed experts needs a profile; a model without them, such as Gemma 4 E4B, launches the same way with or without one, and takes the chat template in its GGUF. The context defaults to the largest multiple of 8192, up to the model's trained context, whose KV cache fits memory when full: the KV cache takes memory 8192 tokens at a time as a conversation grows and gives it back when a shorter one starts, so a long context costs nothing until a conversation fills it, and the expert caches give it room as it grows. Where the GPU's buffers cannot grow in place (CUDA without VMM, Vulkan without sparse residency buffers), the KV cache holds every token from the start and the context defaults to at most 32768. `--context` sets it. The batch sizes default to what the launch chooses for this machine. The server listens on `127.0.0.1:8080`; `--port` chooses another port, and `--host` another IPv4 address to listen on, `0.0.0.0` for every network interface. Each launch keeps its logs and receipts under `~/.local/share/inferssd/state/runs`, and uses the whole machine: the engine keeps its own margin for the host.
+For Muse, Qwen4-35B-A3B, Qwen3.8-Flash-Next or Qwen3.6-35B-A3B, select that model's first GGUF shard instead. The launch picks the model profile from the GGUF's `general.architecture`: `dsv` for DeepSeek-V4.1 (with its own sampling defaults, temperature 1.0, top-p 0.95), `muse` for Muse Spark, `qwen4exp` for Qwen3.8-Flash-Next and Qwen4-35B-A3B, `qwen35moe` for Qwen3.6-35B-A3B and `gemma4` for Gemma 4; the Qwen and Gemma profiles keep the chat template embedded in their GGUF. A model with routed experts needs a profile; a model without them, such as Gemma 4 E4B, launches the same way with or without one, and takes the chat template in its GGUF. The context defaults to the largest multiple of 8192, up to the model's trained context, whose KV cache fits memory when full: the KV cache takes memory 8192 tokens at a time as a conversation grows and gives it back when a shorter one starts, so a long context costs nothing until a conversation fills it, and the expert caches give it room as it grows. Where the GPU's buffers cannot grow in place (CUDA without VMM, Vulkan without sparse residency buffers), the KV cache holds every token from the start and the context defaults to at most 32768. `--context` sets it. The batch sizes default to what the launch chooses for this machine. The server listens on `127.0.0.1:8080`; `--port` chooses another port, and `--host` another IPv4 address to listen on, `0.0.0.0` for every network interface. Each launch keeps its logs and receipts under `~/.local/share/chelaserver/state/runs`, and uses the whole machine: the engine keeps its own margin for the host.
 
 On a profiled multi-GPU CUDA machine, the launcher matches free-memory readings to
 CUDA devices by UUID. It subtracts the effective `vram.reserve_mib` from each
@@ -327,7 +309,7 @@ layers and their routed experts across the visible devices. With layer splitting
 must refer to a device the model loader selects. For example, if it selects only
 the discrete GPU on a laptop, `0,1` cannot assign layers to the integrated GPU.
 Omitting the proportions
-lets the engine split by free device memory. Both `inferssd serve` and `inferssd cli`
+lets the engine split by free device memory. Both `chela-server serve` and `chela-server cli`
 accept these options. GPU indices follow the process's CUDA visibility and ordering.
 Each participating GPU owns the expert cache for its layers and applies the configured
 VRAM tier budget locally. Host memory admission is shared. The native telemetry

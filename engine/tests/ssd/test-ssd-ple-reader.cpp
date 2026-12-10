@@ -523,7 +523,7 @@ void test_missing_file_fallback() {
     ggml_tensor table = make_table_tensor(GGML_TYPE_BF16, ne0, n_rows, raw.data());
 
     ssd::ple_reader_region reg;
-    reg.path        = "/nonexistent-dir-inferssd-ple-test/missing-ple-shard.gguf";
+    reg.path        = "/nonexistent-dir-chelaserver-ple-test/missing-ple-shard.gguf";
     reg.file_offset = 0;
     reg.bytes       = raw.size();
     reg.data        = raw.data();

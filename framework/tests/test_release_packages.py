@@ -28,11 +28,11 @@ def inputs(tmp_path):
     for suffix, (platform, extension, _) in release.PACKAGES.items():
         directory = tmp_path / suffix
         directory.mkdir()
-        name = f"inferssd-261109.250-{suffix}"
+        name = f"chelaserver-261109.250-{suffix}"
         archive = directory / (name + extension)
         archive.write_bytes((suffix + " checked package").encode())
         package = {
-            "schema": "inferssd-package 1",
+            "schema": "chelaserver-package 1",
             "name": name,
             "platform": platform,
             "file": archive.name,
@@ -104,7 +104,7 @@ def test_one_release_contains_every_package_and_both_pinned_installers(inputs):
         ("tag", None),
         ("tag", "261109.251"),
         ("tag", "v261109.250"),
-        ("name", "inferssd-261109.250.1111111-windows-x64-cuda"),
+        ("name", "chelaserver-261109.250.1111111-windows-x64-cuda"),
         ("revision", "2" * 40),
         ("build", 251),
         ("label", "another-build"),
@@ -384,15 +384,15 @@ def test_every_published_package_is_a_release_of_main():
     # falling back to the larger hosted runner; checks keep using windows-2025.
     build_on = windows["jobs"]["build"]["runs-on"]
     assert build_on == (
-        "${{ matrix.backend == 'cuda' && (vars.INFERSSD_WINDOWS_CUDA_BUILD_RUNNER"
-        " || vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows')"
-        " || (vars.INFERSSD_WINDOWS_VULKAN_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER"
+        "${{ matrix.backend == 'cuda' && (vars.CHELASERVER_WINDOWS_CUDA_BUILD_RUNNER"
+        " || vars.CHELASERVER_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows')"
+        " || (vars.CHELASERVER_WINDOWS_VULKAN_BUILD_RUNNER || vars.CHELASERVER_WINDOWS_BUILD_RUNNER"
         " || 'release-packaging-runner-windows') }}"
     )
     win_build_step = next(
         s for s in windows["jobs"]["build"]["steps"] if "relocatable engine" in s.get("name", "")
     )
-    assert "INFERSSD_CUDA_COMPILER_LAUNCHER" not in win_build_step["env"]
+    assert "CHELASERVER_CUDA_COMPILER_LAUNCHER" not in win_build_step["env"]
     win_check_step = next(
         s
         for s in windows["jobs"]["check"]["steps"]
@@ -400,7 +400,7 @@ def test_every_published_package_is_a_release_of_main():
     )
     assert "Parameters.ContainsKey('Phase')" in win_check_step["run"]
     assert windows["jobs"]["sign"]["runs-on"] == (
-        "${{ vars.INFERSSD_WINDOWS_SIGN_RUNNER || 'windows-2025' }}"
+        "${{ vars.CHELASERVER_WINDOWS_SIGN_RUNNER || 'windows-2025' }}"
     )
     assert windows["jobs"]["check"]["runs-on"] == "windows-2025"
     sign = windows["jobs"]["sign"]
@@ -436,7 +436,7 @@ def test_every_published_package_is_a_release_of_main():
 
 def test_ci_manifest_partition_covers_inventory_and_isolates_outliers():
     mod_spec = importlib.util.spec_from_file_location(
-        "run_ci_manifest", ROOT / "scripts/inferssd/run-ci-manifest.py"
+        "run_ci_manifest", ROOT / "scripts/chelaserver/run-ci-manifest.py"
     )
     mod = importlib.util.module_from_spec(mod_spec)
     mod_spec.loader.exec_module(mod)
@@ -478,14 +478,14 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
     )
     shards = ci["jobs"]["macos"]["strategy"]["matrix"]["shard"]
     assert 1 <= len(shards) <= 4
-    assert "INFERSSD_MACOS_HEAVY_TEST_RUNNER" in ci["jobs"]["macos"]["runs-on"]
+    assert "CHELASERVER_MACOS_HEAVY_TEST_RUNNER" in ci["jobs"]["macos"]["runs-on"]
     assert "needs" not in ci["jobs"]["macos"]
     assert ci["jobs"]["cpu-unit-shard"]["needs"] == "linux-build"
     assert len(ci["jobs"]["cpu-unit-shard"]["strategy"]["matrix"]["shard"]) == 8
     assert ci["jobs"]["windows"]["needs"] == "windows-build"
     assert len(ci["jobs"]["windows"]["strategy"]["matrix"]["shard"]) == 8
     assert "cpu-smoke" not in ci["jobs"]
-    assert "INFERSSD_WINDOWS_SSD_RUNNER" not in ci["jobs"]["windows-framework"]["runs-on"]
+    assert "CHELASERVER_WINDOWS_SSD_RUNNER" not in ci["jobs"]["windows-framework"]["runs-on"]
     assert ci["jobs"]["linux-build"]["uses"].split("@") == [
         "wici-ai/inferssd/.github/workflows/ci-native-build.yml",
         "main",
@@ -506,7 +506,7 @@ def test_ci_macos_shards_stay_within_org_concurrency_budget():
 
 def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
     mod_spec = importlib.util.spec_from_file_location(
-        "run_ci_manifest", ROOT / "scripts/inferssd/run-ci-manifest.py"
+        "run_ci_manifest", ROOT / "scripts/chelaserver/run-ci-manifest.py"
     )
     mod = importlib.util.module_from_spec(mod_spec)
     mod_spec.loader.exec_module(mod)
@@ -595,7 +595,7 @@ def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
     (build_dir / "build.ninja").write_text(
         "build test-alpha: phony bin/test-alpha\n"
         "build test-beta: phony bin/test-beta\n"
-        "build inferssd-server: phony bin/inferssd-server\n",
+        "build chelaserver: phony bin/chelaserver\n",
         encoding="utf-8",
     )
     (build_dir / "CTestTestfile.cmake").write_text(
@@ -608,7 +608,7 @@ def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
         {"name": "server_x", "command": ["python3", "x.py"], "properties": []},
     ]
     assert mod._targets_for_tests(build_dir, tgt_tests, 1, 1) == [
-        "inferssd-server",
+        "chelaserver",
         "test-alpha",
         "test-beta",
     ]

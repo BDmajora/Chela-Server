@@ -230,8 +230,9 @@ result<void> read_settings_file(const std::string & text, const std::string & so
         std::istringstream stream(text);
         std::string        line;
         size_t             line_number = 1;
-        if (!std::getline(stream, line) || trim(line) != "inferssd-settings 1") {
-            return failure<void>(status::invalid, source + ":1: expected inferssd-settings 1");
+        // files written before the project was renamed begin with its earlier name
+        if (!std::getline(stream, line) || (trim(line) != "chelaserver-settings 1" && trim(line) != "inferssd-settings 1")) {
+            return failure<void>(status::invalid, source + ":1: expected chelaserver-settings 1");
         }
         std::set<std::string> seen;
         while (std::getline(stream, line)) {
@@ -494,7 +495,7 @@ result<std::string> snapshot::json() const noexcept {
 result<std::string> schema_json() noexcept {
     try {
         std::string out =
-            "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"InferSSD settings "
+            "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"Chela Server settings "
             "v1\",\"type\":\"object\",\"additionalProperties\":false,\"properties\":{";
         bool comma = false;
         for (const auto & d : registry()) {

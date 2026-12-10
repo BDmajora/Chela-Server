@@ -27,13 +27,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-SERVICE = os.environ.get("INFERSSD_PUBLISH_SERVICE", "https://appapi.wici.ai/versioning/inferssd")
+SERVICE = os.environ.get("CHELASERVER_PUBLISH_SERVICE", "https://appapi.wici.ai/versioning/inferssd")
 # Each package by the suffix of its name: its platform, package list and archive extension.
 LISTS = {"macos-arm64": ("darwin-arm64", "latest-macos.json", ".tar.gz"),
          "windows-x64-vulkan": ("windows-x64", "latest-windows-vulkan.json", ".zip"),
          "windows-x64-cuda": ("windows-x64", "latest-windows-cuda.json", ".zip")}
 # The CDN in front of the service refuses Python's default User-Agent.
-AGENT = "inferssd-publish"
+AGENT = "chelaserver-publish"
 
 
 def call(
@@ -66,7 +66,7 @@ def main() -> None:
     if not token:
         fail("APP_VERSIONING_TOKEN is not set")
     folder = Path(sys.argv[1])
-    found = [(suffix, path) for suffix in LISTS for path in sorted(folder.glob(f"inferssd-*-{suffix}.json"))]
+    found = [(suffix, path) for suffix in LISTS for path in sorted(folder.glob(f"chelaserver-*-{suffix}.json"))]
     if len(found) != 1:
         fail(f"expected one package in {sys.argv[1]}, found {len(found)}")
     suffix, manifest = found[0]
@@ -79,13 +79,13 @@ def main() -> None:
             or package.get("version") != tag):
         fail("only a release's package is published: it has no release tag")
     name = package.get("name")
-    if name != f"inferssd-{tag}-{suffix}" or package.get("file") != name + extension:
+    if name != f"chelaserver-{tag}-{suffix}" or package.get("file") != name + extension:
         fail("the package filename does not match its platform and version")
     archive = manifest.with_name(package["file"])
     data = archive.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     matches = digest == package["sha256"] and len(data) == package["size"]
-    if package["schema"] != "inferssd-package 1" or not matches:
+    if package["schema"] != "chelaserver-package 1" or not matches:
         fail(f"{archive.name} does not match {manifest.name}")
 
     status, body = call("GET", f"{SERVICE}/config/{listing_name}")

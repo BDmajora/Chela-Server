@@ -16,24 +16,24 @@ from test_launch_strategy import native, resolved, strategic
 from test_strategy_inputs import EngineHost, recorded_facts
 from test_strategy_inputs import moe as moe_facts
 
-from inferssd.app import command as app_command
-from inferssd.launch import typed_command
-from inferssd.launch.live import LiveArtifacts
-from inferssd.launch.typed import (
+from chelaserver.app import command as app_command
+from chelaserver.launch import typed_command
+from chelaserver.launch.live import LiveArtifacts
+from chelaserver.launch.typed import (
     PAIRED_DRAFT_ARCHITECTURES,
     paired_draft_kind,
     paired_draft_model,
     paired_drafts,
 )
-from inferssd.launch.types import Fact, LaunchInput
-from inferssd.strategy.drafting import drafting
-from inferssd.strategy.inputs import (
+from chelaserver.launch.types import Fact, LaunchInput
+from chelaserver.strategy.drafting import drafting
+from chelaserver.strategy.inputs import (
     combine_paired_facts,
     facts_from_engine,
     model_facts_from,
     model_facts_json,
 )
-from inferssd.strategy.weights import dense_weights
+from chelaserver.strategy.weights import dense_weights
 
 QWEN4 = "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -361,10 +361,10 @@ def test_unified_gpu_homing_rejects_spilling_companion_drafter(tmp_path):
 
     from test_decode_profiling import synthetic_row
 
-    from inferssd.launch.prepare import prepare
-    from inferssd.launch.typed import resolve_typed
-    from inferssd.machine.characteristics import dumps as dump_characteristics
-    from inferssd.machine.store import load as load_characteristics
+    from chelaserver.launch.prepare import prepare
+    from chelaserver.launch.typed import resolve_typed
+    from chelaserver.machine.characteristics import dumps as dump_characteristics
+    from chelaserver.machine.store import load as load_characteristics
 
     gib = 1 << 30
     gb10 = load_characteristics(Path(__file__).parent / "fixtures/machine/linux-arm-gb10.json")

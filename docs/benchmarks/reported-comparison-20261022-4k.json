@@ -87,7 +87,7 @@
         "prefill_tps": "0.708",
         "decode_tps": "0.437"
       },
-      "InferSSD": {
+      "Chela Server": {
         "status": "completed",
         "prefill_tps": "18.743",
         "decode_tps": "2.039"
@@ -107,7 +107,7 @@
         "prefill_tps": "7.02",
         "decode_tps": "0.9"
       },
-      "InferSSD": {
+      "Chela Server": {
         "status": "completed",
         "prefill_tps": "75.1",
         "decode_tps": "2.55"
@@ -127,7 +127,7 @@
         "prefill_tps": "36.81",
         "decode_tps": "1.342"
       },
-      "InferSSD": {
+      "Chela Server": {
         "status": "completed",
         "prefill_tps": "164.5",
         "decode_tps": "7.27"
@@ -147,7 +147,7 @@
         "prefill_tps": "0.826",
         "decode_tps": "0.356"
       },
-      "InferSSD": {
+      "Chela Server": {
         "status": "completed",
         "prefill_tps": "127.5",
         "decode_tps": "7.26"
@@ -165,7 +165,7 @@
       "Colibri": {
         "status": "not_supported"
       },
-      "InferSSD": {
+      "Chela Server": {
         "status": "completed",
         "prefill_tps": "7.957",
         "decode_tps": "0.766"
@@ -183,7 +183,7 @@
       "Colibri": {
         "status": "not_supported"
       },
-      "InferSSD": {
+      "Chela Server": {
         "status": "completed",
         "prefill_tps": "52.1",
         "decode_tps": "0.219"
@@ -201,7 +201,7 @@
       "Colibri": {
         "status": "not_supported"
       },
-      "InferSSD": {
+      "Chela Server": {
         "status": "completed",
         "prefill_tps": "106.6",
         "decode_tps": "1.520"
@@ -219,7 +219,7 @@
       "Colibri": {
         "status": "not_supported"
       },
-      "InferSSD": {
+      "Chela Server": {
         "status": "completed",
         "prefill_tps": "83.9",
         "decode_tps": "2.14"

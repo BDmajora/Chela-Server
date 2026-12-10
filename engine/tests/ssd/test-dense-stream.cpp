@@ -60,7 +60,7 @@ struct temp_file {
     int fd = -1;
     temp_file() {
         const char * tmp = std::getenv("TMPDIR");
-        std::string pattern = std::string(tmp && *tmp ? tmp : "/tmp") + "/inferssd-dense-stream-XXXXXX";
+        std::string pattern = std::string(tmp && *tmp ? tmp : "/tmp") + "/chelaserver-dense-stream-XXXXXX";
         std::vector<char> buf(pattern.begin(), pattern.end());
         buf.push_back('\0');
         fd = mkstemp(buf.data());

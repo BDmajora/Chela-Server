@@ -3,16 +3,16 @@
 
 [Back to project README](../README.md)
 
-## Using InferSSD
+## Using Chela Server
 
 - [Quick start](quickstart.md): build and launch on macOS or Linux.
 - [Supported models](model-compatibility.md): downloads, SSD expert adapters, native GGUF families and multimodal input.
 - [macOS package](macos-package.md): the prebuilt Apple Silicon package, how it is made and published.
 - [Docker](docker.md): the Linux image for NVIDIA GPUs, and the options a container needs.
 - [Apple Silicon deployment](mac-launcher.md): Metal build, cache and thread settings.
-- [Configuration](configuration.md): the typed `inferssd-settings 1` contract.
+- [Configuration](configuration.md): the typed `chelaserver-settings 1` contract.
 - [Deployment resources](engine-resources.md): engine descriptors for installations outside a checkout.
-- [Machine profile](machine-profile.md): what `inferssd profile` measures, where it keeps the result, and its speed estimates.
+- [Machine profile](machine-profile.md): what `chela-server profile` measures, where it keeps the result, and its speed estimates.
 - [Usage events](usage-events.md): each request the server records for its host: its route, its caller, its tokens and how it ended.
 - [Server log lines the desktop app reads](server-log.md): the log lines the desktop app matches by their text, to change together with it.
 - [DeepSeek-V4.1 Engram](deepseek-v41-engram.md): the Engram layouts of published GGUFs, and a table kept apart from the model (`--ple`).

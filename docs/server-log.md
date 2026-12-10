@@ -19,7 +19,7 @@ needs from the log.
 
 ## The line prefix
 
-`inferssd serve` starts the server with llama.cpp's `--log-prefix --log-timestamps`, and InferSSD prints the
+`chela-server serve` starts the server with llama.cpp's `--log-prefix --log-timestamps`, and Chela Server prints the
 timestamp as the machine's local time, so every line written through the log starts with the time and a level
 letter (`I`, `W`, `E` or `D`):
 
@@ -29,7 +29,7 @@ letter (`I`, `W`, `E` or `D`):
 
 The app takes the prefix off before it matches a line, and can line the engine's lines up with its own log,
 which keeps the same local time. Lines written before the log is set up, and a few start-up messages of
-InferSSD's storage layer, have no prefix. App builds released before the prefix (261125.367 and older) do not
+Chela Server's storage layer, have no prefix. App builds released before the prefix (261125.367 and older) do not
 take it off: with a newer engine their Engine Log page shows less, as below.
 
 ## The lines
@@ -38,11 +38,11 @@ Matched anywhere in a line after its prefix, case as written. `N` is a number.
 
 | Line | Written in | What the app takes from it |
 | --- | --- | --- |
-| `usage events: run <run> appends to <path>` | `inferssd/usage.cpp` | The usage events file to read. |
-| `usage events: request <id> to <route>` | `inferssd/usage.cpp` | A request's lines begin here; its ID joins them to its usage events. |
+| `usage events: run <run> appends to <path>` | `chelaserver/usage.cpp` | The usage events file to read. |
+| `usage events: request <id> to <route>` | `chelaserver/usage.cpp` | A request's lines begin here; its ID joins them to its usage events. |
 | `\| task N \| usage events: request <id>` | `server-context.cpp`, when a slot takes a task | The same, on the slot's lines. |
 | `\| task N \| processing task` | `server-context.cpp` | A model run began. |
-| `the slot reuses N of N tokens` | `inferssd/prompt-cache.cpp` | How much of the prompt the slot already held. |
+| `the slot reuses N of N tokens` | `chelaserver/prompt-cache.cpp` | How much of the prompt the slot already held. |
 | `\| task N \| new prompt, … task.n_tokens = N` | `server-context.cpp` | The prompt's size. |
 | `\| task N \| prompt processing progress, n_tokens = N, … progress = F` | `server-context.cpp` | How far the prompt has been read. |
 | `\| task N \| prompt processing done` | `server-context.cpp` | The answer is being written. |
@@ -65,6 +65,6 @@ for each layer or each cached prompt should not start with `srv` or `slot`.
 
 ## What the order means
 
-One slot serves one request at a time (`inferssd serve` passes `-np 1`), and the app relies on it. A request's
+One slot serves one request at a time (`chela-server serve` passes `-np 1`), and the app relies on it. A request's
 lines run from its `usage events: request` line to the next one. In a server that does not write that line,
 `done request` has no task number, so the app gives it to the oldest run that has no path yet.

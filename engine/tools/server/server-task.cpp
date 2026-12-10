@@ -9,7 +9,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "server-common.h"
-#include "inferssd/code-mode.h"
+#include "chelaserver/code-mode.h"
 #include "server-ssd-reservation.h"
 
 #include <algorithm>
@@ -157,7 +157,7 @@ json task_params::to_json(bool only_metrics) const {
 //
 
 // The message as it goes to the client: the request's identifiers in place of the stand-ins (see
-// inferssd/identifiers.h). Only the part being written can still grow: the reasoning until content or a tool call
+// chelaserver/identifiers.h). Only the part being written can still grow: the reasoning until content or a tool call
 // follows, the content until a tool call follows, and the last tool call's arguments.
 static common_chat_msg msg_with_identifiers(const server_identifier_map & identifiers, const common_chat_msg & msg,
                                             bool is_partial) {

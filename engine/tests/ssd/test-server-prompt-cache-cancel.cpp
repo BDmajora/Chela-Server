@@ -270,7 +270,7 @@ static void test_restart(const fs::path & work) {
 }
 
 int main() {
-    const auto work = fs::temp_directory_path() / ("inferssd-prefix-restart-" + std::to_string(std::random_device{}()));
+    const auto work = fs::temp_directory_path() / ("chelaserver-prefix-restart-" + std::to_string(std::random_device{}()));
     try {
         require(fs::create_directory(work), "could not create prompt-cache test directory");
         struct cleanup {

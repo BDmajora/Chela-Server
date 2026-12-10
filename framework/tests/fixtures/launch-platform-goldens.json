@@ -4,7 +4,7 @@
       "name": "linux-dsv",
       "platform": "linux",
       "profile": "dsv",
-      "repo": "/src/inferssd",
+      "repo": "/src/chelaserver",
       "model": "/models/DeepSeek-V4.1-00001-of-00002.gguf",
       "shards": [
         "/models/DeepSeek-V4.1-00001-of-00002.gguf",
@@ -14,11 +14,11 @@
         "/models/DeepSeek-V4.1-00001-of-00002.gguf",
         "/models/DeepSeek-V4.1-00002-of-00002.gguf",
         "/models/DeepSeek-V4.1.experts.tsv",
-        "/src/inferssd/build-linux-cuda/bin/inferssd-server",
-        "/src/inferssd/engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja"
+        "/src/chelaserver/build-linux-cuda/bin/chelaserver",
+        "/src/chelaserver/engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja"
       ],
       "settings_file": "/runs/settings-input.ssd",
-      "settings": "inferssd-settings 1\nexpert.source = [\"/models/DeepSeek-V4.1.experts.tsv\"]  # prepared index\nprefetch.depth = 4\n",
+      "settings": "chelaserver-settings 1\nexpert.source = [\"/models/DeepSeek-V4.1.experts.tsv\"]  # prepared index\nprefetch.depth = 4\n",
       "overrides": [
         [
           "cpu.decode_participants",
@@ -117,7 +117,7 @@
       }
     },
     "argv": [
-      "/src/inferssd/build-linux-cuda/bin/inferssd-server",
+      "/src/chelaserver/build-linux-cuda/bin/chelaserver",
       "-m",
       "/models/DeepSeek-V4.1-00001-of-00002.gguf",
       "--ssd-settings",
@@ -154,7 +154,7 @@
       "--cpu-strict-batch",
       "1",
       "--chat-template-file",
-      "/src/inferssd/engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
+      "/src/chelaserver/engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
       "--chat-template-kwargs",
       "{\"drop_thinking\": false}",
       "--temp",
@@ -180,14 +180,14 @@
       "--user",
       "--scope",
       "--quiet",
-      "--unit=inferssd-pending.scope",
+      "--unit=chelaserver-pending.scope",
       "-p",
       "MemoryMax=17179869184",
       "-p",
       "MemorySwapMax=0"
     ],
     "settings": {
-      "/runs/dsv/settings.ssd": "inferssd-settings 1\nexpert.source = [\"/models/DeepSeek-V4.1.experts.tsv\"]  # prepared index\nprefetch.depth = 4  # source=file; input=/runs/settings-input.ssd:3\nmodel.engram_prefetch = 1  # source=model; profile=dsv\nmodel.hc_fused = 1  # source=model; profile=dsv\n"
+      "/runs/dsv/settings.ssd": "chelaserver-settings 1\nexpert.source = [\"/models/DeepSeek-V4.1.experts.tsv\"]  # prepared index\nprefetch.depth = 4  # source=file; input=/runs/settings-input.ssd:3\nmodel.engram_prefetch = 1  # source=model; profile=dsv\nmodel.hc_fused = 1  # source=model; profile=dsv\n"
     }
   },
   {
@@ -195,15 +195,15 @@
       "name": "linux-muse",
       "platform": "linux",
       "profile": "muse",
-      "repo": "/src/inferssd",
+      "repo": "/src/chelaserver",
       "model": "/models/muse-spark.gguf",
       "shards": [
         "/models/muse-spark.gguf"
       ],
       "files": [
         "/models/muse-spark.gguf",
-        "/src/inferssd/build/bin/inferssd-server",
-        "/src/inferssd/engine/models/templates/muse-spark.jinja"
+        "/src/chelaserver/build/bin/chelaserver",
+        "/src/chelaserver/engine/models/templates/muse-spark.jinja"
       ],
       "settings_file": null,
       "settings": null,
@@ -288,7 +288,7 @@
       }
     },
     "argv": [
-      "/src/inferssd/build/bin/inferssd-server",
+      "/src/chelaserver/build/bin/chelaserver",
       "-m",
       "/models/muse-spark.gguf",
       "--ssd-settings",
@@ -311,7 +311,7 @@
       "-ub",
       "512",
       "--chat-template-file",
-      "/src/inferssd/engine/models/templates/muse-spark.jinja",
+      "/src/chelaserver/engine/models/templates/muse-spark.jinja",
       "--cache-ram",
       "0",
       "--host",
@@ -326,14 +326,14 @@
       "systemd-run",
       "--scope",
       "--quiet",
-      "--unit=inferssd-pending.scope",
+      "--unit=chelaserver-pending.scope",
       "-p",
       "MemoryMax=17179869184",
       "-p",
       "MemorySwapMax=0"
     ],
     "settings": {
-      "/runs/muse/settings.ssd": "inferssd-settings 1\nexpert.source = [\"/models/muse-spark.gguf\"]  # source=model; input=its GGUF shards\n"
+      "/runs/muse/settings.ssd": "chelaserver-settings 1\nexpert.source = [\"/models/muse-spark.gguf\"]  # source=model; input=its GGUF shards\n"
     }
   },
   {
@@ -341,7 +341,7 @@
       "name": "darwin-muse",
       "platform": "darwin",
       "profile": "muse",
-      "repo": "/opt/inferssd",
+      "repo": "/opt/chelaserver",
       "model": "/Volumes/models/muse-spark-00001-of-00003.gguf",
       "shards": [
         "/Volumes/models/muse-spark-00001-of-00003.gguf",
@@ -352,17 +352,17 @@
         "/Volumes/models/muse-spark-00001-of-00003.gguf",
         "/Volumes/models/muse-spark-00002-of-00003.gguf",
         "/Volumes/models/muse-spark-00003-of-00003.gguf",
-        "/opt/inferssd/build-macos-metal/bin/inferssd-server",
-        "/opt/inferssd/engine/models/templates/muse-spark.jinja"
+        "/opt/chelaserver/build-macos-metal/bin/chelaserver",
+        "/opt/chelaserver/engine/models/templates/muse-spark.jinja"
       ],
-      "settings_file": "/opt/inferssd/settings.ssd",
-      "settings": "inferssd-settings 1\nhost.budget_mib = 20480\n",
+      "settings_file": "/opt/chelaserver/settings.ssd",
+      "settings": "chelaserver-settings 1\nhost.budget_mib = 20480\n",
       "overrides": [],
       "threads": {
         "decode": 8,
         "batch": 12
       },
-      "directory": "/opt/inferssd/runs/muse",
+      "directory": "/opt/chelaserver/runs/muse",
       "host": {
         "platform_system": "Darwin",
         "platform_machine": "arm64",
@@ -436,13 +436,13 @@
       }
     },
     "argv": [
-      "/opt/inferssd/build-macos-metal/bin/inferssd-server",
+      "/opt/chelaserver/build-macos-metal/bin/chelaserver",
       "-m",
       "/Volumes/models/muse-spark-00001-of-00003.gguf",
       "--ssd-settings",
-      "/opt/inferssd/runs/muse/settings.ssd",
+      "/opt/chelaserver/runs/muse/settings.ssd",
       "--ssd-telemetry",
-      "/opt/inferssd/runs/muse/native-events.jsonl",
+      "/opt/chelaserver/runs/muse/native-events.jsonl",
       "--mmap",
       "--no-repack",
       "--fit",
@@ -463,7 +463,7 @@
       "-tb",
       "12",
       "--chat-template-file",
-      "/opt/inferssd/engine/models/templates/muse-spark.jinja",
+      "/opt/chelaserver/engine/models/templates/muse-spark.jinja",
       "--cache-ram",
       "0",
       "--host",
@@ -476,7 +476,7 @@
     ],
     "scope": [],
     "settings": {
-      "/opt/inferssd/runs/muse/settings.ssd": "inferssd-settings 1\nexpert.source = [\"/Volumes/models/muse-spark-00001-of-00003.gguf\", \"/Volumes/models/muse-spark-00002-of-00003.gguf\", \"/Volumes/models/muse-spark-00003-of-00003.gguf\"]  # source=model; input=its GGUF shards\nhost.budget_mib = 20480  # source=file; input=/opt/inferssd/settings.ssd:2\n"
+      "/opt/chelaserver/runs/muse/settings.ssd": "chelaserver-settings 1\nexpert.source = [\"/Volumes/models/muse-spark-00001-of-00003.gguf\", \"/Volumes/models/muse-spark-00002-of-00003.gguf\", \"/Volumes/models/muse-spark-00003-of-00003.gguf\"]  # source=model; input=its GGUF shards\nhost.budget_mib = 20480  # source=file; input=/opt/chelaserver/settings.ssd:2\n"
     }
   },
   {
@@ -484,7 +484,7 @@
       "name": "linux-qwen4exp",
       "platform": "linux",
       "profile": "qwen4exp",
-      "repo": "/src/inferssd",
+      "repo": "/src/chelaserver",
       "model": "/models/Qwen3.8-Flash-Next-Q8_0-00001-of-00002.gguf",
       "shards": [
         "/models/Qwen3.8-Flash-Next-Q8_0-00001-of-00002.gguf",
@@ -493,10 +493,10 @@
       "files": [
         "/models/Qwen3.8-Flash-Next-Q8_0-00001-of-00002.gguf",
         "/models/Qwen3.8-Flash-Next-Q8_0-00002-of-00002.gguf",
-        "/src/inferssd/build-linux-cpu/bin/inferssd-server"
+        "/src/chelaserver/build-linux-cpu/bin/chelaserver"
       ],
       "settings_file": "/runs/cpu.ssd",
-      "settings": "inferssd-settings 1\nvram.budget = 0\n",
+      "settings": "chelaserver-settings 1\nvram.budget = 0\n",
       "overrides": [],
       "threads": {},
       "directory": "/runs/qwen4exp",
@@ -570,7 +570,7 @@
       }
     },
     "argv": [
-      "/src/inferssd/build-linux-cpu/bin/inferssd-server",
+      "/src/chelaserver/build-linux-cpu/bin/chelaserver",
       "-m",
       "/models/Qwen3.8-Flash-Next-Q8_0-00001-of-00002.gguf",
       "--ssd-settings",
@@ -606,14 +606,14 @@
       "systemd-run",
       "--scope",
       "--quiet",
-      "--unit=inferssd-pending.scope",
+      "--unit=chelaserver-pending.scope",
       "-p",
       "MemoryMax=17179869184",
       "-p",
       "MemorySwapMax=0"
     ],
     "settings": {
-      "/runs/qwen4exp/settings.ssd": "inferssd-settings 1\nexpert.source = [\"/models/Qwen3.8-Flash-Next-Q8_0-00001-of-00002.gguf\", \"/models/Qwen3.8-Flash-Next-Q8_0-00002-of-00002.gguf\"]  # source=model; input=its GGUF shards\nvram.budget = 0  # source=file; input=/runs/cpu.ssd:2\n"
+      "/runs/qwen4exp/settings.ssd": "chelaserver-settings 1\nexpert.source = [\"/models/Qwen3.8-Flash-Next-Q8_0-00001-of-00002.gguf\", \"/models/Qwen3.8-Flash-Next-Q8_0-00002-of-00002.gguf\"]  # source=model; input=its GGUF shards\nvram.budget = 0  # source=file; input=/runs/cpu.ssd:2\n"
     }
   },
   {
@@ -621,7 +621,7 @@
       "name": "windows-qwen4exp",
       "platform": "windows",
       "profile": "qwen4exp",
-      "repo": "C:\\inferssd",
+      "repo": "C:\\chelaserver",
       "model": "C:\\models\\Qwen3.8-Flash-Next-GGUF\\Q8_0\\Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf",
       "shards": [
         "C:\\models\\Qwen3.8-Flash-Next-GGUF\\Q8_0\\Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf",
@@ -638,14 +638,14 @@
         "C:\\models\\Qwen3.8-Flash-Next-GGUF\\Q8_0\\Qwen3.8-Flash-Next-Q8_0-00004-of-00006.gguf",
         "C:\\models\\Qwen3.8-Flash-Next-GGUF\\Q8_0\\Qwen3.8-Flash-Next-Q8_0-00005-of-00006.gguf",
         "C:\\models\\Qwen3.8-Flash-Next-GGUF\\Q8_0\\Qwen3.8-Flash-Next-Q8_0-00006-of-00006.gguf",
-        "C:\\inferssd\\build-x64-windows-llvm-release\\bin\\inferssd-server.exe",
-        "C:\\inferssd\\build\\bin\\inferssd-server.exe"
+        "C:\\chelaserver\\build-x64-windows-llvm-release\\bin\\chelaserver.exe",
+        "C:\\chelaserver\\build\\bin\\chelaserver.exe"
       ],
-      "settings_file": "C:\\inferssd\\settings.ssd",
-      "settings": "inferssd-settings 1\nhost.budget_mib = 14336\n",
+      "settings_file": "C:\\chelaserver\\settings.ssd",
+      "settings": "chelaserver-settings 1\nhost.budget_mib = 14336\n",
       "overrides": [],
       "threads": {},
-      "directory": "C:\\inferssd\\runs\\qwen4exp",
+      "directory": "C:\\chelaserver\\runs\\qwen4exp",
       "host": {
         "platform_system": "Windows",
         "model_facts": {
@@ -717,13 +717,13 @@
       }
     },
     "argv": [
-      "C:\\inferssd\\build-x64-windows-llvm-release\\bin\\inferssd-server.exe",
+      "C:\\chelaserver\\build-x64-windows-llvm-release\\bin\\chelaserver.exe",
       "-m",
       "C:\\models\\Qwen3.8-Flash-Next-GGUF\\Q8_0\\Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf",
       "--ssd-settings",
-      "C:\\inferssd\\runs\\qwen4exp\\settings.ssd",
+      "C:\\chelaserver\\runs\\qwen4exp\\settings.ssd",
       "--ssd-telemetry",
-      "C:\\inferssd\\runs\\qwen4exp\\native-events.jsonl",
+      "C:\\chelaserver\\runs\\qwen4exp\\native-events.jsonl",
       "--mmap",
       "--no-repack",
       "--fit",
@@ -751,7 +751,7 @@
     ],
     "scope": [],
     "settings": {
-      "C:\\inferssd\\runs\\qwen4exp\\settings.ssd": "inferssd-settings 1\nexpert.source = [\"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf\", \"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00002-of-00006.gguf\", \"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00003-of-00006.gguf\", \"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00004-of-00006.gguf\", \"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00005-of-00006.gguf\", \"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00006-of-00006.gguf\"]  # source=model; input=its GGUF shards\nhost.budget_mib = 14336  # source=file; input=C:\\inferssd\\settings.ssd:2\n"
+      "C:\\chelaserver\\runs\\qwen4exp\\settings.ssd": "chelaserver-settings 1\nexpert.source = [\"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf\", \"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00002-of-00006.gguf\", \"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00003-of-00006.gguf\", \"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00004-of-00006.gguf\", \"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00005-of-00006.gguf\", \"C:\\\\models\\\\Qwen3.8-Flash-Next-GGUF\\\\Q8_0\\\\Qwen3.8-Flash-Next-Q8_0-00006-of-00006.gguf\"]  # source=model; input=its GGUF shards\nhost.budget_mib = 14336  # source=file; input=C:\\chelaserver\\settings.ssd:2\n"
     }
   },
   {
@@ -759,15 +759,15 @@
       "name": "windows-dsv",
       "platform": "windows",
       "profile": "dsv",
-      "repo": "C:\\inferssd",
+      "repo": "C:\\chelaserver",
       "model": "D:\\models\\DeepSeek-V4.1.gguf",
       "shards": [
         "D:\\models\\DeepSeek-V4.1.gguf"
       ],
       "files": [
         "D:\\models\\DeepSeek-V4.1.gguf",
-        "C:\\inferssd\\build\\bin\\inferssd-server.exe",
-        "C:\\inferssd\\engine\\models\\templates\\deepseek-ai-DeepSeek-V4.1.jinja"
+        "C:\\chelaserver\\build\\bin\\chelaserver.exe",
+        "C:\\chelaserver\\engine\\models\\templates\\deepseek-ai-DeepSeek-V4.1.jinja"
       ],
       "settings_file": null,
       "settings": null,
@@ -785,7 +785,7 @@
           3
         ]
       },
-      "directory": "C:\\inferssd\\runs\\dsv",
+      "directory": "C:\\chelaserver\\runs\\dsv",
       "host": {
         "platform_system": "Windows",
         "model_facts": {
@@ -852,13 +852,13 @@
       }
     },
     "argv": [
-      "C:\\inferssd\\build\\bin\\inferssd-server.exe",
+      "C:\\chelaserver\\build\\bin\\chelaserver.exe",
       "-m",
       "D:\\models\\DeepSeek-V4.1.gguf",
       "--ssd-settings",
-      "C:\\inferssd\\runs\\dsv\\settings.ssd",
+      "C:\\chelaserver\\runs\\dsv\\settings.ssd",
       "--ssd-telemetry",
-      "C:\\inferssd\\runs\\dsv\\native-events.jsonl",
+      "C:\\chelaserver\\runs\\dsv\\native-events.jsonl",
       "--ssd-host-budget-mib",
       "14336",
       "--mmap",
@@ -889,7 +889,7 @@
       "--cpu-strict-batch",
       "1",
       "--chat-template-file",
-      "C:\\inferssd\\engine\\models\\templates\\deepseek-ai-DeepSeek-V4.1.jinja",
+      "C:\\chelaserver\\engine\\models\\templates\\deepseek-ai-DeepSeek-V4.1.jinja",
       "--chat-template-kwargs",
       "{\"drop_thinking\": false}",
       "--temp",
@@ -912,7 +912,7 @@
     ],
     "scope": [],
     "settings": {
-      "C:\\inferssd\\runs\\dsv\\settings.ssd": "inferssd-settings 1\nexpert.source = [\"D:\\\\models\\\\DeepSeek-V4.1.gguf\"]  # source=model; input=its GGUF shards\nmodel.engram_prefetch = 1  # source=model; profile=dsv\nmodel.hc_fused = 1  # source=model; profile=dsv\n"
+      "C:\\chelaserver\\runs\\dsv\\settings.ssd": "chelaserver-settings 1\nexpert.source = [\"D:\\\\models\\\\DeepSeek-V4.1.gguf\"]  # source=model; input=its GGUF shards\nmodel.engram_prefetch = 1  # source=model; profile=dsv\nmodel.hc_fused = 1  # source=model; profile=dsv\n"
     }
   }
 ]

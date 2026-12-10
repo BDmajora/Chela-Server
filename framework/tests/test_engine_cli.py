@@ -20,8 +20,8 @@ def test_command_reports_final_owner_failure_in_subprocess(tmp_path, failure):
     # validation runs it in a normal wheel environment without PYTHONPATH.
     script = r"""
 import sys
-from inferssd.engine import command
-from inferssd.launch import typed_command
+from chelaserver.engine import command
+from chelaserver.launch import typed_command
 class Engine:
     ok = True
     def alive(self): return False
@@ -58,7 +58,7 @@ raise SystemExit(typed_command.main(arguments))
 
 def test_installed_worker_module_help_is_stable_and_effect_free():
     result = subprocess.run(
-        [sys.executable, "-m", "inferssd.platform.worker", "--help"],
+        [sys.executable, "-m", "chelaserver.platform.worker", "--help"],
         capture_output=True,
         text=True,
         timeout=10,
@@ -72,7 +72,7 @@ def test_execute_missing_policy_fails_before_host_or_files(tmp_path):
         [
             sys.executable,
             "-c",
-            "from inferssd.launch import typed_command; raise SystemExit(typed_command.main())",
+            "from chelaserver.launch import typed_command; raise SystemExit(typed_command.main())",
             "--execute",
             "--platform",
             "linux",
@@ -89,11 +89,11 @@ def test_execute_missing_policy_fails_before_host_or_files(tmp_path):
 
 
 def test_installed_worker_ignores_shadow_package_in_cwd(tmp_path):
-    shadow = tmp_path / "inferssd"
+    shadow = tmp_path / "chelaserver"
     shadow.mkdir()
     (shadow / "__init__.py").write_text("raise RuntimeError('shadow-package-was-imported')\n")
     unisolated = subprocess.run(
-        [sys.executable, "-m", "inferssd.platform.worker", "--help"],
+        [sys.executable, "-m", "chelaserver.platform.worker", "--help"],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -102,7 +102,7 @@ def test_installed_worker_ignores_shadow_package_in_cwd(tmp_path):
     assert unisolated.returncode != 0
     assert "shadow-package-was-imported" in unisolated.stderr
     isolated = subprocess.run(
-        [sys.executable, "-I", "-m", "inferssd.platform.worker", "--help"],
+        [sys.executable, "-I", "-m", "chelaserver.platform.worker", "--help"],
         cwd=tmp_path,
         capture_output=True,
         text=True,

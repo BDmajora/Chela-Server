@@ -263,7 +263,7 @@ template<class Ring> void exercise(const char * label, const fixture & f, bool p
 int main(int argc, char ** argv) {
     // An optional directory argument: direct I/O needs a disk filesystem.
     const fs::path base = argc > 1 ? fs::path(argv[1]) : fs::temp_directory_path();
-    const fs::path dir = base / ("inferssd-read-ring-" + std::to_string(std::random_device{}()));
+    const fs::path dir = base / ("chelaserver-read-ring-" + std::to_string(std::random_device{}()));
     fs::create_directories(dir);
     const fs::path path = dir / "fixture.bin";
     const uint64_t size = 4 * 1048576 + 1234;

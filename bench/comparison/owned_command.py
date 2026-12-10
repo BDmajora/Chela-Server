@@ -12,11 +12,11 @@ from pathlib import Path
 import signal
 import time
 
-from inferssd.engine.owned import OwnedProcess
-from inferssd.launch.types import Resolution
-from inferssd.platform.policy import Policy
-from inferssd.platform.run_directory import reserve
-from inferssd.platform.worker import cleanup_confirmed, save
+from chelaserver.engine.owned import OwnedProcess
+from chelaserver.launch.types import Resolution
+from chelaserver.platform.policy import Policy
+from chelaserver.platform.run_directory import reserve
+from chelaserver.platform.worker import cleanup_confirmed, save
 
 
 def run(specification: dict, output: Path) -> int:

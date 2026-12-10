@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // The stand-ins for the identifiers of the user and the session, and Claude Code's billing line
-// (tools/server/inferssd/identifiers.h).
+// (tools/server/chelaserver/identifiers.h).
 
 #include "server-task.h"
-#include "inferssd/identifiers.h"
+#include "chelaserver/identifiers.h"
 
 #include <algorithm>
 #include <array>
@@ -1065,7 +1065,7 @@ static void test_codex_projects_share_their_context() {
             "POSIX trailing slash: " + text_of(p_slash["messages"][0]));
 }
 
-// A server on one system can render another system's requests as their users' servers do (INFERSSD_IDENTIFIERS_OS).
+// A server on one system can render another system's requests as their users' servers do (CHELASERVER_IDENTIFIERS_OS).
 static void test_identifiers_of_a_system() {
     const server_identifier_env mac =
         server_identifier_env::of_system("macos", users("alice") + "/", "/var/folders/ab/abc123/T/");

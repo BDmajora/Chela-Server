@@ -16,7 +16,7 @@ on:
       - .github/actions/windows-compiler-cache/**
       - .github/actions/linux-accelerator-cache/**
       - .github/actions/native-build-directory/**
-      - scripts/inferssd/ci-toolchain.Dockerfile
+      - scripts/chelaserver/ci-toolchain.Dockerfile
   push:
     branches: [main]
     paths:
@@ -28,7 +28,7 @@ on:
       - .github/actions/windows-compiler-cache/**
       - .github/actions/linux-accelerator-cache/**
       - .github/actions/native-build-directory/**
-      - scripts/inferssd/ci-toolchain.Dockerfile
+      - scripts/chelaserver/ci-toolchain.Dockerfile
   workflow_dispatch:
     inputs:
       prewarm-only:

@@ -10,7 +10,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "preset.h"
-#include "inferssd/options.h"
+#include "chelaserver/options.h"
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -931,7 +931,7 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
 }
 
 static void common_print_version() {
-    fprintf(stderr, "%s\n", inferssd_build_name());
+    fprintf(stderr, "%s\n", chelaserver_build_name());
     fprintf(stderr, "built with %s for %s\n", llama_compiler(), llama_build_target());
 }
 

@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 from test_typed_launch import resolve, setup
 
-from inferssd.launch.resources import read_resources
+from chelaserver.launch.resources import read_resources
 
 
 def descriptor(tmp_path, spec, profile="muse"):
@@ -14,11 +14,11 @@ def descriptor(tmp_path, spec, profile="muse"):
     path.write_text(
         json.dumps(
             {
-                "schema": "inferssd-engine 1",
+                "schema": "chelaserver-engine 1",
                 "binary": "repo/bin/server",
                 "templates": {profile: "repo/engine/models/templates/muse-spark.jinja"},
-                "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
-                "probes": {"io": "bin/inferssd-ioreplay"},
+                "capabilities": {"settings": "chelaserver-settings 1", "telemetry": 1},
+                "probes": {"io": "bin/chelaserver-ioreplay"},
                 "revision": "fixture",
             }
         )
@@ -61,7 +61,7 @@ def test_explicit_paths_override_descriptor(tmp_path):
 
 @pytest.mark.parametrize(
     "capabilities",
-    [{}, {"settings": "old", "telemetry": 1}, {"settings": "inferssd-settings 1", "telemetry": 2}],
+    [{}, {"settings": "old", "telemetry": 1}, {"settings": "chelaserver-settings 1", "telemetry": 2}],
 )
 def test_incompatible_capabilities_refuse_before_preparation(tmp_path, capabilities):
     inputs, spec, _, _, out = setup(tmp_path)
@@ -158,10 +158,10 @@ def test_a_cuda_tier_setting_needs_an_engine_with_cuda(tmp_path, platform):
 def test_descriptor_carries_the_build_it_was_made_from(tmp_path):
     path = tmp_path / "engine.json"
     base = {
-        "schema": "inferssd-engine 1",
+        "schema": "chelaserver-engine 1",
         "binary": "repo/bin/server",
         "templates": {"muse": "repo/engine/models/templates/muse-spark.jinja"},
-        "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
+        "capabilities": {"settings": "chelaserver-settings 1", "telemetry": 1},
         "revision": "fixture",
     }
     made = {

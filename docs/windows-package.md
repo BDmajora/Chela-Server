@@ -27,24 +27,24 @@ on Windows:
 
 A GPU vendor's normal graphics driver is needed for GPU execution; the Vulkan SDK and the CUDA
 toolkit are CI build dependencies only. The installer installs the CUDA package where an NVIDIA
-GPU's driver is new enough, else the Vulkan package. `inferssd --version --json` says which is
+GPU's driver is new enough, else the Vulkan package. `chela-server --version --json` says which is
 installed, in `capabilities.gpu_backends` (`["CUDA"]` or `["Vulkan"]`), so an updater reads that
 package's list, `latest-windows-cuda.json` or `latest-windows-vulkan.json`.
 
-An archive has one directory, `inferssd-<version>-windows-x64-vulkan` (or `-cuda`), named by the
+An archive has one directory, `chelaserver-<version>-windows-x64-vulkan` (or `-cuda`), named by the
 build's version, `<yymmdd>.<build>` (a package built outside a release is never published),
 containing:
 
-- `bin/inferssd.exe`: a relocatable native console entry point, forwarding arguments, standard
+- `bin/chela-server.exe`: a relocatable native console entry point, forwarding arguments, standard
   handles and exit status to the package's own Python.
-- `bin/inferssd-server.exe`, CPU/SSD probes (and the GPU memory probe with CUDA), engine DLLs,
+- `bin/chelaserver.exe`, CPU/SSD probes (and the GPU memory probe with CUDA), engine DLLs,
   the Vulkan loader or the CUDA runtime, and Visual C++ runtimes.
 - `python/`: pinned python-build-standalone CPython3.12 with the framework and hash-pinned Hub
   client dependencies. No package installation happens on the user's machine.
 - `engine-resources.json`: paths relative to the package, including templates and probes.
 - `templates/` and `licenses/`.
 
-Beside the ZIP is an `inferssd-package 1` JSON listing with its size, SHA-256, `backend`,
+Beside the ZIP is an `chelaserver-package 1` JSON listing with its size, SHA-256, `backend`,
 Windows/CPU minimum (and NVIDIA driver minimum for CUDA), and the same build identity fields as
 the macOS package. Published bytes are immutable.
 
@@ -82,7 +82,7 @@ For a local build, enter an x64 Visual Studio tools environment, install the Vul
 
 ```powershell
 scripts/package-windows.ps1 -OutputDirectory dist
-scripts/check-package-windows.ps1 -Archive dist/inferssd-<version>-windows-x64-vulkan.zip
+scripts/check-package-windows.ps1 -Archive dist/chelaserver-<version>-windows-x64-vulkan.zip
 ```
 
 For the CUDA package, install the CUDA toolkit instead (`scripts/install-cuda-redist.ps1` puts

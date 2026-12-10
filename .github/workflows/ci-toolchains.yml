@@ -4,12 +4,12 @@ name: CI toolchain images
 on:
   pull_request:
     paths:
-      - scripts/inferssd/ci-toolchain.Dockerfile
+      - scripts/chelaserver/ci-toolchain.Dockerfile
       - .github/workflows/ci-toolchains.yml
   push:
     branches: [main]
     paths:
-      - scripts/inferssd/ci-toolchain.Dockerfile
+      - scripts/chelaserver/ci-toolchain.Dockerfile
       - .github/workflows/ci-toolchains.yml
   workflow_dispatch:
 
@@ -44,7 +44,7 @@ jobs:
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}-ci-toolchain:$TARGET-${GITHUB_SHA:0:12}"
           docker build --target "$TARGET" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            -t "$image" - < scripts/inferssd/ci-toolchain.Dockerfile
+            -t "$image" - < scripts/chelaserver/ci-toolchain.Dockerfile
           docker run --rm "$image" sh -ec 'cmake --version; ninja --version; git --version; dpkg-query -W libssl-dev'
           if [[ "$TARGET" == rocm-* ]]; then
             docker run --rm "$image" sh -ec 'dpkg-query -W hipblas-dev rocblas-dev; /opt/rocm/llvm/bin/clang++ --version'

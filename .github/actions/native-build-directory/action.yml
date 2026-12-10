@@ -57,9 +57,9 @@ runs:
           # by source location, preset, and the actual toolchain on this runner.
           cache_root=${RUNNER_TOOL_CACHE:?}
           fingerprint=$(toolchain_identity | git hash-object --stdin)
-          build_dir="$cache_root/inferssd-build/$PRESET-$fingerprint"
+          build_dir="$cache_root/chelaserver-build/$PRESET-$fingerprint"
           if [[ "$BUILD_PURPOSE" != ci ]]; then
-            build_dir="$cache_root/inferssd-build/$BUILD_PURPOSE/$PRESET-$fingerprint"
+            build_dir="$cache_root/chelaserver-build/$BUILD_PURPOSE/$PRESET-$fingerprint"
           fi
           if [[ "$BUILD_PURPOSE" == package-vulkan ]]; then
             # The shader generator creates a nested CMake try_compile tree.
@@ -81,5 +81,5 @@ runs:
         if [[ "$RUNNER_OS" == Windows ]]; then
           build_dir=$(cygpath -m "$build_dir")
         fi
-        printf 'INFERSSD_BUILD_DIR=%s\n' "$build_dir" >> "$GITHUB_ENV"
+        printf 'CHELASERVER_BUILD_DIR=%s\n' "$build_dir" >> "$GITHUB_ENV"
         echo "Build directory: $build_dir"

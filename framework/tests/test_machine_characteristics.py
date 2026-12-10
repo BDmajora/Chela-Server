@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The inferssd-machine/1 file: validation names the field, serialization is stable."""
+"""The chelaserver-machine/1 file: validation names the field, serialization is stable."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import json
 
 import pytest
 
-from inferssd.contracts import ContractError
-from inferssd.machine.characteristics import dumps, load, loads, validate
+from chelaserver.contracts import ContractError
+from chelaserver.machine.characteristics import dumps, load, loads, validate
 
 DRIVE = "linux:nvme:Example NVMe 2TB:" + "ab" * 32
 
@@ -27,7 +27,7 @@ def section(status="ok", detail=""):
 def sample():
     """A valid file for a Linux machine with one CUDA GPU and one measured NVMe drive."""
     return {
-        "schema": "inferssd-machine/1",
+        "schema": "chelaserver-machine/1",
         "created_utc": "2026-10-29T12:00:00Z",
         "identity": {
             "hard": {
@@ -52,9 +52,9 @@ def sample():
                 "kernel": "6.8.0-50-generic",
                 "gpu_driver": "580.65.06",
                 "probe_versions": {
-                    "ssd": "inferssd-ssdprobe/1",
-                    "cpu": "inferssd-cpuprobe/2",
-                    "memory": "inferssd-memprobe/1",
+                    "ssd": "chelaserver-ssdprobe/1",
+                    "cpu": "chelaserver-cpuprobe/2",
+                    "memory": "chelaserver-memprobe/1",
                 },
             },
         },
@@ -174,7 +174,7 @@ def mutate(path, value):
 @pytest.mark.parametrize(
     "path,value,message",
     [
-        (("schema",), "inferssd-machine/2", "schema must be 'inferssd-machine/1'"),
+        (("schema",), "chelaserver-machine/2", "schema must be 'chelaserver-machine/1'"),
         (("created_utc",), "yesterday", "created_utc must be a UTC time"),
         (("identity", "hard", "cpu_brand"), KeyError, "identity.hard.cpu_brand is required"),
         (

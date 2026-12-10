@@ -1,14 +1,14 @@
 # Test gates
 
 Hosted CI runs the native tests labelled `ci`. On Linux, macOS and Windows it builds the target
-`inferssd-ci-tests` and runs `ctest -L ci`, which selects the `ci` tests that OS registers. On Linux the
+`chelaserver-ci-tests` and runs `ctest -L ci`, which selects the `ci` tests that OS registers. On Linux the
 tests run in a systemd scope with an 8 GiB memory limit, which gives the RAM cache cases the finite cgroup v2
-limit they need. A test joins by calling `inferssd_ci_test(<executable target> <test>...)` next to its
+limit they need. A test joins by calling `chelaserver_ci_test(<executable target> <test>...)` next to its
 `add_test` in [engine/tests/CMakeLists.txt](../engine/tests/CMakeLists.txt). The full suite selects tests by label.
 A missing executable, a skipped test or zero selected tests fails the job.
 
-On Linux and Windows, the reusable build workflow (`ci-native-build.yml` on `main`) compiles `inferssd-ci-tests`
-once, exports a portable manifest (`scripts/inferssd/run-ci-manifest.py`), and distributes the binaries across
+On Linux and Windows, the reusable build workflow (`ci-native-build.yml` on `main`) compiles `chelaserver-ci-tests`
+once, exports a portable manifest (`scripts/chelaserver/run-ci-manifest.py`), and distributes the binaries across
 8 independent test shards. On macOS, 4 parallel shards each build only the CMake test targets assigned to
 that shard (plus CLI/smoke targets on the final shard). Within each shard, portable tests and the allowlisted
 pure-compute CPU sink cases run in parallel, while `RUN_SERIAL`, memory-envelope/`device` cases, and (on
@@ -16,24 +16,24 @@ macOS) GPU-initializing binaries run serially. The required `cpu-unit` check agg
 Linux shards; the required `python` check aggregates Python 3.9, 3.12, and 3.14.
 
 Same-repository pull requests, pushes to `main`, and manual runs can use dedicated warm builders configured
-via repository Actions variables (`INFERSSD_LINUX_CI_BUILD_RUNNER`, `INFERSSD_LINUX_BUILD_RUNNER`,
-`INFERSSD_WINDOWS_CI_BUILD_RUNNER`, `INFERSSD_WINDOWS_PR_RUNNER`, `INFERSSD_WINDOWS_BUILD_RUNNER`,
-`INFERSSD_WINDOWS_CUDA_BUILD_RUNNER`, and non-PR `INFERSSD_MACOS_BUILD_RUNNER`), retaining compatible CMake
+via repository Actions variables (`CHELASERVER_LINUX_CI_BUILD_RUNNER`, `CHELASERVER_LINUX_BUILD_RUNNER`,
+`CHELASERVER_WINDOWS_CI_BUILD_RUNNER`, `CHELASERVER_WINDOWS_PR_RUNNER`, `CHELASERVER_WINDOWS_BUILD_RUNNER`,
+`CHELASERVER_WINDOWS_CUDA_BUILD_RUNNER`, and non-PR `CHELASERVER_MACOS_BUILD_RUNNER`), retaining compatible CMake
 and Ninja outputs in the runner tool cache keyed by CMake inputs, toolchain identity, and configure flags.
-Fork pull requests stay on hosted runners (with optional `INFERSSD_*_CI_RUNNER` / `*_HEAVY_TEST_RUNNER` /
-`INFERSSD_WINDOWS_SSD_RUNNER` overrides). Native builds use `sccache`, supporting an optional GCS bucket
-(`SCCACHE_GCS_BUCKET` / `INFERSSD_SCCACHE_GCS_BUCKET`) on self-hosted runners and Actions cache on hosted
+Fork pull requests stay on hosted runners (with optional `CHELASERVER_*_CI_RUNNER` / `*_HEAVY_TEST_RUNNER` /
+`CHELASERVER_WINDOWS_SSD_RUNNER` overrides). Native builds use `sccache`, supporting an optional GCS bucket
+(`SCCACHE_GCS_BUCKET` / `CHELASERVER_SCCACHE_GCS_BUCKET`) on self-hosted runners and Actions cache on hosted
 runners.
 
 The **CI toolchain images** workflow checks the CUDA 13.0, CUDA 13.4, and ROCm 7.2 build environments. A run
 from `main` publishes the images to GHCR and records their digests in the job summaries. Set
-`INFERSSD_CUDA_130_CI_IMAGE`, `INFERSSD_CUDA_134_CI_IMAGE`, and `INFERSSD_ROCM_CI_IMAGE` to those GHCR digest
+`CHELASERVER_CUDA_130_CI_IMAGE`, `CHELASERVER_CUDA_134_CI_IMAGE`, and `CHELASERVER_ROCM_CI_IMAGE` to those GHCR digest
 references to use preinstalled build dependencies; when unset, the jobs fall back to the pinned upstream
 images and install the same packages during CI.
 
 Left out of `ci`: tests that need a GPU, a model or the network; the store fixtures under
 `engine/tests/ssd/fixtures/c0-store` that link the test-only legacy runtime; and the bundled llama.cpp tests
-other than `test-reasoning-budget` and the `test-kv-cache-grow-*` cases, which cover InferSSD changes. Where a hosted
+other than `test-reasoning-budget` and the `test-kv-cache-grow-*` cases, which cover Chela Server changes. Where a hosted
 runner cannot run a test, CMake says so next to it: `graph_lane` counts only on macOS, the one runner with a
 GPU for the lane, and `test-kv-cache-grow-*`, `ssd_cpu_sink_cache_load` and `ssd_cpu_sink_work_reclaim` do not
 count on macOS.

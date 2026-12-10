@@ -64,9 +64,9 @@ jobs:
         run: python3 scripts/public-scan.py --skip upstream --ref "$PROPOSED_REF" $SCAN_RANGE
       - name: Production module boundaries
         run: |
-          python3 scripts/inferssd/check-layering.py
-          python3 scripts/inferssd/test-layering.py
-          python3 scripts/inferssd/check-layout.py
+          python3 scripts/chelaserver/check-layering.py
+          python3 scripts/chelaserver/test-layering.py
+          python3 scripts/chelaserver/check-layout.py
       - name: Shell and Python syntax
         run: |
           shellcheck build.sh scripts/upstream-snapshot.sh bench/device/gate.sh
@@ -144,7 +144,7 @@ jobs:
   cpu-unit-shard:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: linux-build
-    runs-on: ${{ matrix.shard <= 4 && vars.INFERSSD_LINUX_HEAVY_TEST_RUNNER || vars.INFERSSD_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.shard <= 4 && vars.CHELASERVER_LINUX_HEAVY_TEST_RUNNER || vars.CHELASERVER_LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -174,7 +174,7 @@ jobs:
           # The tests labelled ci (docs/testing.md). The RAM cache cases need a finite cgroup v2 memory limit,
           # which a systemd scope gives them.
           sudo systemd-run --scope --quiet -p MemoryMax=8G -p MemorySwapMax=0 -- sudo -u "$USER" env "PATH=$PATH" \
-            python3 scripts/inferssd/run-ci-manifest.py run \
+            python3 scripts/chelaserver/run-ci-manifest.py run \
               --manifest "$RUNNER_TEMP/ci-build/ci-tests-manifest.json" \
               --build-dir "$RUNNER_TEMP/ci-build" \
               --source-dir "$PWD" \
@@ -187,8 +187,8 @@ jobs:
         shell: bash
         run: |
           LD_LIBRARY_PATH="$RUNNER_TEMP/ci-build/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-            "$RUNNER_TEMP/ci-build/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
-            | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
+            "$RUNNER_TEMP/ci-build/bin/chelaserver-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
+            | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "chelaserver-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
 
   cpu-unit:
     # Retain the required check after every native Linux shard has finished.
@@ -205,7 +205,7 @@ jobs:
 
   macos:
     if: github.event_name == 'workflow_dispatch' || (!github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft))
-    runs-on: ${{ vars.INFERSSD_MACOS_HEAVY_TEST_RUNNER || vars.INFERSSD_MACOS_CI_BUILD_RUNNER || (github.event_name != 'pull_request' && vars.INFERSSD_MACOS_BUILD_RUNNER) || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
+    runs-on: ${{ vars.CHELASERVER_MACOS_HEAVY_TEST_RUNNER || vars.CHELASERVER_MACOS_CI_BUILD_RUNNER || (github.event_name != 'pull_request' && vars.CHELASERVER_MACOS_BUILD_RUNNER) || vars.CHELASERVER_MACOS_CI_RUNNER || 'macos-15' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -221,12 +221,12 @@ jobs:
           uname -m
           sysctl hw.logicalcpu hw.physicalcpu hw.memsize
       - name: Configure compiler cache backend
-        if: runner.environment == 'self-hosted' && (vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET) != ''
+        if: runner.environment == 'self-hosted' && (vars.SCCACHE_GCS_BUCKET || vars.CHELASERVER_SCCACHE_GCS_BUCKET) != ''
         shell: bash
         env:
-          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.CHELASERVER_SCCACHE_GCS_BUCKET }}
         run: |
-          printf 'SCCACHE_GHA_ENABLED=false\nSCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=inferssd/macos/%s/metal-ci\n' "$GCS_BUCKET" "$(uname -m)" >> "$GITHUB_ENV"
+          printf 'SCCACHE_GHA_ENABLED=false\nSCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=chelaserver/macos/%s/metal-ci\n' "$GCS_BUCKET" "$(uname -m)" >> "$GITHUB_ENV"
       - name: Set up compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -240,7 +240,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
         run: |
-          cmake --preset macos-metal -B "$INFERSSD_BUILD_DIR" \
+          cmake --preset macos-metal -B "$CHELASERVER_BUILD_DIR" \
             -DGGML_NATIVE=OFF \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
@@ -250,11 +250,11 @@ jobs:
           targets=()
           while IFS= read -r target; do
             [ -n "$target" ] && targets+=("$target")
-          done < <(python3 scripts/inferssd/run-ci-manifest.py targets --build-dir "$INFERSSD_BUILD_DIR" --shard "$SHARD" --shards "$SHARDS")
+          done < <(python3 scripts/chelaserver/run-ci-manifest.py targets --build-dir "$CHELASERVER_BUILD_DIR" --shard "$SHARD" --shards "$SHARDS")
           if [ "$SHARD" = "$SHARDS" ]; then
-            targets+=(llama-cli inferssd-server inferssd-cpuprobe inferssd-ssdprobe test-chat test-backend-ops)
+            targets+=(llama-cli chelaserver chelaserver-cpuprobe chelaserver-ssdprobe test-chat test-backend-ops)
           fi
-          cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(sysctl -n hw.logicalcpu)" --target "${targets[@]}"
+          cmake --build "$CHELASERVER_BUILD_DIR" --parallel "$(sysctl -n hw.logicalcpu)" --target "${targets[@]}"
       - name: SSD executor and Muse rendering tests
         shell: bash
         env:
@@ -262,14 +262,14 @@ jobs:
           SHARDS: ${{ strategy.job-total }}
         run: |
           set -o pipefail
-          python3 scripts/inferssd/run-ci-manifest.py export \
-            --build-dir "$INFERSSD_BUILD_DIR" \
+          python3 scripts/chelaserver/run-ci-manifest.py export \
+            --build-dir "$CHELASERVER_BUILD_DIR" \
             --source-dir "$PWD" \
-            --output "$INFERSSD_BUILD_DIR/ci-tests-manifest.json"
+            --output "$CHELASERVER_BUILD_DIR/ci-tests-manifest.json"
           # Parallelize pure-CPU portable/scheduling tests; keep Metal, memory-envelope, and CPU-load fixtures serial.
-          python3 scripts/inferssd/run-ci-manifest.py run \
-            --manifest "$INFERSSD_BUILD_DIR/ci-tests-manifest.json" \
-            --build-dir "$INFERSSD_BUILD_DIR" \
+          python3 scripts/chelaserver/run-ci-manifest.py run \
+            --manifest "$CHELASERVER_BUILD_DIR/ci-tests-manifest.json" \
+            --build-dir "$CHELASERVER_BUILD_DIR" \
             --source-dir "$PWD" \
             --shard "$SHARD" \
             --shards "$SHARDS" \
@@ -281,15 +281,15 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          (cd engine && "$INFERSSD_BUILD_DIR/bin/test-chat" --template muse-spark)
-          "$INFERSSD_BUILD_DIR/bin/inferssd-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
-            | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
+          (cd engine && "$CHELASERVER_BUILD_DIR/bin/test-chat" --template muse-spark)
+          "$CHELASERVER_BUILD_DIR/bin/chelaserver-cpuprobe" --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 \
+            | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "chelaserver-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
       - name: Quantized CPU operator checks on Apple Silicon
         if: matrix.shard == strategy.job-total
         shell: bash
         run: |
           set -o pipefail
-          "$INFERSSD_BUILD_DIR/bin/test-backend-ops" test -b CPU -o MUL_MAT_ID -p 'type_a=(q4_K|q5_K|q8_0)' | tee mac-operators.log
+          "$CHELASERVER_BUILD_DIR/bin/test-backend-ops" test -b CPU -o MUL_MAT_ID -p 'type_a=(q4_K|q5_K|q8_0)' | tee mac-operators.log
           grep -q '148/148 tests passed' mac-operators.log
 
   windows-build:
@@ -302,7 +302,7 @@ jobs:
   windows:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: windows-build
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || vars.INFERSSD_WINDOWS_SSD_RUNNER || vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.large-windows && 'release-packaging-runner-windows' || vars.CHELASERVER_WINDOWS_SSD_RUNNER || vars.CHELASERVER_WINDOWS_CI_RUNNER || 'windows-2025' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -345,7 +345,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $buildDir = Join-Path $env:RUNNER_TEMP 'ci-build'
-          python scripts/inferssd/run-ci-manifest.py run `
+          python scripts/chelaserver/run-ci-manifest.py run `
             --manifest (Join-Path $buildDir 'ci-tests-manifest.json') `
             --build-dir $buildDir `
             --source-dir $PWD `
@@ -360,13 +360,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $buildDir = Join-Path $env:RUNNER_TEMP 'ci-build'
           $env:PATH = "$(Join-Path $buildDir 'bin');$env:PATH"
-          & (Join-Path $buildDir 'bin\inferssd-cpuprobe.exe') --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 `
-            | python -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "inferssd-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
+          & (Join-Path $buildDir 'bin\chelaserver-cpuprobe.exe') --rows 64 --cols 256 --tokens 1,2 --min-seconds 0 --threads 1 `
+            | python -c 'import json, sys; d = json.load(sys.stdin); assert d["schema"] == "chelaserver-cpuprobe/2" and d["dram"] and d["compute"] and not d["skipped"], d'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   windows-framework:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ vars.INFERSSD_WINDOWS_CI_RUNNER || 'windows-2025' }}
+    runs-on: ${{ vars.CHELASERVER_WINDOWS_CI_RUNNER || 'windows-2025' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

@@ -12,7 +12,7 @@ spec = importlib.util.spec_from_file_location("triage", Path(__file__).with_name
 triage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(triage)
 sys.path.insert(0, str(ROOT / "framework" / "src"))
-from inferssd.app.catalog import MODELS  # noqa: E402
+from chelaserver.app.catalog import MODELS  # noqa: E402
 
 TYPES = {"bug", "app", "model-request", "enhancement", "perf", "question"}
 

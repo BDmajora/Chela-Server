@@ -1,11 +1,11 @@
-# InferSSD framework tools
+# Chela Server framework tools
 
-The package supplies the `inferssd` command, typed settings, source metadata and
+The package supplies the `chelaserver` command, typed settings, source metadata and
 an owned runtime that supervises one local server. The runtime uses only the
 Python standard library.
 
-For download-and-run usage, `inferssd cli -hf REPO` opens terminal chat and
-`inferssd serve -hf REPO` starts the API. These commands prepare model files and
+For download-and-run usage, `chela-server cli -hf REPO` opens terminal chat and
+`chela-server serve -hf REPO` starts the API. These commands prepare model files and
 a default resource policy, then use the owned runtime. Install the optional
 Hub client with `python3 -m pip install './framework[hf]'`, or use the
 [one-command installer](../docs/quickstart.md#one-command-installation), which also
@@ -15,9 +15,9 @@ builds the native engine. `-m FILE` uses local weights without the Hub dependenc
 
 | Command | Input | Output |
 | --- | --- | --- |
-| `inferssd cli` | Tested Hugging Face repository or local GGUF | Streaming terminal chat; owned server stops on exit |
-| `inferssd serve` | Tested Hugging Face repository or local GGUF | OpenAI-compatible API with automatic resource policy |
-| `inferssd profile` | This machine, optional model paths and the native probes | Machine characteristics file and a summary per section; see [machine profile](../docs/machine-profile.md) |
+| `chela-server cli` | Tested Hugging Face repository or local GGUF | Streaming terminal chat; owned server stops on exit |
+| `chela-server serve` | Tested Hugging Face repository or local GGUF | OpenAI-compatible API with automatic resource policy |
+| `chela-server profile` | This machine, optional model paths and the native probes | Machine characteristics file and a summary per section; see [machine profile](../docs/machine-profile.md) |
 
 ## Settings and launch choices
 
@@ -59,7 +59,7 @@ DeepSeek-V4.1's own sampling defaults (`--temp 1.0 --top-p 0.95 --top-k 0
 replace.
 
 The prompt cache lives on disk, one directory per model under
-`inferssd/prompts` in your user cache directory, and survives restarts
+`chelaserver/prompts` in your user cache directory, and survives restarts
 (`--cache-disk`, 4 GiB per model unless `--prompt-cache-mib` names another
 limit). A chat that starts with a system message keeps one state there: a
 newer state replaces the earlier ones of the same conversation, the ones
@@ -69,7 +69,7 @@ template keeps earlier turns' thinking (`drop_thinking` false), so a
 conversation's history renders as the server cached it.
 
 ```text
-inferssd-settings 1
+chelaserver-settings 1
 prefetch.depth = 4 # measured predictor depth
 host.headroom_mib = 3072 # operator resource reserve
 vram.budget = auto # use admitted capacity
@@ -86,10 +86,10 @@ a local one with `-m`. Other compute processes on the GPU do not stop a launch:
 it leaves them VRAM (`vram.reserve_mib` in the [settings](../docs/configuration.md)).
 
 The framework reads no GGUF file itself. Before it starts a server, a launch
-asks that server for the model's facts (`inferssd-server --ssd-model-facts
+asks that server for the model's facts (`chelaserver --ssd-model-facts
 MODEL`, with the model's `--shard` values): the engine reads the headers as its load does, without reading a weight
 or starting a backend, and prints its files, metadata, tensors and the layout of
-the routed experts as JSON (`inferssd.engine.model`). The strategy and the RAM
+the routed experts as JSON (`chelaserver.engine.model`). The strategy and the RAM
 admission take their model facts from it, and a recorded dry run takes them from
 its host facts.
 
@@ -119,7 +119,7 @@ and zero values retain distinct behavior, including failures when consumed.
 
 | Area | Modules and boundary |
 | --- | --- |
-| Machine | `machine.*`: identity, probes, characteristics and their store, behind `inferssd profile` |
+| Machine | `machine.*`: identity, probes, characteristics and their store, behind `chela-server profile` |
 | Launch | `launch.*`, `strategy.*`, `configuration.settings`: typed settings, the launch strategy and the typed launch behind `serve` and `cli` |
 | Owned runtime | `engine.*`, `platform.*`: the guardian, worker and owned server, and the engine's facts of a model (`engine.model`) |
 | Native observations | `telemetry.jsonl`, `telemetry.observations`, `telemetry.files`: versioned native events and local file access |
@@ -130,12 +130,12 @@ contract.
 
 ## How serve and cli run the server
 
-`inferssd serve` and `cli` resolve the launch for Linux, macOS or Windows from the live
+`chela-server serve` and `cli` resolve the launch for Linux, macOS or Windows from the live
 machine, then start one supervised server on a loopback port, or for `serve`
 on the IPv4 address `--host` gives. Each launch writes
 a resource policy for the whole machine, `memory_budget_bytes` set to its
 physical memory, and claims a new run directory under
-`~/.local/share/inferssd/state/runs`.
+`~/.local/share/chelaserver/state/runs`.
 
 On Linux the server runs in a systemd scope with cgroup v2 whose memory limit is
 `memory_budget_bytes`, with zero swap and readable ancestor OOM counters and
@@ -155,7 +155,7 @@ server runs, and fail the execution if a threshold or the worker fails. Host
 utility calls have a ten-second timeout. These checks do not replace per-host
 validation or prove a model will fit.
 
-Execution claims `.inferssd-owner` atomically before opening logs. A directory
+Execution claims `.chelaserver-owner` atomically before opening logs. A directory
 may already exist, but an existing execution claim or execution artifact is
 never overwritten, including after successful completion. A cooperating device
 lock is acquired before writing the launch specification. The guardian, worker
@@ -183,7 +183,7 @@ settings cannot replace them. macOS cannot pin threads to CPUs. A positive
 `cpu.decode_participants` cannot exceed the decode thread count. The launch
 receipt and server argv record the thread counts and CPUs.
 
-`inferssd.telemetry.observations.NativeObservationSession` reads a run's owned
+`chelaserver.telemetry.observations.NativeObservationSession` reads a run's owned
 `native-events.jsonl` stream; the benchmark CI uses it to record what each run
 did. It requires the native observation contract (the `ssd.controller.begin`
 event, schema 1) and versioned placement/prefill records, checks event sequence
@@ -223,9 +223,9 @@ the current directory. See the [deployment guide](../docs/engine-resources.md).
 
 ### Decode estimates before inference
 
-`inferssd profile --model <GGUF-or-directory> --estimate-compute --json` adds
+`chela-server profile --model <GGUF-or-directory> --estimate-compute --json` adds
 synthetic CUDA matrix measurements to the hardware profile. It does not load or
-run a language model. Rebuild `inferssd-cpuprobe` first; the probe rotates 256 MiB
+run a language model. Rebuild `chelaserver-cpuprobe` first; the probe rotates 256 MiB
 of synthetic weights and measures one-token products, including both DeepSeek
 expert matrix orientations. Run profiling on an idle GPU. Saved measurements are
 reused; `--reprofile` replaces them.

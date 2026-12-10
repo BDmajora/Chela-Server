@@ -131,8 +131,8 @@ def run(config, output, lock_path, stop_path, timeout):
                         arm_dir = output / f"{index + 1:02d}-{label}"
                         arm_dir.mkdir()
                         result_path = arm_dir / "result.json"
-                        env = dict(os.environ, INFERSSD_ARM=label, INFERSSD_RUN_ID=run_id,
-                                   INFERSSD_RUN_DIR=str(arm_dir), INFERSSD_RESULT_PATH=str(result_path))
+                        env = dict(os.environ, CHELASERVER_ARM=label, CHELASERVER_RUN_ID=run_id,
+                                   CHELASERVER_RUN_DIR=str(arm_dir), CHELASERVER_RESULT_PATH=str(result_path))
                         start = time.monotonic()
                         process = None
                         try:

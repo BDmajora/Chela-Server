@@ -7,11 +7,11 @@ from dataclasses import replace
 
 import pytest
 
-from inferssd.configuration.settings import parse, uncomment
-from inferssd.launch.typed import materialized_settings, threadpools
-from inferssd.launch.types import Threads
-from inferssd.strategy.derive import Choice, Inputs, Strategy, launch_conflicts
-from inferssd.strategy.merge import apply, server_arguments
+from chelaserver.configuration.settings import parse, uncomment
+from chelaserver.launch.typed import materialized_settings, threadpools
+from chelaserver.launch.types import Threads
+from chelaserver.strategy.derive import Choice, Inputs, Strategy, launch_conflicts
+from chelaserver.strategy.merge import apply, server_arguments
 
 COSTS = '"cpu_fixed_us=150.5,cpu_route_us=40.25,drive_gbps=7.5"'
 
@@ -73,7 +73,7 @@ def test_defaults_take_every_proposal():
 
 
 def test_file_and_cli_values_are_kept():
-    text = 'inferssd-settings 1\nplace.costs = "drive_gbps=3"  # mine\nvram.budget = auto\n'
+    text = 'chelaserver-settings 1\nplace.costs = "drive_gbps=3"  # mine\nvram.budget = auto\n'
     user = parse(text, "user.ssd", overrides=[("cpu.decode_participants", "4")], platform="linux")
     result = apply(strategy(), user)
     assert result.kept == ("cpu.decode_participants", "place.costs", "vram.budget")

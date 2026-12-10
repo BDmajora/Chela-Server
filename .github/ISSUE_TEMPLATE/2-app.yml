@@ -31,7 +31,7 @@ body:
   - type: input
     id: build
     attributes:
-      label: InferSSD version
+      label: Chela Server version
       description: The engine's version the app shows, `date.build`, for example `261119.301`.
   - type: textarea
     id: description

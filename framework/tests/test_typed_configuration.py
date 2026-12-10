@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from inferssd.configuration import parse, render, schema
-from inferssd.telemetry.jsonl import effective_settings, read_events
+from chelaserver.configuration import parse, render, schema
+from chelaserver.telemetry.jsonl import effective_settings, read_events
 
 
 @pytest.fixture(scope="session")
@@ -52,7 +52,7 @@ def native_contract(tmp_path_factory):
 def test_retired_prefill_limit_in_settings_file(native_contract, tmp_path, capsys):
     source = tmp_path / "legacy.ssd"
     source.write_text(
-        "inferssd-settings 1\nprefill.cpu_max_tokens = 4294967295\nprefetch.depth = 7\n"
+        "chelaserver-settings 1\nprefill.cpu_max_tokens = 4294967295\nprefetch.depth = 7\n"
     )
     expected = parse(source.read_text(), str(source))
     native = subprocess.run(
@@ -81,25 +81,25 @@ def test_registry_generated_schema_exact(native_contract):
 @pytest.mark.parametrize(
     "platform,text",
     [
-        ("linux", "inferssd-settings 1\n"),
+        ("linux", "chelaserver-settings 1\n"),
         (
             "linux",
-            "inferssd-settings 1\ncpu.io_cpus=2-4 # source=measured\ncpu.decode_participants=3\n"
+            "chelaserver-settings 1\ncpu.io_cpus=2-4 # source=measured\ncpu.decode_participants=3\n"
             'expert.source=["/path # 1", "unicode-🐈"]\n'
             "place.costs=cpu_fixed_us=204,link_gbps=12.3\n",
         ),
-        ("darwin", "inferssd-settings 1\nprefetch.depth=8\n"),
+        ("darwin", "chelaserver-settings 1\nprefetch.depth=8\n"),
         (
             "darwin",
-            "inferssd-settings 1\ncpu.decode_participants=4\ncpu.io_cpus=0-2\n"
+            "chelaserver-settings 1\ncpu.decode_participants=4\ncpu.io_cpus=0-2\n"
             "host.budget_mib=8192\nprefetch.depth=4\nhost.headroom_mib=1024\n",
         ),
         (
             "windows",
-            "inferssd-settings 1\ncpu.decode_participants=3\ncpu.io_cpus=3\n"
+            "chelaserver-settings 1\ncpu.decode_participants=3\ncpu.io_cpus=3\n"
             "place.costs=cpu_fixed_us=204\nhost.budget_mib=8192\nmodel.hc_fused=0\n",
         ),
-        ("linux", 'inferssd-settings 1\nexpert.source=["/path-\u2028-file"]\n'),
+        ("linux", 'chelaserver-settings 1\nexpert.source=["/path-\u2028-file"]\n'),
     ],
 )
 def test_cpp_python_snapshot_exact(native_contract, tmp_path, platform, text):
@@ -145,7 +145,7 @@ def test_cpp_python_snapshot_exact(native_contract, tmp_path, platform, text):
     ],
 )
 def test_invalid_contract_refused_by_both(native_contract, tmp_path, body):
-    text = "inferssd-settings 1\n" + body + "\n"
+    text = "chelaserver-settings 1\n" + body + "\n"
     source = tmp_path / "invalid.ssd"
     source.write_text(text)
     with pytest.raises(ValueError):
@@ -159,7 +159,7 @@ def test_invalid_contract_refused_by_both(native_contract, tmp_path, body):
 @pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
 def test_the_cuda_tiers_keys_parse_on_every_platform_by_both(native_contract, tmp_path, platform):
     # Which engine has the tier decides; the platform does not (see the launch's backend check).
-    text = "inferssd-settings 1\nvram.max_slots=1\nvram.reserve_mib=64\n"
+    text = "chelaserver-settings 1\nvram.max_slots=1\nvram.reserve_mib=64\n"
     source = tmp_path / "tier.ssd"
     source.write_text(text)
     parse(text, str(source), platform=platform)
@@ -176,7 +176,7 @@ def test_the_cuda_tiers_keys_parse_on_every_platform_by_both(native_contract, tm
     ],
 )
 def test_platform_scope_refused_by_both(native_contract, tmp_path, platform, body):
-    text = "inferssd-settings 1\n" + body + "\n"
+    text = "chelaserver-settings 1\n" + body + "\n"
     source = tmp_path / "platform.ssd"
     source.write_text(text)
     with pytest.raises(ValueError):
@@ -188,7 +188,7 @@ def test_platform_scope_refused_by_both(native_contract, tmp_path, platform, bod
 
 
 def test_unicode_header_whitespace_refused_by_both(native_contract, tmp_path):
-    text = "\u3000inferssd-settings 1\u3000\n"
+    text = "\u3000chelaserver-settings 1\u3000\n"
     source = tmp_path / "header.ssd"
     source.write_text(text)
     with pytest.raises(ValueError):
@@ -201,7 +201,7 @@ def test_unicode_header_whitespace_refused_by_both(native_contract, tmp_path):
 
 def test_cli_precedence_and_snapshot_owned():
     value = parse(
-        "inferssd-settings 1\nprefetch.depth=4 # source=derived\n",
+        "chelaserver-settings 1\nprefetch.depth=4 # source=derived\n",
         "input.ssd",
         overrides=[("prefetch.depth", "6")],
     )
@@ -219,7 +219,7 @@ def test_real_cpp_jsonl_consumed(native_contract, tmp_path):
 
 
 def test_effective_settings_requires_registry_and_typed_receipts():
-    from inferssd.telemetry.jsonl import Event
+    from chelaserver.telemetry.jsonl import Event
 
     with pytest.raises(ValueError, match="registered settings"):
         effective_settings([Event(1, "ssd.settings", 0, {"values": {}, "sources": {}})])
@@ -248,8 +248,8 @@ def test_telemetry_protocol_rejects_invalid(line):
 @pytest.mark.parametrize(
     "text,source",
     [
-        ("inferssd-settings 1\nprefetch.depth=2 # \ud800\n", "input.ssd"),
-        ("inferssd-settings 1\n", "input-\udfff.ssd"),
+        ("chelaserver-settings 1\nprefetch.depth=2 # \ud800\n", "input.ssd"),
+        ("chelaserver-settings 1\n", "input-\udfff.ssd"),
     ],
 )
 def test_unpaired_surrogate_rejected_even_in_receipts(text, source):
@@ -258,6 +258,6 @@ def test_unpaired_surrogate_rejected_even_in_receipts(text, source):
 
 
 def test_unicode_source_and_receipt_preserved():
-    value = parse("inferssd-settings 1\nprefetch.depth=2 # 来源=测量🐈\n", "设置🐈.ssd")
+    value = parse("chelaserver-settings 1\nprefetch.depth=2 # 来源=测量🐈\n", "设置🐈.ssd")
     assert value.at("prefetch.depth").location == "设置🐈.ssd:2"
     assert value.at("prefetch.depth").receipt == " 来源=测量🐈"

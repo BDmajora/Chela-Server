@@ -7,10 +7,10 @@ import copy
 from collections import Counter
 from pathlib import Path
 
-from inferssd.app import catalog, hub
-from inferssd.machine.store import load
-from inferssd.strategy.estimate import decode_estimate
-from inferssd.strategy.inputs import RuntimeFacts
+from chelaserver.app import catalog, hub
+from chelaserver.machine.store import load
+from chelaserver.strategy.estimate import decode_estimate
+from chelaserver.strategy.inputs import RuntimeFacts
 
 MAC = load(Path(__file__).parent / "fixtures/machine/macos-m5.json")  # M5, 16 GiB, Apple SSD
 DRIVE = MAC["storage"][0]["drive_key"]

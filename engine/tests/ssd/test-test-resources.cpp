@@ -64,7 +64,7 @@ int main() {
 #endif
 
         // A fixture file: created empty and unique, read directly once it has an aligned page.
-        const std::string path = temp_file("inferssd-test-resources"), other = temp_file("inferssd-test-resources");
+        const std::string path = temp_file("chelaserver-test-resources"), other = temp_file("chelaserver-test-resources");
         require(path != other && std::filesystem::is_regular_file(path) && std::filesystem::is_regular_file(other),
                 "fixture files are not unique regular files");
         remove_file(other);

@@ -9,9 +9,9 @@ import pytest
 from test_strategy_inputs import dense
 from test_typed_launch import model_file, setup
 
-from inferssd.configuration.settings import parse
-from inferssd.launch.prepare import prepare
-from inferssd.launch.typed import resolve_typed
+from chelaserver.configuration.settings import parse
+from chelaserver.launch.prepare import prepare
+from chelaserver.launch.typed import resolve_typed
 
 
 def launch(tmp_path, platform, backends, architecture="gemma4"):

@@ -232,7 +232,7 @@ bool write_tiny_qwen4exp_mtp_gguf(const std::filesystem::path & path) {
 
 void test_draft_mtp_p_min_and_fast_step() {
     const auto work = std::filesystem::temp_directory_path() /
-            ("inferssd-test-mtp-spec-" + std::to_string(std::random_device{}()));
+            ("chelaserver-test-mtp-spec-" + std::to_string(std::random_device{}()));
     require(std::filesystem::create_directories(work), "create temp dir for MTP test");
     struct cleanup {
         std::filesystem::path dir;

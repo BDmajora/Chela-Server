@@ -17,7 +17,7 @@ param(
   [string]$MinimumNvidiaDriverNative = '528.33',
   # Fast uses multi-threaded level-1 zip (for unsigned test packages or pre-signing handoff);
   # Release uses multi-threaded level-5 zip (with .NET ZipFile fallback when 7z is absent).
-  [ValidateSet('Release', 'Fast')][string]$Compression = $(if ($env:INFERSSD_PACKAGE_COMPRESSION) { $env:INFERSSD_PACKAGE_COMPRESSION } else { 'Release' })
+  [ValidateSet('Release', 'Fast')][string]$Compression = $(if ($env:CHELASERVER_PACKAGE_COMPRESSION) { $env:CHELASERVER_PACKAGE_COMPRESSION } else { 'Release' })
 )
 # Build tools are used here, in CI, never by the machine installing the resulting ZIP.
 $ErrorActionPreference = 'Stop'
@@ -36,14 +36,14 @@ function Native([string]$Command, [string[]]$Arguments) {
   if ($LASTEXITCODE -ne 0) { throw "$Command failed ($LASTEXITCODE)." }
 }
 function Download([string]$Url, [string]$Path, [string]$Sha256) {
-  $cached = if ($env:INFERSSD_PACKAGE_CACHE) {
-    Join-Path $env:INFERSSD_PACKAGE_CACHE "$Sha256.download"
+  $cached = if ($env:CHELASERVER_PACKAGE_CACHE) {
+    Join-Path $env:CHELASERVER_PACKAGE_CACHE "$Sha256.download"
   }
   if ($cached -and (Test-Path -LiteralPath $cached -PathType Leaf) -and
       (Get-FileHash -LiteralPath $cached -Algorithm SHA256).Hash -eq $Sha256) {
     Copy-Item -LiteralPath $cached -Destination $Path
   } else {
-    Invoke-WebRequest -UseBasicParsing -UserAgent 'inferssd-build' -Uri $Url -OutFile $Path
+    Invoke-WebRequest -UseBasicParsing -UserAgent 'chelaserver-build' -Uri $Url -OutFile $Path
     if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256) { throw "Download checksum mismatch: $Url" }
     if ($cached) {
       $pending = "$cached.$([Guid]::NewGuid().ToString('N')).tmp"
@@ -83,11 +83,11 @@ function Install-PythonRuntime([string]$Package, [string]$Stage) {
   $url = 'https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16%2B20261026-x86_64-pc-windows-msvc-install_only_stripped.tar.gz'
   $sha256 = '1f2ab53880fc67ea323398c6388e05af28addc99a8e389209f08a51fdff4b149'
   $requirements = Join-Path $PSScriptRoot 'package-windows-requirements.txt'
-  $cached = if ($env:INFERSSD_PACKAGE_CACHE) {
+  $cached = if ($env:CHELASERVER_PACKAGE_CACHE) {
     $scriptHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
     $requirementsHash = (Get-FileHash -LiteralPath $requirements -Algorithm SHA256).Hash
     $recipe = "$scriptHash-$requirementsHash"
-    Join-Path $env:INFERSSD_PACKAGE_CACHE "py-$($scriptHash.Substring(0, 12))-$($requirementsHash.Substring(0, 12))"
+    Join-Path $env:CHELASERVER_PACKAGE_CACHE "py-$($scriptHash.Substring(0, 12))-$($requirementsHash.Substring(0, 12))"
   }
   if ($cached -and (Test-Path -LiteralPath "$cached/python/python.exe" -PathType Leaf) -and
       (Test-Path -LiteralPath "$cached/ready" -PathType Leaf) -and
@@ -121,7 +121,7 @@ if ($env:RUNNER_TEMP -and $env:RUNNER_TEMP.TrimEnd('\').Length -lt $temporary.Le
 $stage = Join-Path $temporary ('ip-' + [Guid]::NewGuid().ToString('N').Substring(0, 12))
 $package = Join-Path $stage 'package'
 [IO.Directory]::CreateDirectory($package) | Out-Null
-if ($env:INFERSSD_PACKAGE_CACHE) { [IO.Directory]::CreateDirectory($env:INFERSSD_PACKAGE_CACHE) | Out-Null }
+if ($env:CHELASERVER_PACKAGE_CACHE) { [IO.Directory]::CreateDirectory($env:CHELASERVER_PACKAGE_CACHE) | Out-Null }
 function Remove-StagedDirectory([string]$Path) {
   $absolute = [IO.Path]::GetFullPath($Path)
   if (!$absolute.StartsWith($package + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing cleanup outside the package staging directory.' }
@@ -130,7 +130,7 @@ function Remove-StagedDirectory([string]$Path) {
 try {
   $configure = @('-S', $root, '-B', $build, '-DGGML_NATIVE=OFF', '-DGGML_BACKEND_DL=OFF',
     '-DGGML_CPU_ALL_VARIANTS=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=OFF')
-  $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe')
+  $targets = @('chelaserver', 'chelaserver-cpuprobe', 'chelaserver-ssdprobe')
   if ($Backend -eq 'cuda') {
     $cuda = $env:CUDA_PATH.Replace('\', '/')
     # The package runs on every GPU its toolkit compiles for: its first architecture is the toolkit's
@@ -145,10 +145,10 @@ try {
       "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchitectures", "-DCUDAToolkit_ROOT=$cuda", "-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe")
     # Passing the launcher as a cache option leaves CMake's separate CUDA
     # compiler probe alone. Its default debug flags use a shared MSVC PDB.
-    if ($env:INFERSSD_CUDA_COMPILER_LAUNCHER) {
-      $configure += "-DCMAKE_CUDA_COMPILER_LAUNCHER=$env:INFERSSD_CUDA_COMPILER_LAUNCHER"
+    if ($env:CHELASERVER_CUDA_COMPILER_LAUNCHER) {
+      $configure += "-DCMAKE_CUDA_COMPILER_LAUNCHER=$env:CHELASERVER_CUDA_COMPILER_LAUNCHER"
     }
-    $targets += 'inferssd-memprobe'
+    $targets += 'chelaserver-memprobe'
   } else {
     $configure = @('--preset', 'windows-llvm') + $configure + @('-DGGML_VULKAN=ON', '-DGGML_CUDA=OFF')
   }
@@ -193,14 +193,14 @@ try {
   if (!$crtFiles.Count) { throw 'The Visual C++ redistributable CRT files were not found; run from vcvars64.bat.' }
   foreach ($folder in 'bin', 'python') { $crtFiles | Copy-Item -Destination (Join-Path $package $folder) -Force }
   $crtFiles | Copy-Item -Destination (Join-Path $build 'bin') -Force
-  Native clang++ @('--target=x86_64-pc-windows-msvc', '-std=c++17', '-O2', '-DUNICODE', '-D_UNICODE', (Join-Path $PSScriptRoot 'windows-launcher.cpp'), '-o', (Join-Path $package 'bin\inferssd.exe'))
+  Native clang++ @('--target=x86_64-pc-windows-msvc', '-std=c++17', '-O2', '-DUNICODE', '-D_UNICODE', (Join-Path $PSScriptRoot 'windows-launcher.cpp'), '-o', (Join-Path $package 'bin\chela-server.exe'))
   Native $python @('-I', (Join-Path $PSScriptRoot 'engine-resources.py'), '--build', $build, '--output', (Join-Path $stage 'resources.json'))
   $resource = Get-Content -LiteralPath (Join-Path $stage 'resources.json') -Raw | ConvertFrom-Json
   if ($env:GITHUB_ACTIONS -eq 'true') {
     # CI checks out the immutable event SHA; retain the branch name as descriptive metadata.
     $resource.branch = if ($env:GITHUB_HEAD_REF) { $env:GITHUB_HEAD_REF } else { $env:GITHUB_REF_NAME }
   }
-  $resource.binary = 'bin/inferssd-server.exe'
+  $resource.binary = 'bin/chelaserver.exe'
   foreach ($property in @($resource.templates.PSObject.Properties)) {
     $file = Get-Item -LiteralPath $property.Value
     Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $package 'templates')
@@ -212,16 +212,16 @@ try {
   Copy-Item -LiteralPath (Join-Path $root 'LICENSE'), (Join-Path $root 'NOTICE') -Destination (Join-Path $package 'licenses')
   Copy-Item -LiteralPath (Join-Path $root 'engine\LICENSE') -Destination (Join-Path $package 'licenses\LICENSE-llama.cpp')
   Get-ChildItem -LiteralPath (Join-Path $root 'engine\licenses') -File | Copy-Item -Destination (Join-Path $package 'licenses')
-  $command = Join-Path $package 'bin\inferssd.exe'
-  $previousResources = $env:INFERSSD_RESOURCES
+  $command = Join-Path $package 'bin\chela-server.exe'
+  $previousResources = $env:CHELASERVER_RESOURCES
   try {
-    $env:INFERSSD_RESOURCES = Join-Path $package 'engine-resources.json'
+    $env:CHELASERVER_RESOURCES = Join-Path $package 'engine-resources.json'
     $version = (& $command --version --json | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0 -or !$version.label) { throw 'The packaged command has no valid build label.' }
     Native $command @('serve', '--help')
-  } finally { $env:INFERSSD_RESOURCES = $previousResources }
+  } finally { $env:CHELASERVER_RESOURCES = $previousResources }
   if ($version.version -notmatch '^[0-9]{6}\.[1-9][0-9]*$') { throw 'The packaged command has no <yymmdd>.<build> version.' }
-  $name = 'inferssd-' + $version.version + '-' + $suffix
+  $name = 'chelaserver-' + $version.version + '-' + $suffix
   $archiveRoot = Join-Path $stage 'archive'
   [IO.Directory]::CreateDirectory($archiveRoot) | Out-Null
   Move-Item -LiteralPath $package -Destination (Join-Path $archiveRoot $name)
@@ -232,7 +232,7 @@ try {
   # minimum_windows is for the installers that refuse an older build by it; the current one runs the package
   # instead. The binaries import Windows 10 functions (the CPU set API), so Windows 10's first build refuses
   # nothing they start on.
-  $listing = [ordered]@{schema='inferssd-package 1'; name=$name; platform='windows-x64'; backend=$Backend; minimum_windows='10.0.10240'; minimum_cpu='avx2'; file=($name+'.zip'); size=(Get-Item -LiteralPath $archive).Length; sha256=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()}
+  $listing = [ordered]@{schema='chelaserver-package 1'; name=$name; platform='windows-x64'; backend=$Backend; minimum_windows='10.0.10240'; minimum_cpu='avx2'; file=($name+'.zip'); size=(Get-Item -LiteralPath $archive).Length; sha256=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()}
   if ($Backend -eq 'cuda') {
     $listing['minimum_nvidia_driver'] = $MinimumNvidiaDriver
     # The compute capabilities with real code ('86-real' is 8.6, '120a-real' 12.0) run from the older driver.

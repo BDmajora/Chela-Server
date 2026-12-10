@@ -44,7 +44,7 @@ set(TARGET llama-common)
 
 add_library(${TARGET}
     arg.cpp
-    inferssd/options.cpp
+    chelaserver/options.cpp
     arg.h
     base64.hpp
     chat-auto-parser-generator.cpp
@@ -74,6 +74,8 @@ add_library(${TARGET}
     llguidance.cpp
     log.cpp
     log.h
+    model-files.cpp
+    model-files.h
     ngram-cache.cpp
     ngram-cache.h
     ngram-map.cpp
@@ -85,11 +87,11 @@ add_library(${TARGET}
     preset.cpp
     preset.h
     regex-partial.cpp
-    inferssd/chat-source.cpp
-    inferssd/chat-templates.cpp
-    inferssd/chat-templates.h
-    inferssd/reasoning-budget.cpp
-    inferssd/reasoning-budget.h
+    chelaserver/chat-source.cpp
+    chelaserver/chat-templates.cpp
+    chelaserver/chat-templates.h
+    chelaserver/reasoning-budget.cpp
+    chelaserver/reasoning-budget.h
     reasoning-budget.h
     regex-partial.h
     sampling.cpp

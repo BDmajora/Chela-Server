@@ -13,11 +13,11 @@ from pathlib import Path
 
 import pytest
 
-from inferssd.configuration.settings import host_platform
-from inferssd.launch import typed_command
-from inferssd.launch.prepare import prepare
-from inferssd.launch.typed import LaunchSpec, resolve_typed
-from inferssd.launch.types import LaunchInput, Reply, Threads
+from chelaserver.configuration.settings import host_platform
+from chelaserver.launch import typed_command
+from chelaserver.launch.prepare import prepare
+from chelaserver.launch.typed import LaunchSpec, resolve_typed
+from chelaserver.launch.types import LaunchInput, Reply, Threads
 
 GOLDENS = json.loads((Path(__file__).parent / "fixtures/launch-platform-goldens.json").read_text())
 
@@ -80,7 +80,7 @@ def test_windows_qwen4exp_command_uses_the_model_template_and_settings_envelope(
     expected = golden("windows-qwen4exp")
     argv, case = expected["argv"], expected["case"]
     assert argv[:3] == [
-        "C:\\inferssd\\build-x64-windows-llvm-release\\bin\\inferssd-server.exe",
+        "C:\\chelaserver\\build-x64-windows-llvm-release\\bin\\chelaserver.exe",
         "-m",
         case["model"],
     ]
@@ -88,7 +88,7 @@ def test_windows_qwen4exp_command_uses_the_model_template_and_settings_envelope(
     assert "--chat-template-file" not in argv and "-fa" not in argv
     # No scope: host.budget_mib reaches the server through its settings file, as given.
     assert expected["scope"] == [] and not any(word.startswith("--ssd-host") for word in argv)
-    settings = expected["settings"]["C:\\inferssd\\runs\\qwen4exp\\settings.ssd"]
+    settings = expected["settings"]["C:\\chelaserver\\runs\\qwen4exp\\settings.ssd"]
     assert "host.budget_mib = 14336" in settings and json.dumps(case["shards"]) in settings
 
 
@@ -97,7 +97,7 @@ def test_windows_passes_cli_settings_and_pins_threads():
     assert argv[argv.index("--ssd-host-budget-mib") + 1] == "14336"
     assert argv[argv.index("-C") + 1] == argv[argv.index("-Cb") + 1] == "0xf"
     template = argv[argv.index("--chat-template-file") + 1]
-    assert template == "C:\\inferssd\\engine\\models\\templates\\deepseek-ai-DeepSeek-V4.1.jinja"
+    assert template == "C:\\chelaserver\\engine\\models\\templates\\deepseek-ai-DeepSeek-V4.1.jinja"
 
 
 def test_linux_qwen4exp_keeps_the_linux_launch():
@@ -120,7 +120,7 @@ def test_platform_options_default_to_this_host(monkeypatch, host, expected):
 
 
 def test_windows_owned_execution_reaches_the_owned_runtime(tmp_path, monkeypatch):
-    from inferssd.engine import command as engine
+    from chelaserver.engine import command as engine
 
     monkeypatch.chdir(tmp_path)
     calls = []

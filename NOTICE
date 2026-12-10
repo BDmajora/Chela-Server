@@ -1,3 +1,11 @@
+Chela Server notices
+====================
+
+Chela Server is a modified version of InferSSD
+(https://github.com/wici-ai/inferssd), renamed throughout; the paths InferSSD's
+notices below call "inferssd" are called "chelaserver" here. Changes to
+InferSSD's files are recorded in this repository's history.
+
 InferSSD notices
 ================
 

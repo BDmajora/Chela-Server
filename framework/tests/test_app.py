@@ -13,10 +13,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from inferssd.app import chat, command, hub
-from inferssd.cli import main
-from inferssd.engine import command as engine_command
-from inferssd.platform.policy import Policy
+from chelaserver.app import chat, command, hub
+from chelaserver.cli import main
+from chelaserver.engine import command as engine_command
+from chelaserver.platform.policy import Policy
 
 
 def test_hub_reference():
@@ -240,9 +240,9 @@ def test_native_hub_plan_rejects_invalid_returned_paths(monkeypatch, role, path,
 
 
 def test_native_hub_selector_on_the_packaged_entry_point():
-    binary = os.environ.get("INFERSSD_TEST_HUB_SERVER")
+    binary = os.environ.get("CHELASERVER_TEST_HUB_SERVER")
     if not binary:
-        pytest.skip("set INFERSSD_TEST_HUB_SERVER to a built InferSSD server")
+        pytest.skip("set CHELASERVER_TEST_HUB_SERVER to a built Chela Server server")
     model = [f"variant/Model-Q8_0-{n:05}-of-00002.gguf" for n in (1, 2)]
     projector = [f"variant/mmproj-Q8_0-{n:05}-of-00002.gguf" for n in (1, 2)]
     files = [model[1], "mmproj-F16.gguf", model[0], projector[1], projector[0], "Model-F16.gguf"]
@@ -328,10 +328,10 @@ def test_native_hub_selector_on_the_packaged_entry_point():
 
 @pytest.fixture
 def ready_app(tmp_path, monkeypatch):
-    monkeypatch.setenv("INFERSSD_HOME", str(tmp_path))
+    monkeypatch.setenv("CHELASERVER_HOME", str(tmp_path))
     resources = tmp_path / "engine.json"
     resources.write_text("{}")
-    monkeypatch.setenv("INFERSSD_RESOURCES", str(resources))
+    monkeypatch.setenv("CHELASERVER_RESOURCES", str(resources))
     binary = tmp_path / "server"
     binary.write_text("#!/bin/sh\nexit 0\n")
     binary.chmod(0o755)
@@ -457,7 +457,7 @@ def test_generic_hf_model_reuses_the_native_owned_launch(ready_app, monkeypatch)
 
 
 def test_missing_engine_fails_before_download(tmp_path, monkeypatch):
-    monkeypatch.setenv("INFERSSD_RESOURCES", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("CHELASERVER_RESOURCES", str(tmp_path / "missing.json"))
     download = Mock()
     monkeypatch.setattr(command, "download", download)
     with pytest.raises(SystemExit):

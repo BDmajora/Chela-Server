@@ -11,13 +11,13 @@ from pathlib import Path
 
 import pytest
 
-from inferssd.machine.identity import NativeHost, drive_info, live_identity
-from inferssd.platform.policy import lock_held
+from chelaserver.machine.identity import NativeHost, drive_info, live_identity
+from chelaserver.platform.policy import lock_held
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
 
 if sys.platform == "win32":
-    from inferssd.platform.windows import lease, process, system, win32
+    from chelaserver.platform.windows import lease, process, system, win32
 
 
 def test_profile_reads_this_host():

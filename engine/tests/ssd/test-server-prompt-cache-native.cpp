@@ -5,7 +5,7 @@
 #include "llama-context.h" // Private fixture only: discard cached graph before fault injection.
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
-#include "inferssd/prompt-cache.h"
+#include "chelaserver/prompt-cache.h"
 #include <algorithm>
 #include <cerrno>
 #include <cmath>

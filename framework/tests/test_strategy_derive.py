@@ -24,11 +24,11 @@ from test_strategy_inputs import (
     muse_like,
 )
 
-from inferssd.configuration.settings import parse, render, schema
-from inferssd.launch.typed import threadpools
-from inferssd.launch.types import Threads
-from inferssd.machine.characteristics import dumps, load
-from inferssd.strategy.derive import (
+from chelaserver.configuration.settings import parse, render, schema
+from chelaserver.launch.typed import threadpools
+from chelaserver.launch.types import Threads
+from chelaserver.machine.characteristics import dumps, load
+from chelaserver.strategy.derive import (
     COST_MAX,
     SERVER_ARGS,
     cpu_line,
@@ -42,8 +42,8 @@ from inferssd.strategy.derive import (
     offered,
     prefill_threads,
 )
-from inferssd.strategy.estimate import dense_decode_estimate
-from inferssd.strategy.inputs import GPUState, RuntimeFacts
+from chelaserver.strategy.estimate import dense_decode_estimate
+from chelaserver.strategy.inputs import GPUState, RuntimeFacts
 
 MACHINES = Path(__file__).parent / "fixtures" / "machine"
 X86 = "linux-x86-rtx5090.json"  # 61 uniform vCPUs, RTX 5090, virtual disk
@@ -553,7 +553,7 @@ def test_unmeasured_format_falls_back(models, tmp_path):
 def test_model_drive_without_a_measurement(models):
     c = machine(X86)
     gpu = GPUState(X86_GPU, 30 << 30, 0)
-    for key, expected in ((None, "not known"), ("linux:nvme:other:" + "cd" * 32, "run inferssd")):
+    for key, expected in ((None, "not known"), ("linux:nvme:other:" + "cd" * 32, "run chela-server")):
         s = derive(c, models["dsv"], runtime(range(61), [gpu]), "linux", model_drive_key=key)
         assert "drive_gbps" not in costs(s)
         assert any(expected in note for note in s.notes)
@@ -712,7 +712,7 @@ def test_gpu_states_that_leave_the_vram_budget_alone(models):
     }
     notes = {
         "unreadable": "could not be read",
-        "unprofiled": "run inferssd profile again",
+        "unprofiled": "run chela-server profile again",
         "two": "2 CUDA GPUs are usable",
         "busy": "runs 2 compute process(es)",
     }

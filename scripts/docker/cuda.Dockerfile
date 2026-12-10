@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# InferSSD for Linux with NVIDIA GPUs, on x86-64 or arm64: the engine and its probes, built for the
+# Chela Server for Linux with NVIDIA GPUs, on x86-64 or arm64: the engine and its probes, built for the
 # GPU architectures CUDA 12.9 compiles and for a CPU baseline rather than the build machine's CPU,
 # and the framework on the image's Python. How to run it: docs/docker.md.
 #
-#   docker build -f scripts/docker/cuda.Dockerfile -t inferssd:cuda .
+#   docker build -f scripts/docker/cuda.Dockerfile -t chelaserver:cuda .
 #
 # The engine's build number is the branch's commit count, so the context is a clone with its
 # history (not --depth).
@@ -23,7 +23,7 @@ ARG CUDA_ARCHITECTURES=
 # package's.
 ARG ARM_ARCH=armv9-a+i8mm+bf16
 # The release tag the image is built for, which the engine descriptor checks against its version.
-ARG INFERSSD_RELEASE_TAG=
+ARG CHELASERVER_RELEASE_TAG=
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -45,11 +45,11 @@ RUN set -eu; \
     cmake --preset linux-cuda -G Ninja -B /build -DGGML_NATIVE=OFF $gpu $cpu \
         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_OPENSSL=OFF -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
         '-DCMAKE_INSTALL_RPATH=$ORIGIN' -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/tmp/driver; \
-    cmake --build /build --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-memprobe
+    cmake --build /build --target chelaserver chelaserver-cpuprobe chelaserver-ssdprobe chelaserver-memprobe
 
-# /opt/inferssd: the engine, its descriptor and the framework (scripts/docker/package.sh). The
+# /opt/chelaserver: the engine, its descriptor and the framework (scripts/docker/package.sh). The
 # descriptor's check runs the server once, on the driver stub.
-RUN LD_LIBRARY_PATH=/tmp/driver sh scripts/docker/package.sh /build /opt/inferssd
+RUN LD_LIBRARY_PATH=/tmp/driver sh scripts/docker/package.sh /build /opt/chelaserver
 
 FROM ${CUDA_IMAGE}:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION}
 
@@ -59,19 +59,19 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 iproute2 tini ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=build /opt/inferssd /opt/inferssd
+COPY --from=build /opt/chelaserver /opt/chelaserver
 
 # One volume keeps what launches keep: downloaded models and the download cache, the machine
 # profile, runs and prompt caches. The profile is measured on the first launch and reused after it.
 # Nothing is written to the home directory, so the container may run as any user.
-ENV INFERSSD_HOME=/var/lib/inferssd \
-    XDG_STATE_HOME=/var/lib/inferssd/state \
-    XDG_CACHE_HOME=/var/lib/inferssd/cache \
-    HF_HOME=/var/lib/inferssd/huggingface \
-    INFERSSD_RESOURCES=/opt/inferssd/engine-resources.json \
-    PATH=/opt/inferssd/venv/bin:$PATH
-VOLUME /var/lib/inferssd
+ENV CHELASERVER_HOME=/var/lib/chelaserver \
+    XDG_STATE_HOME=/var/lib/chelaserver/state \
+    XDG_CACHE_HOME=/var/lib/chelaserver/cache \
+    HF_HOME=/var/lib/chelaserver/huggingface \
+    CHELASERVER_RESOURCES=/opt/chelaserver/engine-resources.json \
+    PATH=/opt/chelaserver/venv/bin:$PATH
+VOLUME /var/lib/chelaserver
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/bin/tini", "--", "inferssd"]
+ENTRYPOINT ["/usr/bin/tini", "--", "chela-server"]
 CMD ["--help"]

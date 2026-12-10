@@ -53,18 +53,18 @@ int main(int argc, char ** argv) {
     }
     using namespace ssd::settings;
     assert(registry().size() == 14);
-    assert(parse("inferssd-settings 1\nmodel.engram_prefetch=1\nmodel.hc_fused=0\n", "model.ssd"));
-    assert(!parse("inferssd-settings 1\nmodel.hc_fused=2\n", "model-invalid.ssd"));
+    assert(parse("chelaserver-settings 1\nmodel.engram_prefetch=1\nmodel.hc_fused=0\n", "model.ssd"));
+    assert(!parse("chelaserver-settings 1\nmodel.hc_fused=2\n", "model-invalid.ssd"));
     auto base = parse("", "");
     assert(base);
     assert(*base.value.integer("prefetch.depth") == 64);
     assert(base.value.integer("expert.source") == nullptr);
     assert(base.value.paths("kv.spill_directory") && base.value.paths("kv.spill_directory")->empty());
-    auto spill = parse("inferssd-settings 1\nkv.spill_directory=[\"C:/Local KV\"]\n", "spill.ssd", {}, "windows");
+    auto spill = parse("chelaserver-settings 1\nkv.spill_directory=[\"C:/Local KV\"]\n", "spill.ssd", {}, "windows");
     assert(spill && *spill.value.paths("kv.spill_directory") == std::vector<std::string>{"C:/Local KV"});
     assert(base.value.find("unknown") == nullptr);
     const std::string text =
-        "inferssd-settings 1\n"
+        "chelaserver-settings 1\n"
         "prefetch.depth = 4 # source=derived; input=measured CPUs\n"
         "cpu.io_cpus = 2-4\n"
         "expert.source = [\"/path # 1\",\"/unicode-\\ud83d\\udc08\"] # preserved\n"
@@ -75,8 +75,8 @@ int main(int argc, char ** argv) {
     });
     assert(parsed);
     assert(parsed.value.costs() && parsed.value.costs()->at("dram_gbps") == 84.5);
-    assert(parse("inferssd-settings 1\nplace.costs = dram_gbps=0\n", "dram-zero.ssd"));
-    assert(parse("inferssd-settings 1\nplace.costs = dram_gbps=1000000\n", "dram-max.ssd"));
+    assert(parse("chelaserver-settings 1\nplace.costs = dram_gbps=0\n", "dram-zero.ssd"));
+    assert(parse("chelaserver-settings 1\nplace.costs = dram_gbps=1000000\n", "dram-max.ssd"));
     assert(*parsed.value.integer("prefetch.depth") == 4);
     assert(*parsed.value.cpus("cpu.io_cpus") == std::vector<uint32_t>({ 2, 3, 4 }));
     assert(parsed.value.sources()->at(0) == "/path # 1");
@@ -94,31 +94,31 @@ int main(int argc, char ** argv) {
            "place.costs = dram_gbps=inf", "place.costs = dram_gbps=1000001",
            "place.costs = unknown=1", "place.costs = cpu_fixed_us=1,cpu_fixed_us=2", "vram.budget = \"123\"",
            "expert.source = [1]", "host.expert_cache_mib = 0", "prefetch.depth = 65" }) {
-        const auto rejected = parse("inferssd-settings 1\n" + bad + "\n", "bad.ssd");
+        const auto rejected = parse("chelaserver-settings 1\n" + bad + "\n", "bad.ssd");
         if (rejected || rejected.error.find("bad.ssd:2") == std::string::npos) {
             std::cerr << bad << ": " << rejected.error << '\n';
         }
         assert(!rejected && rejected.code == ssd::status::invalid &&
                rejected.error.find("bad.ssd:2") != std::string::npos);
     }
-    assert(!parse("inferssd-settings 1\nprefetch.depth=2\nprefetch.depth=4\n", "duplicate.ssd"));
+    assert(!parse("chelaserver-settings 1\nprefetch.depth=2\nprefetch.depth=4\n", "duplicate.ssd"));
     assert(!parse("", "empty.ssd"));
-    assert(!parse("inferssd-settings 2\n", "version.ssd"));
-    assert(parse("inferssd-settings 1\nprefetch.depth=8\n", "mac.ssd", {}, "darwin"));
-    assert(!parse("inferssd-settings 1\nhost.expert_cache_mib=12288\n", "mac.ssd", {}, "darwin"));
-    assert(parse("inferssd-settings 1\nvram.budget=0\n", "mac.ssd", {}, "darwin"));
+    assert(!parse("chelaserver-settings 2\n", "version.ssd"));
+    assert(parse("chelaserver-settings 1\nprefetch.depth=8\n", "mac.ssd", {}, "darwin"));
+    assert(!parse("chelaserver-settings 1\nhost.expert_cache_mib=12288\n", "mac.ssd", {}, "darwin"));
+    assert(parse("chelaserver-settings 1\nvram.budget=0\n", "mac.ssd", {}, "darwin"));
     // The executor's keys apply on every platform. The CUDA tier's keys too: the engine refuses them where it runs
     // without the tier, whatever the platform.
-    assert(parse("inferssd-settings 1\ncpu.io_cpus=3\ncpu.decode_participants=2\nprefetch.depth=4\n"
+    assert(parse("chelaserver-settings 1\ncpu.io_cpus=3\ncpu.decode_participants=2\nprefetch.depth=4\n"
                  "place.costs=cpu_fixed_us=204\nhost.headroom_mib=1024\nhost.budget_mib=8192\n"
                  "model.hc_fused=0\n", "win.ssd", {}, "windows"));
-    assert(parse("inferssd-settings 1\ncpu.io_cpus=0-2\ncpu.decode_participants=1\nhost.budget_mib=8192\n", "mac.ssd", {},
+    assert(parse("chelaserver-settings 1\ncpu.io_cpus=0-2\ncpu.decode_participants=1\nhost.budget_mib=8192\n", "mac.ssd", {},
                  "darwin"));
     for (const std::string platform : { "linux", "darwin", "windows" }) {
-        assert(parse("inferssd-settings 1\nvram.max_slots=1\nvram.reserve_mib=64\n", "tier.ssd",
+        assert(parse("chelaserver-settings 1\nvram.max_slots=1\nvram.reserve_mib=64\n", "tier.ssd",
                      {}, platform));
     }
-    assert(!parse("inferssd-settings 1\nhost.budget_mib=1\n", "linux.ssd"));
+    assert(!parse("chelaserver-settings 1\nhost.budget_mib=1\n", "linux.ssd"));
     assert(!parse("", "", {}, "freebsd"));
     {
         const auto scopes = ssd::json::parse(schema_json().value).value.object.at("properties").object;
@@ -139,7 +139,7 @@ int main(int argc, char ** argv) {
         assert(dram_schema.at("minimum").text == "0");
         assert(dram_schema.at("maximum").text == "1000000");
     }
-    assert(reject_retired_environment({ "TASKRC", "TASKDATA", "INFERSSD_DEBUG" }));
+    assert(reject_retired_environment({ "TASKRC", "TASKDATA", "CHELASERVER_DEBUG" }));
     assert(!reject_retired_environment({ "TASK123_PROBE" }));
     assert(!reject_retired_environment({ "GGML_KIMI_CPU_SINK" }));
     std::vector<override_value> cli;

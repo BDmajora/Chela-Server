@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "inferssd/adaptive-prefill.h"
+#include "chelaserver/adaptive-prefill.h"
 #include "server-chat.h"
 #include "server-context.h"
 #include "server-http.h"
@@ -765,7 +765,7 @@ int main(int argc, char ** argv) {
         constexpr int width = 32;
         constexpr int vocab_size = 64;
         const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-        const fs::path work = fs::temp_directory_path() / ("inferssd-adaptive-abort-" + stamp);
+        const fs::path work = fs::temp_directory_path() / ("chelaserver-adaptive-abort-" + stamp);
         fs::create_directories(work);
         struct cleanup_dir {
             fs::path dir;
@@ -1135,7 +1135,7 @@ int main(int argc, char ** argv) {
     {
         namespace fs = std::filesystem;
         const auto pid_tag = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-        const fs::path work = fs::temp_directory_path() / ("inferssd-mmproj-text-prefix-" + pid_tag);
+        const fs::path work = fs::temp_directory_path() / ("chelaserver-mmproj-text-prefix-" + pid_tag);
         const fs::path pfx_dir = work / "prefix-cache";
         fs::create_directories(pfx_dir);
         struct cleanup_guard {

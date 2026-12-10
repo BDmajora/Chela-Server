@@ -483,7 +483,7 @@ static size_t count_read_only(const server_prompt_cache & cache) {
 }
 
 static void test_prefix_dir_takes_only_this_models_files() {
-    const auto dir = fresh_dir("inferssd-test-prefix-dir-models");
+    const auto dir = fresh_dir("chelaserver-test-prefix-dir-models");
     // a file of another build's prompt cache for this model, one for another model, one whose model's fingerprint
     // only starts the same
     const std::string digest(64, 'a');
@@ -522,7 +522,7 @@ static void test_prefix_dir_takes_only_this_models_files() {
 }
 
 static void test_writable_adapter_fingerprint() {
-    const auto dir = fresh_dir("inferssd-test-writable-adapter-cache");
+    const auto dir = fresh_dir("chelaserver-test-writable-adapter-cache");
     const std::string current = "prefix-cache 1|this model|unknown|adapter-cache=1";
     write_prompt_file((dir / "legacy.prompt").string(), "prefix-cache 1|this model|unknown", { 1, 2, 3 }, 64);
     write_prompt_file((dir / "base.prompt").string(), current, { 1, 2, 3 }, 64);
@@ -544,7 +544,7 @@ static void test_writable_adapter_fingerprint() {
 }
 
 static void test_prefix_cache_outlives_the_cache_limits_and_newer_states() {
-    const auto dir = fresh_dir("inferssd-test-prefix-dir-limits");
+    const auto dir = fresh_dir("chelaserver-test-prefix-dir-limits");
     write_prompt_file((dir / "p.prompt").string(), "fp|build|adapter-cache=1", { 1, 2, 3, 4, 5, 6 }, 64);
 
     // a cache of 1 MiB in memory, with the prefix cache and two states of its own of 0.75 MiB each
@@ -572,7 +572,7 @@ static void test_prefix_cache_outlives_the_cache_limits_and_newer_states() {
 }
 
 static void test_prefix_dir_is_read_again_when_it_changes() {
-    const auto dir = fresh_dir("inferssd-test-prefix-dir-changes");
+    const auto dir = fresh_dir("chelaserver-test-prefix-dir-changes");
     const auto original = dir / "p.prompt";
     const auto neighbor = dir / "q.prompt";
     server_prompt_cache cache(1, 0);
@@ -627,7 +627,7 @@ static void test_prefix_dir_is_read_again_when_it_changes() {
 }
 
 static void test_rejected_prefix_versions() {
-    const auto dir = fresh_dir("inferssd-test-prefix-dir-rejected");
+    const auto dir = fresh_dir("chelaserver-test-prefix-dir-rejected");
     const auto prefix = dir / "prefix.prompt";
     const auto neighbor = dir / "neighbor.prompt";
     write_prompt_file(prefix.string(), "fp|old", { 1, 2, 3 }, 16);
@@ -671,7 +671,7 @@ static void write_gguf(const std::string & path, const char * value) {
 }
 
 static void test_model_identity_ignores_path_and_time() {
-    const auto dir = fresh_dir("inferssd-test-model-identity");
+    const auto dir = fresh_dir("chelaserver-test-model-identity");
     const std::string a = (dir / "model.gguf").string();
     write_gguf(a, "one");
     const std::string id = server_model_files_identity({ a });
@@ -721,7 +721,7 @@ static void test_state_bytes_reuse_freed_blocks() {
 // The kept checkpoint goes into a file the cache saved, as a checkpoint more in its place, the rest as it was; a
 // file that changed since its save stays as it is.
 static void test_kept_checkpoint_added_to_a_saved_file() {
-    const auto dir = fresh_dir("inferssd-test-kept-checkpoint");
+    const auto dir = fresh_dir("chelaserver-test-kept-checkpoint");
     const std::string fp = "prefix-cache 1|this model|unknown|adapter-cache=1";
     const std::string file = (dir / "x.prompt").string();
     const std::vector<llama_token> tokens = { 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -786,7 +786,7 @@ static void test_kept_checkpoint_added_to_a_saved_file() {
 // An upgrade is of the file the cache saved: a file that replaced it by a rename, with the same fingerprint, tokens,
 // checkpoints and state size but other bytes, gets no checkpoint and keeps its own bytes.
 static void test_kept_checkpoint_skips_a_replaced_file() {
-    const auto dir = fresh_dir("inferssd-test-kept-checkpoint-replaced");
+    const auto dir = fresh_dir("chelaserver-test-kept-checkpoint-replaced");
     const std::string fp = "prefix-cache 1|this model|unknown|adapter-cache=1";
     const std::string file = (dir / "a.prompt").string();
     const std::vector<llama_token> tokens = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
@@ -827,7 +827,7 @@ static void test_kept_checkpoint_skips_a_replaced_file() {
 // A directory is one cache's while it has it: another cache, of this process or another server, cannot open it, so
 // each file of it changes only through its cache; once the cache is gone the directory opens again.
 static void test_cache_dir_has_one_owner() {
-    const auto dir = fresh_dir("inferssd-test-cache-dir-owner");
+    const auto dir = fresh_dir("chelaserver-test-cache-dir-owner");
     const std::string fp = "prefix-cache 1|this model|unknown|adapter-cache=1";
     write_prompt_file_cp((dir / "a.prompt").string(), fp, { 1, 2, 3 }, {}, 16, 0x11);
     {
@@ -865,7 +865,7 @@ static void test_cache_dir_has_one_owner() {
 // The handles the cache reads its files through (ssd::platform::open_stream) let the file be removed while they are
 // open, also on Windows, so an eviction removes a file the kept-checkpoint writer is copying.
 static void test_open_file_can_be_removed() {
-    const auto dir = fresh_dir("inferssd-test-open-file-removed");
+    const auto dir = fresh_dir("chelaserver-test-open-file-removed");
     const std::string file = (dir / "a.prompt").string();
     write_prompt_file_cp(file, "prefix-cache 1|this model|unknown", { 1, 2 }, {}, 16, 0x11);
     std::FILE * f = ssd::platform::open_stream(file.c_str());
@@ -897,7 +897,7 @@ static void test_kept_checkpoint_keeps_the_shorter_entry() {
 // files under a 7 MiB limit, the older goes when the newer gets 3 MiB more, with no request after it; the state the
 // writer held goes with its work.
 static void test_kept_checkpoint_counts_against_the_limit() {
-    const auto dir = fresh_dir("inferssd-test-kept-checkpoint-limit");
+    const auto dir = fresh_dir("chelaserver-test-kept-checkpoint-limit");
     const std::string fp = "prefix-cache 1|this model|unknown|adapter-cache=1";
     const std::string older = (dir / "a.prompt").string(), newer = (dir / "b.prompt").string();
     const uint64_t mib = 1024*1024;
@@ -1002,7 +1002,7 @@ static void test_settings_identity() {
 }
 
 static void test_prefix_dir_mtp_compatibility() {
-    const auto dir = fresh_dir("inferssd-test-prefix-dir-mtp");
+    const auto dir = fresh_dir("chelaserver-test-prefix-dir-mtp");
     const std::string base = "prefix-cache 1|100:aaaaaaaaaaaaaaaa|qwen4exp 35B Q4_K";
     const std::string mtp_a = base + "|mtp=200:bbbbbbbbbbbbbbbb";
     const std::string mtp_b = base + "|mtp=300:cccccccccccccccc";
@@ -1049,7 +1049,7 @@ static void test_prefix_dir_mtp_compatibility() {
 
     // Writable prompt cache stays strict on the exact MTP head (while allowing compatible engine builds).
     {
-        const auto wdir = fresh_dir("inferssd-test-writable-mtp");
+        const auto wdir = fresh_dir("chelaserver-test-writable-mtp");
         write_prompt_file((wdir / "mtp_a.prompt").string(), mtp_a + "|build 1|adapter-cache=1",
                           { 1, 2, 3 }, 64);
         server_prompt_cache cache(4, 0);
@@ -1072,7 +1072,7 @@ static void test_writable_cross_build_fingerprint() {
 
     // Portable writable caches reuse across engine builds when model, settings, MTP and provenance match.
     {
-        const auto dir = fresh_dir("inferssd-test-writable-cross-build");
+        const auto dir = fresh_dir("chelaserver-test-writable-cross-build");
         write_prompt_file((dir / "base_old.prompt").string(), base + "|" + build_old + "|adapter-cache=1",
                           { 1, 2, 3 }, 64);
         write_prompt_file((dir / "lora_old.prompt").string(),
@@ -1120,7 +1120,7 @@ static void test_writable_cross_build_fingerprint() {
 
     // Matching exact |mtp=<id> also reuses across builds, while a different MTP head or non-MTP file is rejected.
     {
-        const auto dir = fresh_dir("inferssd-test-writable-cross-build-mtp");
+        const auto dir = fresh_dir("chelaserver-test-writable-cross-build-mtp");
         write_prompt_file((dir / "mtp_a_old.prompt").string(), mtp_a + "|" + build_old + "|adapter-cache=1",
                           { 1, 2, 3 }, 64);
         write_prompt_file((dir / "mtp_b_old.prompt").string(), mtp_b + "|" + build_old + "|adapter-cache=1",
@@ -1138,7 +1138,7 @@ static void test_writable_cross_build_fingerprint() {
 
     // Non-portable (non-GGUF fallback) fingerprints continue to require an exact match.
     {
-        const auto dir = fresh_dir("inferssd-test-writable-nonportable-build");
+        const auto dir = fresh_dir("chelaserver-test-writable-nonportable-build");
         write_prompt_file((dir / "fallback.prompt").string(),
                           build_old + "|/model.bin|1234|5678|desc|adapter-cache=1", { 1, 2, 3 }, 64);
         {
@@ -1271,7 +1271,7 @@ static void test_async_disk_write_prefill_pause() {
     //    stay paused until balanced, extra end_prefill_pause() does not underflow, and multi-chunk
     //    (> 4 MiB) payloads flush byte-exact on resume.
     {
-        const auto dir = fresh_dir("inferssd-test-prefill-pause-basic");
+        const auto dir = fresh_dir("chelaserver-test-prefill-pause-basic");
         const size_t large_size = (size_t(5) << 20) + 123;
         std::string expected_file;
         {
@@ -1339,7 +1339,7 @@ static void test_async_disk_write_prefill_pause() {
     // 2) flush_pending_writes() overrides active pause without deadlocking, and pause remains
     //    in effect for subsequent async saves afterwards.
     {
-        const auto dir = fresh_dir("inferssd-test-prefill-pause-flush");
+        const auto dir = fresh_dir("chelaserver-test-prefill-pause-flush");
         server_prompt_cache cache(4, 0);
         cache.use_dir(dir.string(), fp);
         cache.begin_prefill_pause();
@@ -1371,7 +1371,7 @@ static void test_async_disk_write_prefill_pause() {
 
     // 3) Destroying server_prompt_cache while paused drains pending writes without deadlocking.
     {
-        const auto dir = fresh_dir("inferssd-test-prefill-pause-dtor");
+        const auto dir = fresh_dir("chelaserver-test-prefill-pause-dtor");
         {
             server_prompt_cache cache(4, 0);
             cache.use_dir(dir.string(), fp);
@@ -1394,7 +1394,7 @@ static void test_async_disk_write_prefill_pause() {
     // 4) Abandoning/evicting a queued job while paused frees it immediately without flushing
     //    surviving paused jobs or leaving stray files.
     {
-        const auto dir = fresh_dir("inferssd-test-prefill-pause-abandon");
+        const auto dir = fresh_dir("chelaserver-test-prefill-pause-abandon");
         server_prompt_cache cache(4, 0);
         cache.use_dir(dir.string(), fp);
         cache.begin_prefill_pause();
@@ -1449,7 +1449,7 @@ static void test_async_disk_write_prefill_pause() {
     // 5) Safety-cap bypass: both pending RAM byte cap and pending job-count cap drain oldest
     //    jobs while paused until back under limits, then resume pausing.
     {
-        const auto dir = fresh_dir("inferssd-test-prefill-pause-caps");
+        const auto dir = fresh_dir("chelaserver-test-prefill-pause-caps");
         server_prompt_cache cache(4, 0);
         cache.use_dir(dir.string(), fp);
         cache.begin_prefill_pause();

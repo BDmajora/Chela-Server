@@ -12,15 +12,15 @@ from typing import Any, Optional
 import pytest
 from test_machine_identity import FakeHost
 
-from inferssd.app import command
-from inferssd.configuration.settings import host_platform
-from inferssd.launch.resources import BUILDS, cache_directory, data_directory
-from inferssd.machine.identity import UnsupportedPlatform, drive_info, live_identity
-from inferssd.machine.profile import pinned_sets, probe_threads, windows_topology
-from inferssd.platform.policy import Policy
-from inferssd.platform.windows import process as windows_process
-from inferssd.platform.windows import resources as windows_resources
-from inferssd.platform.windows import system, win32
+from chelaserver.app import command
+from chelaserver.configuration.settings import host_platform
+from chelaserver.launch.resources import BUILDS, cache_directory, data_directory
+from chelaserver.machine.identity import UnsupportedPlatform, drive_info, live_identity
+from chelaserver.machine.profile import pinned_sets, probe_threads, windows_topology
+from chelaserver.platform.policy import Policy
+from chelaserver.platform.windows import process as windows_process
+from chelaserver.platform.windows import resources as windows_resources
+from chelaserver.platform.windows import system, win32
 
 GUID = "12345678-aaaa-bbbb-cccc-1234567890ab"
 CURRENT = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
@@ -734,20 +734,20 @@ def test_physical_memory_comes_from_win32_on_windows(monkeypatch):
 
 def test_cache_directory_follows_the_platform(tmp_path):
     linux = cache_directory({"XDG_CACHE_HOME": "/c"}, tmp_path, "linux")
-    assert linux == type(tmp_path)("/c/inferssd")
-    assert cache_directory({}, tmp_path, "linux") == tmp_path / ".cache/inferssd"
-    assert cache_directory({}, tmp_path, "darwin") == tmp_path / "Library/Caches/inferssd"
-    assert cache_directory({}, tmp_path, "windows") == tmp_path / "AppData/Local/inferssd"
+    assert linux == type(tmp_path)("/c/chelaserver")
+    assert cache_directory({}, tmp_path, "linux") == tmp_path / ".cache/chelaserver"
+    assert cache_directory({}, tmp_path, "darwin") == tmp_path / "Library/Caches/chelaserver"
+    assert cache_directory({}, tmp_path, "windows") == tmp_path / "AppData/Local/chelaserver"
     assert str(cache_directory({"LOCALAPPDATA": "C:\\L"}, tmp_path, "windows")).startswith("C:")
 
 
 def test_data_directory_follows_the_platform(tmp_path):
-    assert data_directory({"LOCALAPPDATA": "C:\\L"}, tmp_path, "windows").name == "inferssd"
+    assert data_directory({"LOCALAPPDATA": "C:\\L"}, tmp_path, "windows").name == "chelaserver"
     assert str(data_directory({"LOCALAPPDATA": "C:\\L"}, tmp_path, "windows")).startswith("C:")
-    assert data_directory({}, tmp_path, "windows") == tmp_path / "AppData/Local/inferssd"
-    assert data_directory({}, tmp_path, "linux") == tmp_path / ".local/share/inferssd"
-    assert data_directory({}, tmp_path, "darwin") == tmp_path / ".local/share/inferssd"
-    assert str(data_directory({"INFERSSD_HOME": "/x"}, tmp_path, "windows")) == str(
+    assert data_directory({}, tmp_path, "windows") == tmp_path / "AppData/Local/chelaserver"
+    assert data_directory({}, tmp_path, "linux") == tmp_path / ".local/share/chelaserver"
+    assert data_directory({}, tmp_path, "darwin") == tmp_path / ".local/share/chelaserver"
+    assert str(data_directory({"CHELASERVER_HOME": "/x"}, tmp_path, "windows")) == str(
         type(tmp_path)("/x")
     )
 

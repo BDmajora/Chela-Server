@@ -1,41 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
-# Usage: irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | iex
+# Usage: irm https://raw.githubusercontent.com/BDmajora/Chela-Server/main/scripts/install.ps1 | iex
 # Install the precompiled Windows package without developer tools. A source build is an
 # explicit developer option; either path keeps the working installation until checks pass.
 
 # The release workflow replaces this with the tag it publishes.
 $DefaultRef = 'main'
-$VulkanPackages = 'https://appapi.wici.ai/versioning/inferssd/config/latest-windows-vulkan.json'
-$CudaPackages = 'https://appapi.wici.ai/versioning/inferssd/config/latest-windows-cuda.json'
+# Lists of prebuilt packages. Chela Server publishes none, so the installer builds from source
+# unless CHELASERVER_PACKAGES names a list.
+$VulkanPackages = ''
+$CudaPackages = ''
 
-function Install-InferSSD {
+function Install-ChelaServer {
     param([string[]] $Arguments = @())
     $ErrorActionPreference = 'Stop'
 
     if ($Arguments -contains '--help') {
         @'
-Install InferSSD for Windows x64 (Windows 10 or later).
+Install Chela Server for Windows x64 (Windows 10 or later).
 The default installation downloads a precompiled engine and its own Python runtime.
 No Git, Python, compiler, Visual Studio or Vulkan SDK is needed. With an NVIDIA GPU
 whose driver is new enough it installs the CUDA package; otherwise the Vulkan package,
 which uses other GPUs through their drivers and also runs on the CPU.
 
 Environment:
-  INFERSSD_HOME         Installation and model root (default: %LOCALAPPDATA%\inferssd)
-  INFERSSD_BIN_DIR      Command directory (default: %LOCALAPPDATA%\inferssd\bin)
-  INFERSSD_PACKAGES     Prebuilt package list (default: the CUDA or Vulkan list, by GPU)
-  INFERSSD_FROM_SOURCE  Build from source instead (any value, developer tools required)
-  INFERSSD_REF          Explicit branch/tag to build from source
-  INFERSSD_REPO         Git repository for an explicit source build
-  INFERSSD_JOBS         Source-build parallelism (default: 4)
-  INFERSSD_VCVARS       Source build's vcvars64.bat, if not discovered
+  CHELASERVER_HOME         Installation and model root (default: %LOCALAPPDATA%\chelaserver)
+  CHELASERVER_BIN_DIR      Command directory (default: %LOCALAPPDATA%\chelaserver\bin)
+  CHELASERVER_PACKAGES     Prebuilt package list (default: the CUDA or Vulkan list, by GPU)
+  CHELASERVER_FROM_SOURCE  Build from source instead (any value, developer tools required)
+  CHELASERVER_REF          Explicit branch/tag to build from source
+  CHELASERVER_REPO         Git repository for an explicit source build
+  CHELASERVER_JOBS         Source-build parallelism (default: 4)
+  CHELASERVER_VCVARS       Source build's vcvars64.bat, if not discovered
 
 No administrator rights are used. Models, settings and previous releases are preserved.
 '@ | Write-Output
         return
     }
-    if ($Arguments.Count) { throw 'inferssd: unknown argument; use --help.' }
-    if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'inferssd: Windows x64 is required.' }
+    if ($Arguments.Count) { throw 'chelaserver: unknown argument; use --help.' }
+    if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'chelaserver: Windows x64 is required.' }
 
     # cmd reads a batch file in the console's code page, the OEM one unless a user changed it.
     function Write-Batch([string] $Path, [string[]] $Lines) {
@@ -43,10 +45,10 @@ No administrator rights are used. Models, settings and previous releases are pre
         [IO.File]::WriteAllLines($Path, $Lines, $oem)
     }
 
-    $installHome = if ($env:INFERSSD_HOME) { $env:INFERSSD_HOME } else { Join-Path $env:LOCALAPPDATA 'inferssd' }
-    $binDir = if ($env:INFERSSD_BIN_DIR) { $env:INFERSSD_BIN_DIR } else { Join-Path $env:LOCALAPPDATA 'inferssd\bin' }
-    if (-not [IO.Path]::IsPathRooted($installHome)) { throw 'inferssd: INFERSSD_HOME must be an absolute path.' }
-    if (-not [IO.Path]::IsPathRooted($binDir)) { throw 'inferssd: INFERSSD_BIN_DIR must be an absolute path.' }
+    $installHome = if ($env:CHELASERVER_HOME) { $env:CHELASERVER_HOME } else { Join-Path $env:LOCALAPPDATA 'chelaserver' }
+    $binDir = if ($env:CHELASERVER_BIN_DIR) { $env:CHELASERVER_BIN_DIR } else { Join-Path $env:LOCALAPPDATA 'chelaserver\bin' }
+    if (-not [IO.Path]::IsPathRooted($installHome)) { throw 'chelaserver: CHELASERVER_HOME must be an absolute path.' }
+    if (-not [IO.Path]::IsPathRooted($binDir)) { throw 'chelaserver: CHELASERVER_BIN_DIR must be an absolute path.' }
     $installHome = [IO.Path]::GetFullPath($installHome).TrimEnd('\', '/')
     $binDir = [IO.Path]::GetFullPath($binDir).TrimEnd('\', '/')
     if ($installHome -match '^[a-zA-Z]:$') { $installHome += '\' }
@@ -57,11 +59,11 @@ No administrator rights are used. Models, settings and previous releases are pre
         $absolute = [IO.Path]::GetFullPath($Path)
         if ([IO.Path]::GetDirectoryName($absolute) -ne $releases -or
             [IO.Path]::GetFileName($absolute) -notmatch '^(package|source)\.[a-zA-Z0-9]+$') {
-            throw 'inferssd: refusing to clean a path outside the release staging directory.'
+            throw 'chelaserver: refusing to clean a path outside the release staging directory.'
         }
         if (Test-Path -LiteralPath $absolute) {
             if ((Get-Item -LiteralPath $absolute -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw 'inferssd: refusing to recursively clean a reparse point.'
+                throw 'chelaserver: refusing to recursively clean a reparse point.'
             }
             Remove-Item -LiteralPath $absolute -Recurse -Force
         }
@@ -71,7 +73,7 @@ No administrator rights are used. Models, settings and previous releases are pre
         if (Test-Path -LiteralPath $Path) {
             if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path)) -ne $installHome -or
                 -not ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw 'inferssd: the installation pointer is not a junction.'
+                throw 'chelaserver: the installation pointer is not a junction.'
             }
             # Non-recursive deletion removes the junction, never the release it names.
             [IO.Directory]::Delete($Path)
@@ -84,21 +86,21 @@ No administrator rights are used. Models, settings and previous releases are pre
         $current = Join-Path $installHome 'current'
         $pending = Join-Path $installHome ('.current-' + $id)
         $previous = Join-Path $installHome ('.previous-' + $id)
-        $wrapper = Join-Path $binDir 'inferssd.cmd'
-        $pendingCommand = Join-Path $binDir ('.inferssd-' + $id + '.cmd')
+        $wrapper = Join-Path $binDir 'chela-server.cmd'
+        $pendingCommand = Join-Path $binDir ('.chelaserver-' + $id + '.cmd')
         $previousCommand = Join-Path $binDir ('.previous-' + $id + '.cmd')
         $moved = $false; $published = $false; $commandPublished = $false; $finished = $false
         Write-Batch $pendingCommand @(
             '@echo off',
-            "if not defined INFERSSD_HOME set `"INFERSSD_HOME=$installHome`"",
-            "if not defined INFERSSD_RESOURCES set `"INFERSSD_RESOURCES=$Resources`"",
+            "if not defined CHELASERVER_HOME set `"CHELASERVER_HOME=$installHome`"",
+            "if not defined CHELASERVER_RESOURCES set `"CHELASERVER_RESOURCES=$Resources`"",
             "`"$Command`" %*"
         )
         New-Item -ItemType Junction -Path $pending -Value $Package | Out-Null
         try {
             if (Test-Path -LiteralPath $current) {
                 if (-not ((Get-Item -LiteralPath $current -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    throw 'inferssd: current is not an installation junction; it was left unchanged.'
+                    throw 'chelaserver: current is not an installation junction; it was left unchanged.'
                 }
                 [IO.Directory]::Move($current, $previous)
                 $moved = $true
@@ -132,9 +134,9 @@ No administrator rights are used. Models, settings and previous releases are pre
     function Download-File([string] $Address, [string] $Destination) {
         $uri = [Uri]$Address
         if (-not $uri.IsAbsoluteUri -or $uri.UserInfo -or $uri.Fragment -or
-            ($uri.Scheme -ne 'https' -and -not ($uri.IsFile -and $env:INFERSSD_PACKAGES) -and
+            ($uri.Scheme -ne 'https' -and -not ($uri.IsFile -and $env:CHELASERVER_PACKAGES) -and
              -not ($uri.Scheme -eq 'http' -and $uri.Host -in @('127.0.0.1', 'localhost', '[::1]')))) {
-            throw 'inferssd: package URLs require HTTPS (or a local test package list).'
+            throw 'chelaserver: package URLs require HTTPS (or a local test package list).'
         }
         if ($uri.IsFile) { Copy-Item -LiteralPath $uri.LocalPath -Destination $Destination; return }
         # A package is hundreds of MB, and a slow or proxied link can stall or drop part way: each retry
@@ -186,7 +188,7 @@ No administrator rights are used. Models, settings and previous releases are pre
     }
 
     # The NVIDIA driver version of this machine's NVIDIA GPU, or $null. PCI vendor 10DE is the CUDA
-    # row of the backend table the launch reads (inferssd.machine.identity.PCI_BACKENDS).
+    # row of the backend table the launch reads (chelaserver.machine.identity.PCI_BACKENDS).
     function Get-NvidiaDriver {
         foreach ($adapter in @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)) {
             if ([string]$adapter.PNPDeviceID -match '^PCI\\VEN_10DE&' -and
@@ -228,14 +230,14 @@ No administrator rights are used. Models, settings and previous releases are pre
     # A package list, checked before anything reads it.
     function Get-PackageList([string] $Address, [string] $Destination) {
         try { Download-File $Address $Destination }
-        catch { throw "inferssd: cannot download the Windows package list. No source build was started. $($_.Exception.Message)" }
+        catch { throw "chelaserver: cannot download the Windows package list. No source build was started. $($_.Exception.Message)" }
         $package = Get-Content -LiteralPath $Destination -Raw | ConvertFrom-Json
         $backend = [string]$package.backend
         $suffix = @{ vulkan = 'windows-x64-vulkan'; cuda = 'windows-x64-cuda' }[$backend]
-        if ($package.schema -ne 'inferssd-package 1' -or $package.platform -ne 'windows-x64' -or -not $suffix) {
-            throw 'inferssd: unsupported Windows package list.'
+        if ($package.schema -ne 'chelaserver-package 1' -or $package.platform -ne 'windows-x64' -or -not $suffix) {
+            throw 'chelaserver: unsupported Windows package list.'
         }
-        if ($package.name -notmatch ('^inferssd-[a-zA-Z0-9.-]+-' + $suffix + '$') -or
+        if ($package.name -notmatch ('^chelaserver-[a-zA-Z0-9.-]+-' + $suffix + '$') -or
             $package.file -ne ($package.name + '.zip') -or $package.sha256 -notmatch '^[a-fA-F0-9]{64}$' -or
             ($package.size -isnot [int] -and $package.size -isnot [long]) -or [long]$package.size -lt 1 -or
             ($package.build -isnot [int] -and $package.build -isnot [long]) -or [long]$package.build -lt 1 -or
@@ -245,7 +247,7 @@ No administrator rights are used. Models, settings and previous releases are pre
                 [string]$package.minimum_nvidia_driver_native -notmatch '^[0-9]+\.[0-9]+$') -or
             ($null -ne $package.native_compute_capabilities -and
                 @($package.native_compute_capabilities | Where-Object { [string]$_ -notmatch '^[0-9]+\.[0-9]+$' }).Count)) {
-            throw 'inferssd: invalid Windows package metadata.'
+            throw 'chelaserver: invalid Windows package metadata.'
         }
         return $package
     }
@@ -255,7 +257,7 @@ No administrator rights are used. Models, settings and previous releases are pre
     # or 0xC0000135.
     function Assert-Ran([string] $Failure) {
         if ($LASTEXITCODE -in @(-1073741511, -1073741515)) {
-            throw ("inferssd: Windows $([Environment]::OSVersion.Version.ToString(3)) lacks a system function " +
+            throw ("chelaserver: Windows $([Environment]::OSVersion.Version.ToString(3)) lacks a system function " +
                 'or library this package needs.')
         }
         if ($LASTEXITCODE) { throw $Failure }
@@ -270,15 +272,15 @@ No administrator rights are used. Models, settings and previous releases are pre
         $complete = $false
         try {
             $listing = Join-Path $release 'latest.json'
-            if ($env:INFERSSD_PACKAGES) {
-                $package = Get-PackageList $env:INFERSSD_PACKAGES $listing
+            if ($env:CHELASERVER_PACKAGES) {
+                $package = Get-PackageList $env:CHELASERVER_PACKAGES $listing
             } else {
                 # An NVIDIA GPU runs the CUDA package once its driver runs the package's code for it.
                 $driver = Get-NvidiaDriver
                 $package = if ($driver) { Get-PackageList $CudaPackages $listing }
                 $required = if ($package) { Get-RequiredNvidiaDriver $package }
                 if ($package -and $driver -lt $required) {
-                    Write-Output ("inferssd: the CUDA package needs NVIDIA driver $required or later here " +
+                    Write-Output ("chelaserver: the CUDA package needs NVIDIA driver $required or later here " +
                         "and this machine has $driver; installing the Vulkan package. Update the driver and run " +
                         'this installer again to use CUDA.')
                     $package = $null
@@ -288,7 +290,7 @@ No administrator rights are used. Models, settings and previous releases are pre
             # No Windows build is refused by its number: the packaged programs run below, and one Windows
             # cannot start fails the installation with the reason (Assert-Ran).
             $backend = [string]$package.backend
-            Write-Output "Downloading InferSSD $($package.version), $backend ($([math]::Ceiling($package.size / 1000000)) MB)."
+            Write-Output "Downloading Chela Server $($package.version), $backend ($([math]::Ceiling($package.size / 1000000)) MB)."
             $archive = Join-Path $release 'package.zip'
             Download-File $package.url $archive
             $hash = [Security.Cryptography.SHA256]::Create()
@@ -297,7 +299,7 @@ No administrator rights are used. Models, settings and previous releases are pre
             finally { $hash.Dispose(); $stream.Dispose() }
             if ((Get-Item -LiteralPath $archive).Length -ne [long]$package.size -or
                 $digest -ne $package.sha256) {
-                throw 'inferssd: the package download does not match its size and checksum.'
+                throw 'chelaserver: the package download does not match its size and checksum.'
             }
             $zip = [IO.Compression.ZipFile]::OpenRead($archive)
             try {
@@ -306,19 +308,19 @@ No administrator rights are used. Models, settings and previous releases are pre
                     $link = (($entry.ExternalAttributes -shr 16) -band 61440) -eq 40960
                     if ($relative.Contains(':') -or $link -or
                         -not $relative.StartsWith($package.name + '\', [StringComparison]::Ordinal)) {
-                        throw 'inferssd: unsafe path in the Windows package.'
+                        throw 'chelaserver: unsafe path in the Windows package.'
                     }
                     $relative = $relative.Substring($package.name.Length + 1)
                     if (!$relative -and !$entry.Length) { return $null }
                     # The archive's validated single top folder is not duplicated on disk.
                     $target = [IO.Path]::GetFullPath((Join-Path $release $relative))
                     if (!$target.StartsWith($release + '\', [StringComparison]::OrdinalIgnoreCase)) {
-                        throw 'inferssd: unsafe path in the Windows package.'
+                        throw 'chelaserver: unsafe path in the Windows package.'
                     }
                     return $target
                 }
                 foreach ($entry in $zip.Entries) { [void](Entry-Path $entry) }
-                Write-Output "Unpacking InferSSD $($package.version)."
+                Write-Output "Unpacking Chela Server $($package.version)."
                 foreach ($entry in $zip.Entries) {
                     $target = Entry-Path $entry
                     if (!$target) { continue }
@@ -331,48 +333,48 @@ No administrator rights are used. Models, settings and previous releases are pre
                 }
             } finally { $zip.Dispose() }
             $root = $release
-            $command = Join-Path $root 'bin\inferssd.exe'
-            $server = Join-Path $root 'bin\inferssd-server.exe'
+            $command = Join-Path $root 'bin\chela-server.exe'
+            $server = Join-Path $root 'bin\chelaserver.exe'
             $resources = Join-Path $root 'engine-resources.json'
             foreach ($file in @($command, $server, $resources, (Join-Path $root 'python\python.exe'))) {
-                if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'inferssd: the package is incomplete.' }
+                if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'chelaserver: the package is incomplete.' }
             }
-            $oldResources = $env:INFERSSD_RESOURCES
+            $oldResources = $env:CHELASERVER_RESOURCES
             # Windows reports a program it cannot start in a dialog that waits for a click, unless the error
             # mode, which the programs started here inherit, says not to (SEM_FAILCRITICALERRORS).
             $errorMode = $null
             try {
-                if (-not ('InferSSD.ErrorMode' -as [type])) {
-                    Add-Type -Namespace InferSSD -Name ErrorMode -MemberDefinition (
+                if (-not ('Chela Server.ErrorMode' -as [type])) {
+                    Add-Type -Namespace Chela Server -Name ErrorMode -MemberDefinition (
                         '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);')
                 }
-                $errorMode = [InferSSD.ErrorMode]::SetErrorMode(1)
-                [void][InferSSD.ErrorMode]::SetErrorMode($errorMode -bor 1)
+                $errorMode = [Chela Server.ErrorMode]::SetErrorMode(1)
+                [void][Chela Server.ErrorMode]::SetErrorMode($errorMode -bor 1)
             } catch { $errorMode = $null } # where PowerShell cannot compile it, the dialog shows
             try {
-                $env:INFERSSD_RESOURCES = $resources
+                $env:CHELASERVER_RESOURCES = $resources
                 $version = & $command --version --json
-                Assert-Ran 'inferssd: the packaged command does not run.'
+                Assert-Ran 'chelaserver: the packaged command does not run.'
                 $version = $version | ConvertFrom-Json
                 if ($version.build -ne $package.build -or $version.revision -ne $package.revision) {
-                    throw 'inferssd: the command version differs from its package list.'
+                    throw 'chelaserver: the command version differs from its package list.'
                 }
                 & $command cli --help | Out-Null
-                Assert-Ran 'inferssd: the packaged chat command does not run.'
+                Assert-Ran 'chelaserver: the packaged chat command does not run.'
                 & $command serve --help | Out-Null
-                Assert-Ran 'inferssd: the packaged server command does not run.'
+                Assert-Ran 'chelaserver: the packaged server command does not run.'
                 & $server --ssd-schema | Out-Null
-                Assert-Ran 'inferssd: the native engine or its runtime libraries do not run.'
+                Assert-Ran 'chelaserver: the native engine or its runtime libraries do not run.'
             } finally {
-                if ($null -ne $errorMode) { [void][InferSSD.ErrorMode]::SetErrorMode($errorMode) }
-                if ($null -eq $oldResources) { Remove-Item Env:INFERSSD_RESOURCES -ErrorAction SilentlyContinue }
-                else { $env:INFERSSD_RESOURCES = $oldResources }
+                if ($null -ne $errorMode) { [void][Chela Server.ErrorMode]::SetErrorMode($errorMode) }
+                if ($null -eq $oldResources) { Remove-Item Env:CHELASERVER_RESOURCES -ErrorAction SilentlyContinue }
+                else { $env:CHELASERVER_RESOURCES = $oldResources }
             }
             Remove-Item -LiteralPath $archive, $listing -Force
             # The verified package remains available even if publishing the pointer fails.
             $complete = $true
             Publish-Release $root $command $resources
-            Write-Output "Installed: $binDir\inferssd.cmd"
+            Write-Output "Installed: $binDir\chela-server.cmd"
             if (($env:PATH -split ';') -notcontains $binDir) {
                 Write-Output 'Add this directory to your terminal PATH:'
                 Write-Output "  `$env:PATH = '$binDir;' + `$env:PATH"
@@ -382,14 +384,14 @@ No administrator rights are used. Models, settings and previous releases are pre
         }
     }
 
-    if (-not $env:INFERSSD_FROM_SOURCE -and -not $env:INFERSSD_REF) {
+    if (-not $env:CHELASERVER_FROM_SOURCE -and -not $env:CHELASERVER_REF -and ($env:CHELASERVER_PACKAGES -or $CudaPackages)) {
         Install-Package
         return
     }
 
     function Require([string] $Name) {
         if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) {
-            throw "inferssd: install $Name first. See docs/quickstart.md."
+            throw "chelaserver: install $Name first. See docs/quickstart.md."
         }
     }
     Require git
@@ -403,7 +405,7 @@ No administrator rights are used. Models, settings and previous releases are pre
             if ($LASTEXITCODE -eq 0) { $python = $candidate; break }
         }
     }
-    if (-not $python) { throw 'inferssd: Python >=3.9 is required.' }
+    if (-not $python) { throw 'chelaserver: Python >=3.9 is required.' }
 
     $llvm = $null
     if (Get-Command clang -ErrorAction SilentlyContinue) {
@@ -411,10 +413,10 @@ No administrator rights are used. Models, settings and previous releases are pre
     } elseif (Test-Path "$env:ProgramFiles\LLVM\bin\clang.exe") {
         $llvm = "$env:ProgramFiles\LLVM\bin"
     } else {
-        throw 'inferssd: install LLVM clang first. See docs/quickstart.md.'
+        throw 'chelaserver: install LLVM clang first. See docs/quickstart.md.'
     }
 
-    $vcvars = $env:INFERSSD_VCVARS
+    $vcvars = $env:CHELASERVER_VCVARS
     if (-not $vcvars) {
         $where = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         if (Test-Path $where) {
@@ -423,13 +425,13 @@ No administrator rights are used. Models, settings and previous releases are pre
         }
     }
     if (-not $vcvars -or -not (Test-Path $vcvars)) {
-        throw 'inferssd: install the Visual Studio C++ build tools, or set INFERSSD_VCVARS to vcvars64.bat.'
+        throw 'chelaserver: install the Visual Studio C++ build tools, or set CHELASERVER_VCVARS to vcvars64.bat.'
     }
 
-    $jobs = if ($env:INFERSSD_JOBS) { $env:INFERSSD_JOBS } else { '4' }
-    if ($jobs -notmatch '^[1-9][0-9]*$') { throw 'inferssd: INFERSSD_JOBS must be a positive integer.' }
-    $ref = if ($env:INFERSSD_REF) { $env:INFERSSD_REF } else { $DefaultRef }
-    $repository = if ($env:INFERSSD_REPO) { $env:INFERSSD_REPO } else { 'https://github.com/wici-ai/inferssd.git' }
+    $jobs = if ($env:CHELASERVER_JOBS) { $env:CHELASERVER_JOBS } else { '4' }
+    if ($jobs -notmatch '^[1-9][0-9]*$') { throw 'chelaserver: CHELASERVER_JOBS must be a positive integer.' }
+    $ref = if ($env:CHELASERVER_REF) { $env:CHELASERVER_REF } else { $DefaultRef }
+    $repository = if ($env:CHELASERVER_REPO) { $env:CHELASERVER_REPO } else { 'https://github.com/BDmajora/Chela-Server.git' }
 
     New-Item -ItemType Directory -Force (Join-Path $installHome 'releases'), $binDir | Out-Null
     $release = Join-Path $installHome ('releases\source.' + [IO.Path]::GetRandomFileName().Split('.')[0])
@@ -439,38 +441,38 @@ No administrator rights are used. Models, settings and previous releases are pre
         $source = Join-Path $release 'source'
         # Keep the history for engine-resources.py's build number, without old file contents.
         & git clone --filter=blob:none --single-branch --branch $ref $repository $source
-        if ($LASTEXITCODE) { throw 'inferssd: git clone failed.' }
+        if ($LASTEXITCODE) { throw 'chelaserver: git clone failed.' }
         $rest = @($python | Select-Object -Skip 1)
         # The GPU backend for this machine's GPUs, by the table the launch reads: CUDA for an NVIDIA
         # GPU, Vulkan for the others.
         $env:PYTHONPATH = Join-Path $source 'framework\src'
-        $backend = & $python[0] @rest -m inferssd.machine.backend
+        $backend = & $python[0] @rest -m chelaserver.machine.backend
         $found = $LASTEXITCODE
         Remove-Item Env:PYTHONPATH
-        if ($found) { throw 'inferssd: reading the GPUs failed.' }
+        if ($found) { throw 'chelaserver: reading the GPUs failed.' }
         $preset = 'windows-llvm'
         $vulkan = ''
-        $targets = 'inferssd-server inferssd-cpuprobe inferssd-ssdprobe'
+        $targets = 'chelaserver chelaserver-cpuprobe chelaserver-ssdprobe'
         if ($backend -eq 'CUDA') {
             if (-not $env:CUDA_PATH -or -not (Test-Path -LiteralPath (Join-Path $env:CUDA_PATH 'bin\nvcc.exe'))) {
-                throw 'inferssd: an NVIDIA GPU was found: install the CUDA toolkit (it sets CUDA_PATH).'
+                throw 'chelaserver: an NVIDIA GPU was found: install the CUDA toolkit (it sets CUDA_PATH).'
             }
             $preset = 'windows-cuda'
-            $targets += ' inferssd-memprobe'
+            $targets += ' chelaserver-memprobe'
         } elseif ($backend -ne 'CPU') {
             if ($env:VULKAN_SDK) { $vulkan = ' -DGGML_VULKAN=ON' }
-            else { Write-Output 'inferssd: a GPU was found; install the Vulkan SDK to use it.' }
+            else { Write-Output 'chelaserver: a GPU was found; install the Vulkan SDK to use it.' }
         }
         $kind = if ($vulkan) { "$preset, Vulkan" } else { $preset }
-        Write-Output "Building InferSSD ($kind). This may take several minutes."
+        Write-Output "Building Chela Server ($kind). This may take several minutes."
         & $python[0] @rest -m venv (Join-Path $release 'venv')
-        if ($LASTEXITCODE) { throw 'inferssd: creating the Python environment failed.' }
+        if ($LASTEXITCODE) { throw 'chelaserver: creating the Python environment failed.' }
         $scripts = Join-Path $release 'venv\Scripts'
         $py = Join-Path $scripts 'python.exe'
         & $py -m pip install --upgrade pip
-        if ($LASTEXITCODE) { throw 'inferssd: updating pip failed.' }
+        if ($LASTEXITCODE) { throw 'chelaserver: updating pip failed.' }
         & $py -m pip install 'cmake>=3.24,<5' ninja "$source\framework[hf]"
-        if ($LASTEXITCODE) { throw 'inferssd: installing the framework failed.' }
+        if ($LASTEXITCODE) { throw 'chelaserver: installing the framework failed.' }
 
         $build = Join-Path $release 'build.bat'
         # A batch file: only cmd can keep vcvars64.bat's environment for the commands after it.
@@ -483,26 +485,26 @@ No administrator rights are used. Models, settings and previous releases are pre
             "cmake --build build-$preset --parallel $jobs --target $targets || exit /b 1"
         )
         & cmd /c $build
-        if ($LASTEXITCODE) { throw 'inferssd: building the engine failed.' }
+        if ($LASTEXITCODE) { throw 'chelaserver: building the engine failed.' }
         $resources = Join-Path $release 'engine-resources.json'
         & $py (Join-Path $source 'scripts\engine-resources.py') --build (Join-Path $source "build-$preset") --output $resources
-        if ($LASTEXITCODE) { throw 'inferssd: describing the engine failed.' }
-        $inferssd = Join-Path $scripts 'inferssd.exe'
-        & $inferssd cli --help | Out-Null
-        if ($LASTEXITCODE) { throw 'inferssd: the installed command does not run.' }
-        & $inferssd serve --help | Out-Null
-        if ($LASTEXITCODE) { throw 'inferssd: the installed command does not run.' }
+        if ($LASTEXITCODE) { throw 'chelaserver: describing the engine failed.' }
+        $chelaserver = Join-Path $scripts 'chela-server.exe'
+        & $chela-server cli --help | Out-Null
+        if ($LASTEXITCODE) { throw 'chelaserver: the installed command does not run.' }
+        & $chela-server serve --help | Out-Null
+        if ($LASTEXITCODE) { throw 'chelaserver: the installed command does not run.' }
         # Everything below may publish a pointer to this fully verified release.
         # Retain it even if publishing the command fails halfway through.
         $complete = $true
 
-        Publish-Release $release $inferssd $resources
+        Publish-Release $release $chelaserver $resources
     } finally {
         if (-not $complete) { Remove-Stage $release }
     }
 
     Write-Output ''
-    Write-Output "Installed: $binDir\inferssd.cmd"
+    Write-Output "Installed: $binDir\chela-server.cmd"
     if (($env:PATH -split ';') -notcontains $binDir) {
         Write-Output 'Add this directory to your PATH (run now, and add it to your user environment):'
         Write-Output "  `$env:PATH = '$binDir;' + `$env:PATH"
@@ -510,11 +512,11 @@ No administrator rights are used. Models, settings and previous releases are pre
     @'
 
 Download and chat (first launch downloads hundreds of GB):
-  inferssd cli -hf unsloth/Qwen3.8-Flash-Next-GGUF
+  chela-server cli -hf unsloth/Qwen3.8-Flash-Next-GGUF
 
 Start the OpenAI-compatible API:
-  inferssd serve -hf unsloth/Qwen3.8-Flash-Next-GGUF
+  chela-server serve -hf unsloth/Qwen3.8-Flash-Next-GGUF
 '@ | Write-Output
 }
 
-Install-InferSSD -Arguments $args
+Install-ChelaServer -Arguments $args

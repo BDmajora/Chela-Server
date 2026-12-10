@@ -1,6 +1,6 @@
 Describe the problem and the resulting behavior. Include a minimal reproduction when useful.
 
-The title becomes the commit subject on `main`; use `area: summary` as described in [CONTRIBUTING.md](https://github.com/wici-ai/inferssd/blob/main/CONTRIBUTING.md).
+The title becomes the commit subject on `main`; use `area: summary` as described in [CONTRIBUTING.md](https://github.com/BDmajora/Chela-Server/blob/main/CONTRIBUTING.md).
 
 Validation:
 
@@ -8,6 +8,6 @@ Validation:
 - [ ] Applicable CPU, CUDA or macOS builds checked.
 - [ ] Performance claims identify exact versions, hardware, model and workload.
 - [ ] Third-party attribution and affected documentation are updated.
-- [ ] I reviewed the change against the checklist in [CONTRIBUTING.md](https://github.com/wici-ai/inferssd/blob/main/CONTRIBUTING.md).
+- [ ] I reviewed the change against the checklist in [CONTRIBUTING.md](https://github.com/BDmajora/Chela-Server/blob/main/CONTRIBUTING.md).
 
 State any remaining validation, compatibility limits or hardware checks needed.

@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "model-files.h"
 #include "preset.h"
 #include "peg-parser.h"
 #include "log.h"
@@ -373,61 +374,12 @@ common_presets common_preset_context::load_from_cache() const {
     return out;
 }
 
-struct local_model {
-    std::string name;
-    std::string path;
-    std::string path_mmproj;
-};
-
 common_presets common_preset_context::load_from_models_dir(const std::string & models_dir) const {
     if (!std::filesystem::exists(models_dir) || !std::filesystem::is_directory(models_dir)) {
         throw std::runtime_error(string_format("error: '%s' does not exist or is not a directory\n", models_dir.c_str()));
     }
 
-    std::vector<local_model> models;
-    auto scan_subdir = [&models](const std::string & subdir_path, const std::string & name) {
-        auto files = fs_list(subdir_path, false);
-        common_file_info model_file;
-        common_file_info first_shard_file;
-        common_file_info mmproj_file;
-        for (const auto & file : files) {
-            if (string_ends_with(file.name, ".gguf")) {
-                if (file.name.find("mmproj") != std::string::npos) {
-                    mmproj_file = file;
-                } else if (file.name.find("-00001-of-") != std::string::npos) {
-                    first_shard_file = file;
-                } else {
-                    model_file = file;
-                }
-            }
-        }
-        // single file model
-        local_model model{
-            /* name        */ name,
-            /* path        */ first_shard_file.path.empty() ? model_file.path : first_shard_file.path,
-            /* path_mmproj */ mmproj_file.path // can be empty
-        };
-        if (!model.path.empty()) {
-            models.push_back(model);
-        }
-    };
-
-    auto files = fs_list(models_dir, true);
-    for (const auto & file : files) {
-        if (file.is_dir) {
-            scan_subdir(file.path, file.name);
-        } else if (string_ends_with(file.name, ".gguf")) {
-            // single file model
-            std::string name = file.name;
-            string_replace_all(name, ".gguf", "");
-            local_model model{
-                /* name        */ name,
-                /* path        */ file.path,
-                /* path_mmproj */ ""
-            };
-            models.push_back(model);
-        }
-    }
+    const std::vector<common_local_model> models = common_models_discover(models_dir);
 
     // convert local models to presets
     common_presets out;
@@ -437,6 +389,16 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
         preset.set_option(*this, "LLAMA_ARG_MODEL", model.path);
         if (!model.path_mmproj.empty()) {
             preset.set_option(*this, "LLAMA_ARG_MMPROJ", model.path_mmproj);
+        }
+        if (!model.shards.empty()) {
+            std::string shards;
+            for (const auto & shard : model.shards) {
+                // a CSV row, as --shard takes it
+                std::string field = shard;
+                string_replace_all(field, "\"", "\"\"");
+                shards += (shards.empty() ? "\"" : ",\"") + field + "\"";
+            }
+            preset.set_option(*this, "LLAMA_ARG_SHARD", shards);
         }
         out[preset.name] = preset;
     }

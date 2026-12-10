@@ -8,20 +8,20 @@ from pathlib import Path
 
 import pytest
 
-from inferssd.app import catalog
-from inferssd.machine.decode_probe import measure_decode_compute
-from inferssd.machine.probes import Completed, ProbeError, Probes
-from inferssd.machine.store import load, save
-from inferssd.strategy.derive import cpu_line, placement
-from inferssd.strategy.estimate import (
+from chelaserver.app import catalog
+from chelaserver.machine.decode_probe import measure_decode_compute
+from chelaserver.machine.probes import Completed, ProbeError, Probes
+from chelaserver.machine.store import load, save
+from chelaserver.strategy.derive import cpu_line, placement
+from chelaserver.strategy.estimate import (
     decode_estimate,
     dense_decode_estimate,
     format_proxies,
     matvec_rate,
     moved_fraction,
 )
-from inferssd.strategy.inputs import GPUState, RuntimeFacts
-from inferssd.strategy.weights import dense_weights
+from chelaserver.strategy.inputs import GPUState, RuntimeFacts
+from chelaserver.strategy.weights import dense_weights
 
 GIB = 1 << 30
 BASE = load(Path(__file__).parent / "fixtures/machine/linux-x86-rtx5090.json")
@@ -139,7 +139,7 @@ def test_gpu_must_be_supported_and_measured(mode):
 
 
 def test_fully_gpu_resident_uses_only_gpu_timings():
-    from inferssd.strategy.routing import cache_slot_bytes
+    from chelaserver.strategy.routing import cache_slot_bytes
 
     c, rt = setup()
     experts = MODEL.facts.experts
@@ -283,7 +283,7 @@ def test_probe_uses_uuid_and_synthetic_input_and_profile_roundtrips(tmp_path):
         assert "--model" not in argv
         assert env["CUDA_VISIBLE_DEVICES"] == rt.gpus[0].uuid
         payload = dict(
-            schema="inferssd-cpuprobe/2",
+            schema="chelaserver-cpuprobe/2",
             backend="CUDA0",
             ggml_features=[],
             dram=[],
@@ -321,7 +321,7 @@ def test_busy_gpu_is_not_profiled():
 
 
 def _util_host(stdout: str, returncode: int = 0, has_smi: bool = True):
-    from inferssd.machine.identity import Command
+    from chelaserver.machine.identity import Command
 
     class UtilHost:
         def which(self, name: str) -> bool:
@@ -343,7 +343,7 @@ def test_windows_wddm_idle_check_uses_gpu_utilization(tmp_path):
 
     def runner(argv, timeout_s, env):
         payload = dict(
-            schema="inferssd-cpuprobe/2",
+            schema="chelaserver-cpuprobe/2",
             backend="CUDA0",
             ggml_features=[],
             dram=[],
@@ -388,7 +388,7 @@ def test_cpu_fallback_assumption_names_specific_reason():
     del no_rows["gpus"][0]["decode_compute"]
     est_missing = decode_estimate(no_rows, MODEL.facts, 2 * GIB, rt, "windows", key)
     assert any(
-        "GPU decode_compute is missing (run 'inferssd profile --estimate-compute')" in note
+        "GPU decode_compute is missing (run 'chela-server profile --estimate-compute')" in note
         for note in est_missing.assumptions
     )
 
@@ -411,7 +411,7 @@ def test_cpu_fallback_assumption_names_specific_reason():
 
 
 def test_cpu_decode_does_not_need_prefill_measurements_and_prices_mixed_types():
-    from inferssd.strategy.estimate import cpu_decode_seconds
+    from chelaserver.strategy.estimate import cpu_decode_seconds
 
     c, _ = setup()
     rows = [synthetic_row("MXFP4", rate=100e9), synthetic_row("Q8_0", rate=50e9)]

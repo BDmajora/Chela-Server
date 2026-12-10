@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only checks of the five Linux settings required by InferSSD profiles."""
+"""Read-only checks of the five Linux settings required by Chela Server profiles."""
 
 import argparse
 import csv
@@ -171,7 +171,7 @@ def main():
     if args.json:
         print(json.dumps({'all_passed': good, 'checks': [asdict(result) for result in results]}, indent=2))
     else:
-        print('InferSSD performance preflight (read-only)')
+        print('Chela Server performance preflight (read-only)')
         for result in results:
             print(f'[{result.status}] {result.name}')
             for detail in result.details:

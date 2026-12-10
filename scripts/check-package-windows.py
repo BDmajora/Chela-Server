@@ -71,10 +71,10 @@ def audit(package: Path) -> dict[str, int]:
 
 
 def owned_runtime(package: Path, directory: Path) -> dict[str, object]:
-    from inferssd.engine.owned import OwnedProcess
-    from inferssd.launch.types import Resolution
-    from inferssd.platform.policy import Policy
-    from inferssd.platform.run_directory import reserve
+    from chelaserver.engine.owned import OwnedProcess
+    from chelaserver.launch.types import Resolution
+    from chelaserver.platform.policy import Policy
+    from chelaserver.platform.run_directory import reserve
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -124,11 +124,11 @@ def main() -> None:
     package = args.package.resolve()
     import hf_xet
     import httpx
-    import inferssd
+    import chelaserver
     import yaml
-    from inferssd.machine.probes import parse as parse_probe
+    from chelaserver.machine.probes import parse as parse_probe
 
-    for module in (inferssd, hf_xet, httpx, yaml):
+    for module in (chelaserver, hf_xet, httpx, yaml):
         if not Path(module.__file__).resolve().is_relative_to(package):
             raise ValueError(f"module escaped package: {module.__name__}")
     resources = json.loads((package / "engine-resources.json").read_text(encoding="utf-8"))
@@ -138,7 +138,7 @@ def main() -> None:
             raise ValueError("nonrelocatable engine resource: " + relative)
     if "CUDA" in resources["capabilities"]["gpu_backends"] and "memory" not in resources["probes"]:
         raise ValueError("a CUDA package must carry the GPU memory probe")
-    command = str(package / "bin/inferssd.exe")
+    command = str(package / "bin/chela-server.exe")
     version = json.loads(subprocess.check_output([command, "--version", "--json"]))
     assert {"gemma4", "qwen4exp"} <= set(version["capabilities"]["model_profiles"])
     subprocess.run([command, "cli", "--help"], check=True, stdout=subprocess.DEVNULL)

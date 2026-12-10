@@ -20,21 +20,21 @@ from test_machine_profile import GIB, Clock, shards
 from test_strategy_inputs import ENGINE_FIXTURE, Q4_K, Q8_0, engine_facts, moe
 from test_windows_platform import REGISTRY, MultiGroupKernel, WindowsHost
 
-from inferssd.app import catalog
-from inferssd.cli import main
-from inferssd.launch.resources import installed_resources
-from inferssd.machine import command
-from inferssd.machine.probes import Completed, ProbeError
-from inferssd.machine.store import exclusive, save
-from inferssd.platform.windows.system import Volume, Win32
-from inferssd.strategy.inputs import RuntimeFacts, facts_from_engine
-from inferssd.strategy.kernels import INPUT_BLOCK, VEC_DOT_TYPE, WEIGHT_BLOCK
-from inferssd.strategy.routing import cache_slot_bytes
-from inferssd.strategy.weights import dense_weights
+from chelaserver.app import catalog
+from chelaserver.cli import main
+from chelaserver.launch.resources import installed_resources
+from chelaserver.machine import command
+from chelaserver.machine.probes import Completed, ProbeError
+from chelaserver.machine.store import exclusive, save
+from chelaserver.platform.windows.system import Volume, Win32
+from chelaserver.strategy.inputs import RuntimeFacts, facts_from_engine
+from chelaserver.strategy.kernels import INPUT_BLOCK, VEC_DOT_TYPE, WEIGHT_BLOCK
+from chelaserver.strategy.routing import cache_slot_bytes
+from chelaserver.strategy.weights import dense_weights
 
 
 def parse(argv):
-    parser = argparse.ArgumentParser(prog="inferssd")
+    parser = argparse.ArgumentParser(prog="chelaserver")
     command.add_command(parser.add_subparsers(dest="command"))
     return parser.parse_args(["profile", *argv])
 
@@ -47,7 +47,7 @@ def machine(tmp_path):
     host = FakeHost(root, commands=commands, devices={os.path.realpath(models): (259, 2)})
     build = tmp_path / "build"
     (build / "bin").mkdir(parents=True)
-    for name in ("inferssd-ssdprobe", "inferssd-cpuprobe", "inferssd-memprobe"):
+    for name in ("chelaserver-ssdprobe", "chelaserver-cpuprobe", "chelaserver-memprobe"):
         (build / "bin" / name).write_text("")
     return host, files, build
 
@@ -76,16 +76,16 @@ def resource_descriptor(tmp_path, build):
     descriptor.write_text(
         json.dumps(
             {
-                "schema": "inferssd-engine 1",
-                "binary": str(build / "bin/inferssd-server"),
-                "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
+                "schema": "chelaserver-engine 1",
+                "binary": str(build / "bin/chelaserver"),
+                "capabilities": {"settings": "chelaserver-settings 1", "telemetry": 1},
                 "templates": {"muse": str(build / "chat.jinja")},
                 "probes": {
                     name: str(build / "bin" / executable)
                     for name, executable in (
-                        ("cpu", "inferssd-cpuprobe"),
-                        ("memory", "inferssd-memprobe"),
-                        ("ssd", "inferssd-ssdprobe"),
+                        ("cpu", "chelaserver-cpuprobe"),
+                        ("memory", "chelaserver-memprobe"),
+                        ("ssd", "chelaserver-ssdprobe"),
                     )
                 },
             }
@@ -103,14 +103,14 @@ def test_profile_uses_the_installed_wrappers_resources(tmp_path):
         host,
         runner,
         tmp_path,
-        environ={"INFERSSD_RESOURCES": str(descriptor)},
+        environ={"CHELASERVER_RESOURCES": str(descriptor)},
     )
     assert code == 0
     assert {argv[0] for argv, _ in runner.calls} == {
         str(build / "bin" / name)
-        for name in ("inferssd-cpuprobe", "inferssd-memprobe", "inferssd-ssdprobe")
+        for name in ("chelaserver-cpuprobe", "chelaserver-memprobe", "chelaserver-ssdprobe")
     }
-    saved = json.loads((tmp_path / "state/inferssd/machine.json").read_text())
+    saved = json.loads((tmp_path / "state/chelaserver/machine.json").read_text())
     assert all(section["status"] == "ok" for section in saved["sections"].values())
 
 
@@ -124,16 +124,16 @@ def test_explicit_probe_location_overrides_installed_resources(tmp_path, option)
         host,
         runner,
         tmp_path,
-        environ={"INFERSSD_RESOURCES": str(tmp_path / "missing.json")},
+        environ={"CHELASERVER_RESOURCES": str(tmp_path / "missing.json")},
     )
     assert code == 0 and runner.calls
     assert all(argv[0].startswith(str(build / "bin")) for argv, _ in runner.calls)
 
 
-@pytest.mark.parametrize("environ", [{}, {"INFERSSD_RESOURCES": ""}])
+@pytest.mark.parametrize("environ", [{}, {"CHELASERVER_RESOURCES": ""}])
 def test_profile_uses_the_current_release_without_the_variable(tmp_path, environ):
     host, _, build = machine(tmp_path)
-    current = tmp_path / "home/.local/share/inferssd/current"
+    current = tmp_path / "home/.local/share/chelaserver/current"
     current.mkdir(parents=True)
     resource_descriptor(tmp_path, build).replace(current / "engine-resources.json")
     runner = FakeRunner(replies())
@@ -142,7 +142,7 @@ def test_profile_uses_the_current_release_without_the_variable(tmp_path, environ
     assert all(argv[0].startswith(str(build / "bin")) for argv, _ in runner.calls)
 
 
-@pytest.mark.parametrize("environ", [{}, {"INFERSSD_RESOURCES": ""}])
+@pytest.mark.parametrize("environ", [{}, {"CHELASERVER_RESOURCES": ""}])
 def test_profile_does_not_look_for_probes_on_path(tmp_path, monkeypatch, environ):
     host, _, build = machine(tmp_path)
     for probe in (build / "bin").iterdir():
@@ -152,16 +152,16 @@ def test_profile_does_not_look_for_probes_on_path(tmp_path, monkeypatch, environ
     with pytest.raises(ValueError, match="engine not installed"):
         execute([], host, runner, tmp_path, environ=environ)
     assert not runner.calls
-    assert not (tmp_path / "state/inferssd/machine.json").exists()
+    assert not (tmp_path / "state/chelaserver/machine.json").exists()
 
 
 def test_installed_resources_prefer_the_variable_over_the_current_release(tmp_path):
-    data = "AppData/Local/inferssd" if sys.platform == "win32" else ".local/share/inferssd"
+    data = "AppData/Local/chelaserver" if sys.platform == "win32" else ".local/share/chelaserver"
     current = tmp_path / data / "current/engine-resources.json"
     assert installed_resources({}, tmp_path) == current
-    assert installed_resources({"INFERSSD_RESOURCES": ""}, tmp_path) == current
-    assert installed_resources({"INFERSSD_RESOURCES": "/a.json"}, tmp_path) == Path("/a.json")
-    assert installed_resources({"INFERSSD_HOME": "/data"}, tmp_path) == Path(
+    assert installed_resources({"CHELASERVER_RESOURCES": ""}, tmp_path) == current
+    assert installed_resources({"CHELASERVER_RESOURCES": "/a.json"}, tmp_path) == Path("/a.json")
+    assert installed_resources({"CHELASERVER_HOME": "/data"}, tmp_path) == Path(
         "/data/current/engine-resources.json"
     )
 
@@ -170,7 +170,7 @@ def test_show_ignores_installed_resources_and_does_not_measure(tmp_path):
     host, _, build = machine(tmp_path)
     code, expected, _ = execute(["--build", str(build)], host, FakeRunner(replies()), tmp_path)
     assert code == 0
-    saved = tmp_path / "state/inferssd/machine.json"
+    saved = tmp_path / "state/chelaserver/machine.json"
     before = saved.read_bytes()
     runner = FakeRunner({})
     code, shown, _ = execute(
@@ -178,7 +178,7 @@ def test_show_ignores_installed_resources_and_does_not_measure(tmp_path):
         host,
         runner,
         tmp_path,
-        environ={"INFERSSD_RESOURCES": str(tmp_path / "missing.json")},
+        environ={"CHELASERVER_RESOURCES": str(tmp_path / "missing.json")},
     )
     assert code == 0 and shown == expected and not runner.calls
     assert saved.read_bytes() == before
@@ -193,10 +193,10 @@ def test_missing_installed_descriptor_is_not_silently_ignored(tmp_path):
             host,
             runner,
             tmp_path,
-            environ={"INFERSSD_RESOURCES": str(tmp_path / "missing.json")},
+            environ={"CHELASERVER_RESOURCES": str(tmp_path / "missing.json")},
         )
     assert not runner.calls
-    assert not (tmp_path / "state/inferssd/machine.json").exists()
+    assert not (tmp_path / "state/chelaserver/machine.json").exists()
 
 
 def test_profile_is_listed(capsys):
@@ -218,9 +218,9 @@ def test_profile_saves_to_the_state_directory_and_summarizes(tmp_path):
     code, out, progress = execute(
         ["--model", files[0], "--build", str(build)], host, runner, tmp_path
     )
-    saved = tmp_path / "state/inferssd/machine.json"
+    saved = tmp_path / "state/chelaserver/machine.json"
     assert code == 0 and saved.exists()
-    assert runner.calls[0][0][0] == str(build / "bin/inferssd-cpuprobe")
+    assert runner.calls[0][0][0] == str(build / "bin/chelaserver-cpuprobe")
     assert out[0].startswith(f"machine profile {saved} (written ")
     assert out[1] == (
         "identity: linux x86_64, Example CPU 9000, 4 logical CPUs, 31.2 GiB RAM, "
@@ -272,20 +272,20 @@ def test_failed_sections_set_the_exit_status(tmp_path):
     )
     assert code == 1 and output.exists()
     assert out[-2:] == ["2 section(s) partial: cpu, memory", "2 section(s) failed: compute, gpus"]
-    assert any("inferssd-cpuprobe not found" in line for line in out)
+    assert any("chelaserver-cpuprobe not found" in line for line in out)
 
 
 def test_unreadable_saved_profile_is_replaced(tmp_path):
     host, _, build = machine(tmp_path)
     output = tmp_path / "machine.json"
-    output.write_text(json.dumps({"schema": "inferssd-machine/0"}))
+    output.write_text(json.dumps({"schema": "chelaserver-machine/0"}))
     code, _, progress = execute(
         ["--output", str(output), "--build", str(build)], host, FakeRunner(replies()), tmp_path
     )
     assert code == 0 and any(
         line.startswith("ignoring the unreadable saved profile") for line in progress
     )
-    assert json.loads(output.read_text())["schema"] == "inferssd-machine/1"
+    assert json.loads(output.read_text())["schema"] == "chelaserver-machine/1"
 
 
 def test_memory_gib_sets_the_memory_the_estimates_plan_with(tmp_path):
@@ -346,7 +346,7 @@ def test_memory_gib_stays_within_the_cgroup_limit(tmp_path):
 
 def test_show_measures_nothing(tmp_path):
     host, files, _ = machine(tmp_path)
-    with pytest.raises(ValueError, match="no machine profile at .*; run inferssd profile first"):
+    with pytest.raises(ValueError, match="no machine profile at .*; run chela-server profile first"):
         execute(["--show"], host, FakeRunner({}), tmp_path)
     with pytest.raises(ValueError, match="--show measures nothing"):
         execute(["--show", "--reprofile"], host, FakeRunner({}), tmp_path)
@@ -363,7 +363,7 @@ def test_json_prints_one_object_with_the_machine_and_the_estimates(tmp_path):
     (line,) = out
     value = json.loads(line)
     assert code == 0 and progress[0] == "reading machine identity"
-    assert value["profile"] == str(tmp_path / "state/inferssd/machine.json")
+    assert value["profile"] == str(tmp_path / "state/chelaserver/machine.json")
     assert value["machine"] == {
         "platform": "linux",
         "cpu": "Example CPU 9000",
@@ -389,7 +389,7 @@ def test_json_prints_one_object_with_the_machine_and_the_estimates(tmp_path):
         host,
         FakeRunner({}),
         tmp_path,
-        environ={"INFERSSD_RESOURCES": str(descriptor)},
+        environ={"CHELASERVER_RESOURCES": str(descriptor)},
     )
     value = json.loads(out[0])
     assert value["machine"]["models_drive"] is None and {
@@ -433,17 +433,17 @@ def test_desktop_profile_and_saved_report_on_two_windows_processor_groups(
     host = WindowsHost(tmp_path, windows)
     host.devices[str(models)] = (0, 1)
     monkeypatch.setattr(command, "NativeHost", lambda: host)
-    monkeypatch.setattr("inferssd.strategy.inputs.NativeHost", lambda: host)
-    monkeypatch.setattr("inferssd.machine.profile.TEST_FILE_BYTES", 4096)
+    monkeypatch.setattr("chelaserver.strategy.inputs.NativeHost", lambda: host)
+    monkeypatch.setattr("chelaserver.machine.profile.TEST_FILE_BYTES", 4096)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     descriptor = resource_descriptor(tmp_path, tmp_path / "build")
-    monkeypatch.setenv("INFERSSD_RESOURCES", str(descriptor))
+    monkeypatch.setenv("CHELASERVER_RESOURCES", str(descriptor))
     simulated = replies()
     probe_maxima = []
 
     def run_probe(argv, *_):
         name = Path(argv[0]).name
-        if name == "inferssd-cpuprobe":
+        if name == "chelaserver-cpuprobe":
             counts = argv[argv.index("--threads") + 1]
             probe_maxima.append(max(map(int, counts.split(","))))
         return simulated[name]
@@ -478,9 +478,9 @@ def test_cli_estimates_an_unlisted_split_gguf_and_can_replay_its_exported_facts(
     )
     raw["files"] = files
     raw["tensors"][-1]["file"] = 1
-    runner = FakeRunner(replies(**{"inferssd-server": Completed(0, json.dumps(raw))}))
+    runner = FakeRunner(replies(**{"chelaserver": Completed(0, json.dumps(raw))}))
     monkeypatch.setattr(
-        "inferssd.cli.run_profile",
+        "chelaserver.cli.run_profile",
         partial(
             command.run,
             host=host,
@@ -494,7 +494,7 @@ def test_cli_estimates_an_unlisted_split_gguf_and_can_replay_its_exported_facts(
     assert main([*args, *target]) == 0
     report = json.loads(capsys.readouterr().out)
     assert runner.calls[0][0] == [
-        str(build / "bin/inferssd-server"),
+        str(build / "bin/chelaserver"),
         "--ssd-model-facts",
         files[0],
         "--shard",
@@ -764,6 +764,8 @@ def test_expert_input_types_follow_the_cpu_type_traits():
             quantizers.add(name)
         if re.search(r"\.vec_dot\s*=", block) and input_type:
             found[name] = input_type.group(1)
+    # TurboQuant types hold the KV cache and dense weights, never routed experts.
+    found = {name: to for name, to in found.items() if not re.match(r"TURBO|TQ\d_1S", name)}
     assert found == VEC_DOT_TYPE
     macros = dict(
         re.findall(r"^#define (QK\w*)\s+(\d+)\b", (ggml / "ggml-common.h").read_text(), re.M)
@@ -866,8 +868,8 @@ def test_show_estimates_use_the_selected_engine_and_work_offline(
         if entry in ("gguf", "facts")
         else []
     )
-    environ = {"INFERSSD_RESOURCES": str(descriptor)} if entry == "installed" else {}
-    runner = FakeRunner({"inferssd-server": Completed(0, json.dumps(raw))})
+    environ = {"CHELASERVER_RESOURCES": str(descriptor)} if entry == "installed" else {}
+    runner = FakeRunner({"chelaserver": Completed(0, json.dumps(raw))})
     code, out, _ = execute(
         ["--show", "--output", str(saved), "--json", *selection, *target],
         host,
@@ -897,7 +899,7 @@ def test_show_catalog_uses_the_selected_engine_when_available(tmp_path, selectio
         data["capabilities"]["gpu_backends"] = []
         descriptor.write_text(json.dumps(data))
         if selection == "installed":
-            environ["INFERSSD_RESOURCES"] = str(descriptor)
+            environ["CHELASERVER_RESOURCES"] = str(descriptor)
         else:
             args += ["--resources", str(descriptor)]
     runner = FakeRunner({})
@@ -913,7 +915,7 @@ def test_show_catalog_uses_the_selected_engine_when_available(tmp_path, selectio
 
 def test_cli_rejects_missing_gguf_and_invalid_shard_combinations(tmp_path, monkeypatch, capsys):
     _, _, build = machine(tmp_path)
-    runner = FakeRunner({"inferssd-server": Completed(1, "", "error: file does not exist")})
+    runner = FakeRunner({"chelaserver": Completed(1, "", "error: file does not exist")})
     monkeypatch.setattr(command, "run_process", runner)
     with pytest.raises(SystemExit) as error:
         main(["profile", "--estimate-gguf", "missing.gguf", "--build", str(build)])
@@ -935,13 +937,13 @@ def test_cli_entry_uses_installer_environment(tmp_path, monkeypatch):
     runner = FakeRunner(replies())
     monkeypatch.setattr(command, "NativeHost", lambda: host)
     monkeypatch.setattr(command, "run_process", runner)
-    monkeypatch.setenv("INFERSSD_RESOURCES", str(descriptor))
+    monkeypatch.setenv("CHELASERVER_RESOURCES", str(descriptor))
     output = tmp_path / "machine.json"
     assert main(["profile", "--model", files[0], "--output", str(output)]) == 0
     assert all(
         section["status"] == "ok" for section in json.loads(output.read_text())["sections"].values()
     )
-    assert runner.calls[0][0][0] == str(build / "bin/inferssd-cpuprobe")
+    assert runner.calls[0][0][0] == str(build / "bin/chelaserver-cpuprobe")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="flock")
@@ -960,7 +962,7 @@ def test_a_running_profile_holds_the_lock(tmp_path, monkeypatch, capsys):
             main(["profile", "--build", str(build), "--output", str(output)])
     finally:
         os.close(holder)
-    assert error.value.code == 2 and "another inferssd profile holds" in capsys.readouterr().err
+    assert error.value.code == 2 and "another chela-server profile holds" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -973,8 +975,8 @@ def test_a_running_profile_holds_the_lock(tmp_path, monkeypatch, capsys):
 )
 def test_show_rejects_unavailable_profile_or_options_before_engine(tmp_path, extra, message):
     host, files, build = machine(tmp_path)
-    (build / "bin/inferssd-server").write_text("")
-    runner = FakeRunner({"inferssd-server": Completed(1, "", "unexpected engine call")})
+    (build / "bin/chelaserver").write_text("")
+    runner = FakeRunner({"chelaserver": Completed(1, "", "unexpected engine call")})
     with pytest.raises(ValueError, match=message):
         execute(
             ["--show", "--estimate-gguf", files[0], "--build", str(build), *extra],
@@ -1005,5 +1007,5 @@ def test_estimate_compute_failure_keeps_refreshed_base_profile(tmp_path):
             runtime=RUNTIME,
         )
     saved = json.loads(output.read_text())
-    assert saved["schema"] == "inferssd-machine/1"
+    assert saved["schema"] == "chelaserver-machine/1"
     assert all(section["status"] == "ok" for section in saved["sections"].values())

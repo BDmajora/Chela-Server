@@ -23,11 +23,11 @@ def test_publish_verified_package_to_its_platform_list(
     spec = importlib.util.spec_from_file_location("publisher", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    name = "inferssd-261109.401-" + suffix
+    name = "chelaserver-261109.401-" + suffix
     archive = tmp_path / (name + extension)
     archive.write_bytes(b"verified package")
     package = {
-        "schema": "inferssd-package 1",
+        "schema": "chelaserver-package 1",
         "platform": platform,
         "name": name,
         "file": archive.name,
@@ -69,7 +69,7 @@ def test_publish_verified_package_to_its_platform_list(
         {"tag": None},
         {"tag": "261109.402"},
         {"version": "0.1.5", "tag": "v0.1.5"},
-        {"name": "inferssd-261109.401.aaaaaaa-macos-arm64"},
+        {"name": "chelaserver-261109.401.aaaaaaa-macos-arm64"},
     ],
 )
 def test_only_a_release_package_named_by_its_version_is_published(tmp_path, monkeypatch, change):
@@ -77,11 +77,11 @@ def test_only_a_release_package_named_by_its_version_is_published(tmp_path, monk
     spec = importlib.util.spec_from_file_location("publisher", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    name = "inferssd-261109.401-macos-arm64"
+    name = "chelaserver-261109.401-macos-arm64"
     archive = tmp_path / (name + ".tar.gz")
     archive.write_bytes(b"verified package")
     package = {
-        "schema": "inferssd-package 1",
+        "schema": "chelaserver-package 1",
         "platform": "darwin-arm64",
         "name": name,
         "file": archive.name,

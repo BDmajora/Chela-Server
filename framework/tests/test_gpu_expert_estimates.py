@@ -10,17 +10,17 @@ import pytest
 from test_decode_profiling import setup, synthetic_row
 from test_strategy_inputs import ENGINE_FIXTURE, Q4_K, Q8_0, TYPES, engine_facts, moe
 
-from inferssd.app import catalog
-from inferssd.machine.store import load
-from inferssd.strategy.estimate import decode_estimate, dense_decode_estimate
-from inferssd.strategy.inputs import (
+from chelaserver.app import catalog
+from chelaserver.machine.store import load
+from chelaserver.strategy.estimate import decode_estimate, dense_decode_estimate
+from chelaserver.strategy.inputs import (
     GPUState,
     RuntimeFacts,
     facts_from_engine,
     model_facts_from,
     model_facts_json,
 )
-from inferssd.strategy.kernels import GPU_EXPERT_TYPES
+from chelaserver.strategy.kernels import GPU_EXPERT_TYPES
 
 Q2_K, IQ2_XXS, TQ2_0 = 10, 16, 35
 

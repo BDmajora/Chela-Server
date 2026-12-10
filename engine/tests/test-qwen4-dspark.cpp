@@ -10,7 +10,7 @@
 #include "llama-model.h"
 #include "speculative.h"
 #ifdef INFERSD_TEST_WITH_SERVER
-#include "inferssd/decode-probe.h"
+#include "chelaserver/decode-probe.h"
 #include "server-context.h"
 #include <nlohmann/json.hpp>
 #endif
@@ -1626,7 +1626,7 @@ bool test_warmup_and_gf_cache_moe_parity(const char * label, llama_model * tgt_m
 int main() {
     llama_backend_init();
 
-    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "inferssd-test-qwen4-dspark";
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "chelaserver-test-qwen4-dspark";
     std::filesystem::create_directories(tmp);
     const auto tgt_path          = tmp / "qwen4exp.gguf";
     const auto dspark_conf_path  = tmp / "dspark-conf.gguf";

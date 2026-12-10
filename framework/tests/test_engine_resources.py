@@ -11,11 +11,11 @@ from pathlib import Path
 import pytest
 from test_engine_runtime import policy
 
-from inferssd.engine import owned
-from inferssd.launch.live import Command, LiveArtifacts, NativeHost
-from inferssd.launch.resources import cmake_gpu_backends
-from inferssd.launch.types import Fact, LaunchInput
-from inferssd.platform import resources
+from chelaserver.engine import owned
+from chelaserver.launch.live import Command, LiveArtifacts, NativeHost
+from chelaserver.launch.resources import cmake_gpu_backends
+from chelaserver.launch.types import Fact, LaunchInput
+from chelaserver.platform import resources
 
 if sys.platform != "win32":
     import resource
@@ -313,7 +313,7 @@ def test_a_builds_gpu_backends_are_read_from_its_cmake_cache():
 def test_the_engine_gpu_backends_fact_reads_the_servers_build(tmp_path):
     build = tmp_path / "build-linux-cuda"
     (build / "bin").mkdir(parents=True)
-    binary = str(build / "bin" / "inferssd-server")
+    binary = str(build / "bin" / "chelaserver")
     adapter = LiveArtifacts(LaunchInput(str(tmp_path), ()), host=NativeHost())
     # A server outside a CMake build: its backends are unknown.
     assert adapter(Fact("engine_gpu_backends", (binary,))).value is None

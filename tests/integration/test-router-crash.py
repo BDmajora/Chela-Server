@@ -6,7 +6,7 @@ process had started (ggml forks gdb to print a crash backtrace) could keep that 
 called the dead model loaded for ever, answering every request with "proxy error: Could not establish
 connection". Here a stand-in holds the pipe open while the model process is killed.
 
-Runs the server named by INFERSSD_SERVER, or the first of build-linux-rocm and build-linux-cpu that starts on
+Runs the server named by CHELASERVER_SERVER, or the first of build-linux-rocm and build-linux-cpu that starts on
 this computer. Needs numpy for the tiny model it writes; no network.
 """
 
@@ -82,9 +82,9 @@ def tiny_model(path):
 
 
 def server_binary():
-    named = os.environ.get("INFERSSD_SERVER")
-    candidates = [Path(named)] if named else [ROOT / "build-linux-rocm/bin/inferssd-server",
-                                              ROOT / "build-linux-cpu/bin/inferssd-server"]
+    named = os.environ.get("CHELASERVER_SERVER")
+    candidates = [Path(named)] if named else [ROOT / "build-linux-rocm/bin/chelaserver",
+                                              ROOT / "build-linux-cpu/bin/chelaserver"]
     for candidate in candidates:
         if candidate.is_file() and subprocess.run([str(candidate), "--version"], capture_output=True).returncode == 0:
             return candidate
@@ -96,7 +96,7 @@ class RouterCrash(unittest.TestCase):
     def setUpClass(cls):
         cls.binary = server_binary()
         if not cls.binary:
-            raise unittest.SkipTest("no inferssd-server that starts here; build one or set INFERSSD_SERVER")
+            raise unittest.SkipTest("no chelaserver that starts here; build one or set CHELASERVER_SERVER")
         try:
             import numpy  # noqa: F401
         except ImportError:
