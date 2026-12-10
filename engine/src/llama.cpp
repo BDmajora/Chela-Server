@@ -140,6 +140,14 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
         } catch(const std::exception & e) {
             throw std::runtime_error("error loading model hyperparameters: " + std::string(e.what()));
         }
+        if (params.mtp) {
+            model.keep_nextn_blocks(ml);
+        } else {
+            model.drop_nextn_blocks(ml);
+        }
+        // A model without routed experts homes its layers' matrices for the SSD context; one with them loads its layers
+        // into the GPU as before, its experts placed by the SSD expert executor.
+        ml.home_layer_matrices = params.ssd_homes && model.hparams.n_expert == 0;
         if (params.defer_experts && params.use_mmap) {
             ml.build_expert_tensor_index(model.hparams);
         }
@@ -359,9 +367,31 @@ static struct llama_model * llama_model_load_from_file_impl(
         }
     }
 
+    if (params.check_tensor_split && params.tensor_split) {
+        // A tensor-parallel meta device represents all its component ordinals.
+        const size_t count = params.split_mode == LLAMA_SPLIT_MODE_TENSOR
+            ? model->get_split_state_ud.n_devices : model->devices.size();
+        for (size_t i = count; i < llama_max_devices(); ++i) {
+            if (params.tensor_split[i] > 0) {
+                LLAMA_LOG_ERROR("%s: tensor split assigns layers to an unavailable GPU\n", __func__);
+                llama_model_free(model);
+                return nullptr;
+            }
+        }
+    }
+
     for (const auto & dev : model->devices) {
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev.dev, &props);
+        // The CUDA-family backend reports zero capacity after a failed context or memory probe.
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev.dev);
+        const char * reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
+        if (props.memory_total == 0 && reg_name && (strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0 || strcmp(reg_name, "MUSA") == 0)) {
+            LLAMA_LOG_ERROR("%s: memory probe failed for selected device %s; free VRAM or exclude the device\n",
+                            __func__, props.name);
+            llama_model_free(model);
+            return nullptr;
+        }
         LLAMA_LOG_INFO("%s: using device %s (%s) (%s) - %zu MiB free\n", __func__,
                 ggml_backend_dev_name(dev.dev), ggml_backend_dev_description(dev.dev),
                 props.device_id ? props.device_id : "unknown id",

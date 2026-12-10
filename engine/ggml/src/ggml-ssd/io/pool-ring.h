@@ -12,6 +12,7 @@ namespace ssd { namespace io {
 // fallback on any OS. One owner thread; buffers are borrowed until drain.
 class pool_ring {
 public:
+    static constexpr unsigned max_readers = 32;
     pool_ring() noexcept;
     ~pool_ring();
     pool_ring(const pool_ring &) = delete;

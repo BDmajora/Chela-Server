@@ -773,6 +773,13 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_mxfp4,
         .from_float_ref           = (ggml_from_float_t)quantize_row_mxfp4_ref,
     },
+    [GGML_TYPE_MXFP8] = {
+        .type_name                = "mxfp8",
+        .blck_size                = QK_MXFP8,
+        .type_size                = sizeof(block_mxfp8),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_mxfp8,
+    },
     [GGML_TYPE_NVFP4] = {
         .type_name                = "nvfp4",
         .blck_size                = QK_NVFP4,
@@ -1156,10 +1163,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "TOP_K_MASK",
     "ROW_MASK",
+    "LIGHTNING_INDEXER_SELECT",
     "TURBO_WHT",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1273,10 +1281,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "row_mask(n_visible)",
+    "lightning_indexer_select(q, k, weights, mask_or_vis, blocks, extra)",
     "turbo_wht(a)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5655,10 +5664,21 @@ struct ggml_tensor * ggml_flash_attn_ext(
     GGML_ASSERT(q->ne[3] == k->ne[3]);
     GGML_ASSERT(q->ne[3] == v->ne[3]);
 
+    enum ggml_flash_attn_mask_mode mask_mode = GGML_FLASH_ATTN_MASK_DENSE;
+
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
         GGML_ASSERT(ggml_is_contiguous(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
+
+        if (mask->type == GGML_TYPE_I32) {
+            mask_mode = mask->ne[0] == 2 ? GGML_FLASH_ATTN_MASK_RANGE : GGML_FLASH_ATTN_MASK_SPARSE_IDX;
+            GGML_ASSERT(mask->ne[0] >= 1);
+            GGML_ASSERT(mask->ne[1] >= q->ne[1]);
+            GGML_ASSERT(mask->ne[2] == 1);
+            GGML_ASSERT(max_bias == 0.0f);
+        } else {
+            GGML_ASSERT(mask->type == GGML_TYPE_F16);
+        }
 
         GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
         GGML_ASSERT(q->ne[3] % mask->ne[3] == 0);
@@ -5674,6 +5694,11 @@ struct ggml_tensor * ggml_flash_attn_ext(
 
     float params[] = { scale, max_bias, logit_softcap };
     ggml_set_op_params(result, params, sizeof(params));
+    if (mask_mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
+        GGML_ASSERT(mask->ne[0] <= INT32_MAX);
+        ggml_set_op_params_i32(result, 4, (int32_t) mask->ne[0]);
+    }
+    ggml_set_op_params_i32(result, 5, (int32_t) mask_mode);
 
     result->op     = GGML_OP_FLASH_ATTN_EXT;
     result->src[0] = q;
@@ -5701,6 +5726,38 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
     const int32_t prec_i32 = ggml_get_op_params_i32(a, 3);
 
     return (enum ggml_prec) prec_i32;
+}
+
+enum ggml_flash_attn_mask_mode ggml_flash_attn_ext_get_mask_mode(
+        const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    return (enum ggml_flash_attn_mask_mode) ggml_get_op_params_i32(a, 5);
+}
+
+void ggml_flash_attn_ext_set_mask_mode(
+        struct ggml_tensor           * a,
+        enum ggml_flash_attn_mask_mode mode) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    const struct ggml_tensor * mask = a->src[3];
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) a->op_params + 1, sizeof(max_bias));
+
+    if (mode == GGML_FLASH_ATTN_MASK_DENSE) {
+        GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    } else if (mode == GGML_FLASH_ATTN_MASK_RANGE) {
+        GGML_ASSERT(mask && mask->type == GGML_TYPE_I32 && mask->ne[0] == 2 && mask->ne[2] == 1 && max_bias == 0.0f);
+    } else if (mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
+        GGML_ASSERT(mask && mask->type == GGML_TYPE_I32 && mask->ne[0] >= 1 && mask->ne[0] <= INT32_MAX && mask->ne[2] == 1 && max_bias == 0.0f);
+        if (ggml_get_op_params_i32(a, 4) == 0) {
+            ggml_set_op_params_i32(a, 4, (int32_t) mask->ne[0]);
+        }
+    } else {
+        GGML_ABORT("invalid flash_attn_ext mask mode");
+    }
+
+    ggml_set_op_params_i32(a, 5, (int32_t) mode);
 }
 
 void ggml_flash_attn_ext_set_n_kv_max(
@@ -6502,14 +6559,15 @@ struct ggml_tensor * ggml_solve_tri(
 
 // ggml_gated_delta_net
 
-struct ggml_tensor * ggml_gated_delta_net(
+static struct ggml_tensor * ggml_gated_delta_net_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
         struct ggml_tensor  * k,
         struct ggml_tensor  * v,
         struct ggml_tensor  * g,
         struct ggml_tensor  * beta,
-        struct ggml_tensor  * state) {
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * planes) {
     GGML_ASSERT(ggml_is_contiguous_rows(q));
     GGML_ASSERT(ggml_is_contiguous_rows(k));
     GGML_ASSERT(ggml_is_contiguous_rows(v));
@@ -6535,9 +6593,16 @@ struct ggml_tensor * ggml_gated_delta_net(
 
     GGML_ASSERT(ggml_nelements(state) == S_v * S_v * H * n_seqs);
 
-    // concat output and new_state into a single tensor
+    if (planes) {
+        // the state after each token, written in place: a plane a token, rows of the state
+        GGML_ASSERT(planes->type == GGML_TYPE_F32);
+        GGML_ASSERT(planes->ne[0] == S_v * S_v * H && planes->ne[1] >= n_tokens && planes->ne[2] == n_seqs && planes->ne[3] == 1);
+        GGML_ASSERT(planes->nb[0] == sizeof(float) && planes->nb[1] % sizeof(float) == 0 && planes->nb[2] % sizeof(float) == 0);
+    }
+
+    // concat output and new_state into a single tensor (with planes, the output alone)
     // output: S_v * H * n_tokens * n_seqs, state: S_v * S_v * H * n_seqs
-    const int64_t ne[4] = { S_v * H, n_tokens * n_seqs + S_v * n_seqs, 1, 1 };
+    const int64_t ne[4] = { S_v * H, n_tokens * n_seqs + (planes ? 0 : S_v * n_seqs), 1, 1 };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     result->op     = GGML_OP_GATED_DELTA_NET;
@@ -6547,8 +6612,33 @@ struct ggml_tensor * ggml_gated_delta_net(
     result->src[3] = g;
     result->src[4] = beta;
     result->src[5] = state;
+    result->src[6] = planes;
 
     return result;
+}
+
+struct ggml_tensor * ggml_gated_delta_net(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state) {
+    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL);
+}
+
+struct ggml_tensor * ggml_gated_delta_net_planes(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * planes) {
+    GGML_ASSERT(planes != NULL);
+    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, planes);
 }
 
 // ggml_turbo_wht
@@ -6650,6 +6740,149 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_top_k_idx
+
+struct ggml_tensor * ggml_top_k_idx(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra,
+        int32_t               n_kv,
+        int32_t               idx_offset) {
+    GGML_ASSERT(top_k != NULL && top_k->type == GGML_TYPE_I32);
+    GGML_ASSERT(n_kv >= 0 && idx_offset >= 0);
+
+    if (mask) {
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+        GGML_ASSERT(mask->nb[0] == ggml_type_size(mask->type));
+        GGML_ASSERT(mask->ne[0] == (int64_t) n_kv);
+        GGML_ASSERT(top_k->ne[1] % mask->ne[1] == 0 && top_k->ne[2] % mask->ne[2] == 0 && top_k->ne[3] % mask->ne[3] == 0);
+    }
+
+    if (score) {
+        GGML_ASSERT(score->type == GGML_TYPE_F32);
+        GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
+    }
+
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_I32);
+        GGML_ASSERT(blocks->ne[2] == 1 && blocks->ne[3] == 1);
+        GGML_ASSERT(!score || blocks->ne[1] == score->ne[0]);
+    }
+
+    if (extra) {
+        GGML_ASSERT(extra->type == GGML_TYPE_I32);
+        GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
+    }
+
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra  ? extra->ne[0]  : 0;
+    const int64_t n_out   = top_k->ne[0]*n_blk + n_extra;
+    GGML_ASSERT(n_out > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_out, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+
+    ggml_set_op_params_i32(result, 0, n_kv);
+    ggml_set_op_params_i32(result, 1, idx_offset);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = top_k;
+    result->src[1] = mask;
+    result->src[2] = score;
+    result->src[3] = blocks;
+    result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_lightning_indexer_select
+
+struct ggml_tensor * ggml_lightning_indexer_select(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask_or_vis,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra,
+        int32_t               n_top,
+        int32_t               n_kv,
+        int32_t               idx_offset,
+        int32_t               flags,
+        int32_t               n_tile) {
+    GGML_ASSERT(q != NULL && k != NULL && weights != NULL && mask_or_vis != NULL);
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->nb[0] == ggml_type_size(q->type));
+    GGML_ASSERT(k->nb[0] == ggml_type_size(k->type));
+    GGML_ASSERT(weights->nb[0] == ggml_type_size(weights->type));
+    GGML_ASSERT(q->ne[0] > 0 && q->ne[1] > 0 && q->ne[2] > 0 && q->ne[3] == 1);
+    GGML_ASSERT(k->ne[0] == q->ne[0] && k->ne[1] == 1 && k->ne[2] > 0 && k->ne[3] == 1);
+    GGML_ASSERT(n_tile > 0);
+    GGML_ASSERT(n_top > 0 && (int64_t) n_top <= k->ne[2]);
+    GGML_ASSERT(n_kv >= 0 && idx_offset >= 0);
+    GGML_ASSERT((flags & ~GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE) == 0);
+
+    const int64_t n_tokens = q->ne[2];
+    const int64_t n_pool   = k->ne[2];
+    const int64_t tile_cap = (int64_t) n_tile < n_tokens ? (int64_t) n_tile : n_tokens;
+
+    GGML_ASSERT(weights->ne[0] == q->ne[1]);
+    GGML_ASSERT(weights->ne[1] == n_tokens || weights->ne[1] == tile_cap);
+    GGML_ASSERT(weights->ne[2] == 1 && weights->ne[3] == 1);
+
+    if (mask_or_vis->type == GGML_TYPE_I32) {
+        GGML_ASSERT(ggml_is_vector(mask_or_vis) && ggml_is_contiguous(mask_or_vis));
+        GGML_ASSERT(mask_or_vis->ne[0] == n_tokens);
+    } else {
+        GGML_ASSERT(mask_or_vis->type == GGML_TYPE_F16);
+        GGML_ASSERT(mask_or_vis->nb[0] == ggml_type_size(GGML_TYPE_F16));
+        GGML_ASSERT(mask_or_vis->ne[0] == n_pool && mask_or_vis->ne[1] == n_tokens &&
+                    mask_or_vis->ne[2] == 1 && mask_or_vis->ne[3] == 1);
+    }
+
+    if ((flags & GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE) == 0) {
+        GGML_ASSERT((int64_t) n_kv == n_pool);
+    }
+
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_I32);
+        GGML_ASSERT(blocks->ne[0] > 0 && blocks->ne[1] == n_pool &&
+                    blocks->ne[2] == 1 && blocks->ne[3] == 1);
+    }
+
+    if (extra) {
+        GGML_ASSERT(extra->type == GGML_TYPE_I32);
+        GGML_ASSERT(extra->ne[0] > 0 && extra->ne[1] == n_tokens &&
+                    extra->ne[2] == 1 && extra->ne[3] == 1);
+    }
+
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra  ? extra->ne[0]  : 0;
+    const int64_t n_out   = (int64_t) n_top * n_blk + n_extra;
+    GGML_ASSERT(n_out > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_out, n_tokens, 1, 1);
+
+    ggml_set_op_params_i32(result, 0, n_top);
+    ggml_set_op_params_i32(result, 1, n_kv);
+    ggml_set_op_params_i32(result, 2, idx_offset);
+    ggml_set_op_params_i32(result, 3, flags);
+    ggml_set_op_params_i32(result, 4, n_tile);
+
+    result->op     = GGML_OP_LIGHTNING_INDEXER_SELECT;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = weights;
+    result->src[3] = mask_or_vis;
+    result->src[4] = blocks;
+    result->src[5] = extra;
 
     return result;
 }

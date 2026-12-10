@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
+import socket
+import sys
+import types
 from dataclasses import asdict, replace
 
 import pytest
@@ -11,9 +15,9 @@ from observe_engine_reference import CASES, observe
 from observe_engine_reference import Effects as FEffects
 from observe_engine_reference import api as reference_api
 
-from inferssd.engine import core, owned, runtime
-from inferssd.launch.typed import LaunchSpec
-from inferssd.launch.types import LaunchInput, Resolution
+from inferssd.engine import core, owned
+from inferssd.launch.typed import reject_legacy_environment
+from inferssd.launch.types import Resolution
 from inferssd.platform.policy import Policy
 from inferssd.platform.run_directory import reserve
 
@@ -44,6 +48,192 @@ def resolution(scope=(), environment=()):
         None,
         0,
     )
+
+
+def _fake_bind_factory(monkeypatch, outcomes):
+    """Patch core.socket.socket to record bind probes and forbid connect()/listen()."""
+    bound = []
+    sockets = []
+
+    class ProbeSocket:
+        def __init__(self, family, kind):
+            assert family == socket.AF_INET and kind == socket.SOCK_STREAM
+            self.options = []
+            self.closed = False
+            sockets.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.closed = True
+
+        def setsockopt(self, level, option, value):
+            self.options.append((level, option, value))
+
+        def bind(self, address):
+            assert (socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) in self.options
+            bound.append(address)
+            err = outcomes.get(address[0])
+            if err is not None:
+                raise OSError(err, "simulated bind error")
+
+        def connect(self, *_):
+            pytest.fail("port_busy must not call connect()")
+
+        def connect_ex(self, *_):
+            pytest.fail("port_busy must not call connect_ex()")
+
+        def listen(self, *_):
+            pytest.fail("port_busy must not call listen()")
+
+    monkeypatch.setattr(core.socket, "socket", ProbeSocket)
+    return bound, sockets
+
+
+@pytest.mark.parametrize(
+    "address,bind_address,outcomes,expected_bound,busy",
+    [
+        ("127.0.0.1", None, {}, [("127.0.0.1", 8080)], False),
+        ("127.0.0.1", None, {"127.0.0.1": errno.EADDRINUSE}, [("127.0.0.1", 8080)], True),
+        ("127.0.0.1", "0.0.0.0", {}, [("0.0.0.0", 8080)], False),
+        ("127.0.0.1", "0.0.0.0", {"0.0.0.0": errno.EADDRINUSE}, [("0.0.0.0", 8080)], True),
+    ],
+)
+def test_linux_port_busy_uses_bind_without_connect(
+    monkeypatch, address, bind_address, outcomes, expected_bound, busy
+):
+    monkeypatch.setattr(core.sys, "platform", "linux")
+    bound, sockets = _fake_bind_factory(monkeypatch, outcomes)
+    assert core.NativeEffects(address, bind_address=bind_address).port_busy(8080) is busy
+    assert bound == expected_bound
+    assert sockets and all(item.closed for item in sockets)
+
+
+@pytest.mark.parametrize(
+    "address,bind_address,outcomes,expected_bound,busy",
+    [
+        # Free port: probes both loopback and wildcard on BSD/macOS.
+        ("127.0.0.1", "127.0.0.1", {}, [("127.0.0.1", 8080), ("0.0.0.0", 8080)], False),
+        # Listener on 127.0.0.1 short-circuits on the first probe.
+        (
+            "127.0.0.1",
+            "127.0.0.1",
+            {"127.0.0.1": errno.EADDRINUSE},
+            [("127.0.0.1", 8080)],
+            True,
+        ),
+        # Listener on 0.0.0.0 or dual-stack [::] is caught by the secondary wildcard probe.
+        (
+            "127.0.0.1",
+            "127.0.0.1",
+            {"0.0.0.0": errno.EADDRINUSE},
+            [("127.0.0.1", 8080), ("0.0.0.0", 8080)],
+            True,
+        ),
+        # Sandboxed loopback launch: permission denial on secondary 0.0.0.0 probe does not fail.
+        (
+            "127.0.0.1",
+            "127.0.0.1",
+            {"0.0.0.0": errno.EACCES},
+            [("127.0.0.1", 8080), ("0.0.0.0", 8080)],
+            False,
+        ),
+        (
+            "127.0.0.1",
+            "127.0.0.1",
+            {"0.0.0.0": errno.EPERM},
+            [("127.0.0.1", 8080), ("0.0.0.0", 8080)],
+            False,
+        ),
+        # Wildcard bind also checks loopback so a 127.0.0.1 listener does not mask health checks.
+        (
+            "127.0.0.1",
+            "0.0.0.0",
+            {"127.0.0.1": errno.EADDRINUSE},
+            [("0.0.0.0", 8080), ("127.0.0.1", 8080)],
+            True,
+        ),
+        (
+            "127.0.0.1",
+            "0.0.0.0",
+            {"0.0.0.0": errno.EADDRINUSE},
+            [("0.0.0.0", 8080)],
+            True,
+        ),
+        ("127.0.0.1", "0.0.0.0", {}, [("0.0.0.0", 8080), ("127.0.0.1", 8080)], False),
+    ],
+)
+def test_darwin_port_busy_checks_wildcard_and_loopback_conflicts(
+    monkeypatch, address, bind_address, outcomes, expected_bound, busy
+):
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    bound, sockets = _fake_bind_factory(monkeypatch, outcomes)
+    assert core.NativeEffects(address, bind_address=bind_address).port_busy(8080) is busy
+    assert bound == expected_bound
+    assert sockets and all(item.closed for item in sockets)
+
+
+@pytest.mark.parametrize("platform_name", ["linux", "darwin"])
+@pytest.mark.parametrize("err", [errno.EACCES, errno.EADDRNOTAVAIL])
+def test_port_busy_propagates_non_eaddrinuse_primary_bind_errors(monkeypatch, platform_name, err):
+    monkeypatch.setattr(core.sys, "platform", platform_name)
+    _fake_bind_factory(monkeypatch, {"127.0.0.1": err})
+    with pytest.raises(OSError) as raised:
+        core.NativeEffects("127.0.0.1").port_busy(80)
+    assert raised.value.errno == err
+
+
+@pytest.mark.parametrize(
+    "bind_address,listeners,busy",
+    [
+        ("127.0.0.1", [], False),
+        ("127.0.0.1", [("127.0.0.1", 8081, 100), ("127.0.0.2", 8080, 101)], False),
+        ("127.0.0.1", [("127.0.0.1", 8080, 102)], True),
+        ("127.0.0.1", [("0.0.0.0", 8080, 103)], True),
+        ("0.0.0.0", [("127.0.0.2", 8080, 104)], True),
+        ("0.0.0.0", [("127.0.0.1", 8081, 105)], False),
+    ],
+)
+def test_windows_port_busy_queries_active_tcp_listeners(monkeypatch, bind_address, listeners, busy):
+    monkeypatch.setattr(core.sys, "platform", "win32")
+    fake_win32 = types.SimpleNamespace(tcp_listeners=lambda: listeners)
+    monkeypatch.setitem(sys.modules, "inferssd.platform.windows.win32", fake_win32)
+    monkeypatch.setitem(
+        sys.modules,
+        "inferssd.platform.windows",
+        types.SimpleNamespace(win32=fake_win32),
+    )
+    assert core.NativeEffects("127.0.0.1", bind_address=bind_address).port_busy(8080) is busy
+
+
+def test_port_busy_live_loopback_listener_and_time_wait():
+    for listen_addr in ("127.0.0.1", "0.0.0.0"):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((listen_addr, 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            assert core.NativeEffects("127.0.0.1").port_busy(port) is True
+            assert core.NativeEffects("127.0.0.1", bind_address="0.0.0.0").port_busy(port) is True
+        assert core.NativeEffects("127.0.0.1").port_busy(port) is False
+        assert core.NativeEffects("127.0.0.1", bind_address="0.0.0.0").port_busy(port) is False
+
+    # Server-side active close leaves TIME_WAIT on 127.0.0.1:port; stop() must see the port as free.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    cli = socket.create_connection(("127.0.0.1", port), timeout=1)
+    acc, _ = srv.accept()
+    acc.sendall(b"ok")
+    cli.recv(2)
+    acc.close()
+    srv.close()
+    cli.close()
+    assert core.NativeEffects("127.0.0.1").port_busy(port) is False
+    assert core.NativeEffects("127.0.0.1", bind_address="0.0.0.0").port_busy(port) is False
 
 
 @pytest.mark.parametrize(
@@ -249,6 +439,11 @@ def test_scope_fresh_exact_owned_unit(tmp_path):
         owned.scope_command(resolution(scope), replace(p, platform="darwin"))
 
 
+def test_linux_without_a_scope_runs_in_the_cgroup_it_starts_in(tmp_path):
+    # As in a container: no systemd unit; the worker checks that cgroup's own limits.
+    assert owned.scope_command(resolution(()), policy(tmp_path, "linux")) == ([], None)
+
+
 def test_loader_environment_only_restored_for_server():
     env = {
         "PATH": "/fixture/bin",
@@ -265,35 +460,15 @@ def test_loader_environment_only_restored_for_server():
     assert restored == env
 
 
-def test_linux_factory_wires_real_dependencies_and_darwin_rejects(tmp_path, monkeypatch):
-    captured = {}
-    monkeypatch.setattr(
-        runtime, "TypedController", lambda *a, **kw: captured.update(args=a, **kw) or captured
-    )
-    value = runtime.Runtime(
-        LaunchInput("/fixture/repo", ()),
-        policy(tmp_path, "linux"),
-        host=object(),
-        emit=lambda _: None,
-        configuration=LaunchSpec("/fixture/model.gguf", 8080),
-    )
-    result = value.controller(
-        "/recorded", "/output", 8080, (4, "2:2"), [], host_threads=lambda: 4, stdout=io.StringIO()
-    )
-    assert result["engine_factory"].__self__ is value
-    assert result["post"] is core.post
-    assert result["session"].__class__.__name__ == "NativeObservationSession"
-    value.policy = replace(value.policy, platform="darwin")
-    with pytest.raises(ValueError, match="M2"):
-        value.controller(
-            "/recorded",
-            "/output",
-            8080,
-            (4, "2:2"),
-            [],
-            host_threads=lambda: 4,
-            stdout=io.StringIO(),
-        )
+def test_usage_directory_reaches_the_server():
+    # The host's INFERSSD_USAGE_DIR is the server's; the launch neither rejects nor drops it.
+    env = {"PATH": "/fixture/bin", "INFERSSD_USAGE_DIR": "/host/usage"}
+    reject_legacy_environment(env)
+    transported = owned.worker_environment(env)
+    assert transported["INFERSSD_USAGE_DIR"] == "/host/usage"
+    restored = dict(transported)
+    restored.update(json.loads(restored.pop("INFERSSD_INTERNAL_SERVER_ENV")))
+    assert restored == env
 
 
 def test_directory_existing_empty_allowed_but_completed_claim_not_reused(tmp_path):

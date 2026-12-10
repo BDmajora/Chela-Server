@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Linux accelerator compiler cache
+description: Retain compiler results without per-object requests to Actions cache.
+inputs:
+  backend:
+    description: Independent cache namespace for an accelerator target.
+    required: true
+  toolchain-image:
+    description: Immutable OCI reference for the toolchain.
+    required: true
+  gcs-bucket:
+    description: Optional GCS bucket for shared sccache on self-hosted GCP runners.
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Configure local compiler caching
+      shell: bash
+      env:
+        BACKEND: ${{ inputs.backend }}
+        GCS_BUCKET: ${{ inputs.gcs-bucket }}
+      run: |
+        printf 'SCCACHE_BASEDIRS=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+        printf 'SCCACHE_GHA_ENABLED=false\n' >> "$GITHUB_ENV"
+        if [[ "$RUNNER_ENVIRONMENT" == self-hosted && -n "$GCS_BUCKET" ]]; then
+          printf 'SCCACHE_GCS_BUCKET=%s\n' "$GCS_BUCKET" >> "$GITHUB_ENV"
+          printf 'SCCACHE_GCS_RW_MODE=READ_WRITE\n' >> "$GITHUB_ENV"
+          printf 'SCCACHE_GCS_KEY_PREFIX=inferssd/linux/%s/%s\n' "${RUNNER_ARCH,,}" "$BACKEND" >> "$GITHUB_ENV"
+          exit 0
+        fi
+        cache_dir="$GITHUB_WORKSPACE/.cache/accelerator-compiler"
+        if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+          cache_dir="${RUNNER_TOOL_CACHE:?}/inferssd-sccache/$BACKEND"
+        fi
+        printf 'SCCACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+        printf 'SCCACHE_CACHE_SIZE=768M\n' >> "$GITHUB_ENV"
+    - name: Restore the accelerator compiler cache
+      if: runner.environment != 'self-hosted'
+      uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      with:
+        path: .cache/accelerator-compiler
+        key: linux-accelerator-v1-${{ runner.arch }}-${{ inputs.backend }}-${{ inputs.toolchain-image }}-${{ github.sha }}
+        restore-keys: linux-accelerator-v1-${{ runner.arch }}-${{ inputs.backend }}-${{ inputs.toolchain-image }}-
+    - name: Set up sccache
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        version: v0.21.0

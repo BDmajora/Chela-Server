@@ -41,6 +41,8 @@ extern ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
 
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc);
+GGML_BACKEND_API void ggml_vec_dot_bf16_2x(int n, float * GGML_RESTRICT s, const ggml_bf16_t * GGML_RESTRICT x, const ggml_bf16_t * GGML_RESTRICT y0, const ggml_bf16_t * GGML_RESTRICT y1);
+GGML_BACKEND_API void ggml_vec_dot_bf16_4x(int n, float * GGML_RESTRICT s, const ggml_bf16_t * GGML_RESTRICT x, const ggml_bf16_t * GGML_RESTRICT y0, const ggml_bf16_t * GGML_RESTRICT y1, const ggml_bf16_t * GGML_RESTRICT y2, const ggml_bf16_t * GGML_RESTRICT y3);
 void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * GGML_RESTRICT x, size_t bx, ggml_fp16_t * GGML_RESTRICT y, size_t by, int nrc);
 
 void ggml_vec_silu_f32(const int n, float * y, const float * x);
@@ -219,8 +221,8 @@ inline static void ggml_vec_dot_f16_unroll(const int n, const int xs, float * GG
             svfloat16_t hx_1 = svld1_f16(pg, (const __fp16 *)(x[1] + np2));
             svfloat16_t hy = svld1_f16(pg, (const __fp16 *)(y + np2));
 
-            sum_00 = svmad_f16_x(pg, hx_0, hy, sum_00);
-            sum_10 = svmad_f16_x(pg, hx_1, hy, sum_10);
+            sum_00 = svmla_f16_m(pg, sum_00, hx_0, hy);
+            sum_10 = svmla_f16_m(pg, sum_10, hx_1, hy);
         }
         GGML_F16x_VEC_REDUCE(sumf[0], sum_00, sum_01, sum_02, sum_03);
         GGML_F16x_VEC_REDUCE(sumf[1], sum_10, sum_11, sum_12, sum_13);
@@ -406,12 +408,12 @@ inline static void ggml_vec_mad_f32(const int n, float * GGML_RESTRICT y, const 
 
             GGML_F32_VEC_STORE(y + i, ay1);
         }
-        // maximum number of leftover elements will be less that ggml_f32_epr. Apply predicated svmad on available elements only
+        // maximum number of leftover elements will be less than ggml_f32_epr. Apply predicated svmla on available elements only
         if (np2 < n) {
-            svbool_t pg =svwhilelt_b32(np2, n);
+            svbool_t pg = svwhilelt_b32(np2, n);
             ax1 = svld1_f32(pg, x + np2);
             ay1 = svld1_f32(pg, y + np2);
-            ay1 = svmad_f32_m(pg, ax1, vx, ay1);
+            ay1 = svmla_f32_m(pg, ay1, ax1, vx);
 
             svst1_f32(pg, y + np2, ay1);
         }
@@ -528,7 +530,7 @@ inline static void ggml_vec_mad_f16(const int n, ggml_fp16_t * GGML_RESTRICT y, 
         svbool_t pg = svwhilelt_b16(np2, n);
         svfloat16_t hx = svld1_f16(pg, (const __fp16 *)(x + np2));
         svfloat16_t hy = svld1_f16(pg, (const __fp16 *)(y + np2));
-        hy = svmad_f16_x(pg, hx, vx, hy);
+        hy = svmla_f16_m(pg, hy, hx, vx);
         svst1_f16(pg, (__fp16 *)(y + np2), hy);
     }
     np = n;
@@ -804,12 +806,11 @@ inline static void ggml_vec_scale_f16(const int n, ggml_fp16_t * y, const float 
         GGML_F16x_VEC_STORE(y + i + 1*ggml_f16_epr, ay2, 1);
     }
     // leftovers
-    // maximum number of leftover elements will be less that ggmlF_16x_epr. Apply predicated svmad on available elements only
-    if (np < n) {
-        svbool_t pg = svwhilelt_b16(np, n);
-        svfloat16_t hy = svld1_f16(pg, (__fp16 *)(y + np));
+    for (int i = np; i < n; i += ggml_f16_epr) {
+        svbool_t pg = svwhilelt_b16(i, n);
+        svfloat16_t hy = svld1_f16(pg, (__fp16 *)(y + i));
         svfloat16_t out = svmul_f16_m(pg, hy, vx);
-        svst1_f16(pg, (__fp16 *)(y + np), out);
+        svst1_f16(pg, (__fp16 *)(y + i), out);
     }
     np = n;
 #elif defined(__riscv_v_intrinsic)
@@ -1574,11 +1575,17 @@ inline static void ggml_vec_norm_inv_f32(const int n, float * s, const float * x
 }
 
 inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
-    float max = -INFINITY;
+    if (n <= 0) {
+        *s = 0;
+        return;
+    }
+    float max = x[0];
     int idx = 0;
-    for (int i = 0; i < n; ++i) {
-        max = MAX(max, x[i]);
-        if (max == x[i]) { idx = i; }
+    for (int i = 1; i < n; ++i) {
+        if (x[i] > max) {
+            max = x[i];
+            idx = i;
+        }
     }
     *s = idx;
 }

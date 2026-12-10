@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+#include "types.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer M { D_TYPE data_m[]; };
+layout (binding = 1) readonly buffer K { int    data_k[]; };
+layout (binding = 2) readonly buffer S { float  data_s[]; };
+layout (binding = 3) readonly buffer B { int    data_b[]; };
+layout (binding = 4) readonly buffer E { int    data_e[]; };
+#ifdef TOP_K_IDX
+layout (binding = 5) writeonly buffer D { int data_d[]; };
+#else
+layout (binding = 5) coherent writeonly buffer D { D_TYPE data_d[]; };
+#endif
+
+layout (push_constant) uniform parameter {
+    uint n_kv;
+    uint idx_offset;
+    uint ne1;
+    uint ne2;
+    uint nrows;
+    uint m1;
+    uint m2;
+    uint m3;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;
+    uint n_extra;
+    uint sm1;
+    uint sm2;
+    uint sm3;
+    uint sd1;
+    uint sd2;
+    uint sd3;
+    uint sk1;
+    uint sk2;
+    uint sk3;
+    uint ss1;
+    uint ss2;
+    uint ss3;
+    uint sb1;
+    uint se1;
+    uint se2;
+    uint se3;
+    uint off_mk;
+    uint off_sb;
+    uint off_ed;
+    uint flags;
+} p;
+
+void main() {
+    const uint off_m = p.off_mk & 0xFFFFu;
+    const uint off_k = p.off_mk >> 16;
+    const uint off_s = p.off_sb & 0xFFFFu;
+    const uint off_b = p.off_sb >> 16;
+    const uint off_e = p.off_ed & 0xFFFFu;
+    const uint off_d = p.off_ed >> 16;
+
+    const bool has_score  = (p.flags & 1u) != 0u;
+    const bool has_blocks = (p.flags & 2u) != 0u;
+    const bool has_mask   = (p.flags & 4u) != 0u;
+
+    const float ninf_f    = uintBitsToFloat(0xFF800000u);
+    const float neg_limit = uintBitsToFloat(0xFEFFFFFFu);
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ntg = gl_WorkGroupSize.x;
+
+    for (uint ir = gl_WorkGroupID.x; ir < p.nrows; ir += gl_NumWorkGroups.x) {
+        const uint i1 = ir % p.ne1;
+        const uint i2 = (ir / p.ne1) % p.ne2;
+        const uint i3 = ir / (p.ne1 * p.ne2);
+
+        const uint mask_row  = off_m + (i1 % p.m1) * p.sm1 + (i2 % p.m2) * p.sm2 + (i3 % p.m3) * p.sm3;
+        const uint dst_row   = off_d + i1 * p.sd1 + i2 * p.sd2 + i3 * p.sd3;
+        const uint top_k_row = off_k + i1 * p.sk1 + i2 * p.sk2 + i3 * p.sk3;
+        const uint score_row = off_s + i1 * p.ss1 + i2 * p.ss2 + i3 * p.ss3;
+        const uint extra_row = off_e + i1 * p.se1 + i2 * p.se2 + i3 * p.se3;
+
+#ifdef TOP_K_IDX
+        const uint n_picked   = p.n_top * p.n_blk;
+        const uint n_out      = n_picked + p.n_extra;
+        const uint n_kv_total = p.idx_offset + p.n_kv;
+
+        for (uint i = tid; i < n_out; i += ntg) {
+            if (i >= n_picked) {
+                const int c = data_e[extra_row + (i - n_picked)];
+                data_d[dst_row + i] = (c >= 0 && uint(c) < n_kv_total) ? c : -1;
+                continue;
+            }
+
+            const uint j = has_blocks ? (i / p.n_blk) : i;
+            const uint k = has_blocks ? (i % p.n_blk) : 0u;
+
+            const int pick = data_k[top_k_row + j];
+            if (pick < 0 || uint(pick) >= p.n_pick) {
+                data_d[dst_row + i] = -1;
+                continue;
+            }
+            if (has_score) {
+                const float s = data_s[score_row + uint(pick)];
+                if (!(s > ninf_f)) {
+                    data_d[dst_row + i] = -1;
+                    continue;
+                }
+            }
+
+            const int c = has_blocks ? data_b[off_b + uint(pick) * p.sb1 + k] : pick;
+            if (c < 0 || uint(c) >= p.n_kv) {
+                data_d[dst_row + i] = -1;
+                continue;
+            }
+            if (has_mask && !(float(data_m[mask_row + uint(c)]) > neg_limit)) {
+                data_d[dst_row + i] = -1;
+                continue;
+            }
+            data_d[dst_row + i] = c + int(p.idx_offset);
+        }
+#else
+        for (uint c = tid; c < p.n_kv; c += ntg) {
+            data_d[dst_row + c] = D_TYPE(ninf_f);
+        }
+
+        memoryBarrierBuffer();
+        barrier();
+
+        const uint total = p.n_top + p.n_extra;
+        for (uint i = tid; i < total; i += ntg) {
+            if (i >= p.n_top) {
+                const int c = data_e[extra_row + (i - p.n_top)];
+                if (c >= 0 && uint(c) < p.n_kv) {
+                    data_d[dst_row + uint(c)] = data_m[mask_row + uint(c)];
+                }
+                continue;
+            }
+
+            const int pick = data_k[top_k_row + i];
+            if (pick < 0 || uint(pick) >= p.n_pick) {
+                continue;
+            }
+            if (has_score) {
+                const float s = data_s[score_row + uint(pick)];
+                if (!(s > ninf_f)) {
+                    continue;
+                }
+            }
+            if (!has_blocks) {
+                if (uint(pick) < p.n_kv) {
+                    data_d[dst_row + uint(pick)] = data_m[mask_row + uint(pick)];
+                }
+                continue;
+            }
+            const uint block_row = off_b + uint(pick) * p.sb1;
+            for (uint k = 0u; k < p.n_blk; ++k) {
+                const int c = data_b[block_row + k];
+                if (c >= 0 && uint(c) < p.n_kv) {
+                    data_d[dst_row + uint(c)] = data_m[mask_row + uint(c)];
+                }
+            }
+        }
+
+        barrier();
+#endif
+    }
+}

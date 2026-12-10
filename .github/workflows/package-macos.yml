@@ -1,0 +1,136 @@
+name: Package macOS
+
+# Build the prebuilt Apple silicon package and check it on the oldest and the newest macOS it runs
+# on. Only Release builds it, for each release, which publishes it (release.yml), and a run by hand,
+# on any branch, which builds and checks. See docs/macos-package.md.
+on:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Exact commit to build and check for the release
+        required: true
+        type: string
+      release_tag:
+        description: The release's tag, its version <yymmdd>.<build>, which the package is checked against
+        required: true
+        type: string
+      fast_check:
+        description: Skip the slow machine-profile benchmark during package verification.
+        required: false
+        type: boolean
+        default: false
+  # By hand, on any branch: build and check. Only Release publishes. Pull requests and merges do not
+  # build the package.
+  workflow_dispatch:
+    inputs:
+      fast_check:
+        description: Run fast package verification inline in the build job (skips slow profile benchmark and second runner hop).
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # A branch's runs queue in its group, and a release's run in its own.
+  group: package-macos-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ${{ vars.INFERSSD_MACOS_PACKAGE_RUNNER || vars.INFERSSD_MACOS_BUILD_RUNNER || vars.INFERSSD_MACOS_CI_RUNNER || 'macos-15' }}
+    timeout-minutes: 90
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_IDLE_TIMEOUT: "0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.source_ref }}
+          # The build number is the commit count of main.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out build directory action from workflow revision
+        if: runner.environment == 'self-hosted'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: .github/actions/native-build-directory
+          persist-credentials: false
+      - name: Configure compiler and package cache
+        shell: bash
+        env:
+          GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+        run: |
+          if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+            printf 'INFERSSD_PACKAGE_CACHE=%s/inferssd-package-macos\n' "${RUNNER_TOOL_CACHE:?}" >> "$GITHUB_ENV"
+            printf 'SCCACHE_GHA_ENABLED=false\nSCCACHE_BASEDIRS=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+            if [[ -n "$GCS_BUCKET" ]]; then
+              printf 'SCCACHE_GCS_BUCKET=%s\nSCCACHE_GCS_RW_MODE=READ_WRITE\nSCCACHE_GCS_KEY_PREFIX=inferssd/macos/%s/package\n' "$GCS_BUCKET" "$(uname -m)" >> "$GITHUB_ENV"
+            else
+              printf 'SCCACHE_DIR=%s/inferssd-sccache/package-macos\nSCCACHE_CACHE_SIZE=2G\n' "${RUNNER_TOOL_CACHE:?}" >> "$GITHUB_ENV"
+            fi
+          else
+            printf 'INFERSSD_PACKAGE_CACHE=%s/.cache/package-macos\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          fi
+      - name: Restore macOS Python package cache
+        if: runner.environment != 'self-hosted'
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: .cache/package-macos
+          key: macos-package-python-v1-${{ runner.arch }}-${{ hashFiles('scripts/package-macos.sh', 'scripts/package-macos-requirements.txt') }}
+      - name: Set up compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0
+      - name: Select the macOS package build directory
+        if: runner.environment == 'self-hosted'
+        uses: ./.workflow-tools/.github/actions/native-build-directory
+        with:
+          preset: macos-metal
+          purpose: package
+          configure-flags: -DGGML_NATIVE=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF
+      - name: Build the package
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: sccache
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+          INFERSSD_RELEASE_TAG: ${{ inputs.release_tag }}
+          INFERSSD_ARCHIVE_FAST: ${{ !inputs.release_tag && '1' || '0' }}
+        run: scripts/package-macos.sh dist
+      - name: Verify the test package inline without developer tools
+        if: ${{ !inputs.release_tag && inputs.fast_check != false }}
+        env:
+          INFERSSD_CHECK_SKIP_PROFILE: "1"
+        run: scripts/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-macos
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  check:
+    needs: build
+    if: ${{ !cancelled() && (inputs.release_tag != '' || inputs.fast_check == false) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-macos
+          path: dist
+      - name: Install and run the package without developer tools
+        env:
+          INFERSSD_CHECK_SKIP_PROFILE: ${{ inputs.fast_check && '1' || '0' }}
+        run: scripts/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
+

@@ -259,7 +259,8 @@ def server_argv(profile, port, telemetry=None):
 
 
 def command(argv, timeout=5):
-    value = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    value = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           env=dict(os.environ, LC_ALL="C"))
     if value.returncode:
         raise RuntimeError(f"command failed ({value.returncode}): {argv[0]}: {value.stderr.strip()}")
     return value.stdout

@@ -11,60 +11,70 @@
 // borrow it only while that backend stays loaded, just as for its other procs.
 namespace ssd { namespace cpu {
 struct api_v2 {
-    uint32_t version;
+    uint32_t version;   // 14: discrete GPU tier device_bytes and release (vram_device_bytes, vram_release)
     size_t size;
-    decltype(&kimi_cpu_sink_source_size) source_size;
     decltype(&create_configured) create;
-    decltype(&kimi_cpu_sink_run) run;
-    decltype(&kimi_cpu_sink_run_activation) run_activation;
-    decltype(&kimi_cpu_sink_destroy) destroy;
-    decltype(&kimi_cpu_sink_call_open) call_open;
-    decltype(&kimi_cpu_sink_call_close) call_close;
-    decltype(&kimi_cpu_sink_call_join) call_join;
-    decltype(&kimi_cpu_sink_cache_configure) cache_configure;
-    decltype(&kimi_cpu_sink_expert_formats) expert_formats;
-    decltype(&kimi_cpu_sink_cache_begin) cache_begin;
-    decltype(&kimi_cpu_sink_vram_phase_complete) vram_phase_complete;
-    decltype(&kimi_cpu_sink_cache_get_stats) cache_get_stats;
+    decltype(&ssd_cpu_sink_run) run;
+    decltype(&ssd_cpu_sink_run_activation) run_activation;
+    decltype(&ssd_cpu_sink_destroy) destroy;
+    decltype(&ssd_cpu_sink_call_open) call_open;
+    decltype(&ssd_cpu_sink_call_close) call_close;
+    decltype(&ssd_cpu_sink_call_join) call_join;
+    decltype(&ssd_cpu_sink_decode_threads) decode_threads;
+    decltype(&ssd_cpu_sink_cache_configure) cache_configure;
+    decltype(&ssd_cpu_sink_cache_begin) cache_begin;
+    decltype(&ssd_cpu_sink_request_begin) request_begin;
+    decltype(&ssd_cpu_sink_vram_phase_complete) vram_phase_complete;
+    decltype(&ssd_cpu_sink_cache_get_stats) cache_get_stats;
     decltype(&cache_make_room_configured) cache_make_room;
     decltype(&cache_prefill_room_configured) cache_prefill_room;
-    decltype(&kimi_cpu_sink_prefetch_hint) prefetch_hint;
-    decltype(&kimi_cpu_sink_vram_reserve) vram_reserve;
-    decltype(&kimi_cpu_prefill_create) prefill_create;
-    decltype(&kimi_cpu_prefill_run) prefill_run;
-    decltype(&kimi_cpu_prefill_run_activation) prefill_run_activation;
-    decltype(&kimi_cpu_prefill_destroy) prefill_destroy;
+    decltype(&ssd_cpu_sink_prefetch_hint) prefetch_hint;
+    decltype(&ssd_cpu_sink_prefill_hint) prefill_hint;
+    decltype(&ssd_cpu_sink_vram_reserve) vram_reserve;
+    decltype(&ssd_cpu_sink_preload) preload;
+    decltype(&ssd_cpu_prefill_create) prefill_create;
+    decltype(&ssd_cpu_prefill_run) prefill_run;
+    decltype(&ssd_cpu_prefill_run_activation) prefill_run_activation;
+    decltype(&ssd_cpu_prefill_destroy) prefill_destroy;
     ssd::result<ssd::host::allocation_ticket> (*take_room)(
-        kimi_cpu_sink *, const ssd::settings::snapshot *, const ssd::runtime_services *,
+        ssd_cpu_sink *, const ssd::settings::snapshot *, const ssd::runtime_services *,
         uint64_t, uint64_t, uint64_t) noexcept;
     bool (*attach_services)(ggml_backend_t, const ssd::runtime_services *) noexcept;
     size_t runtime_services_size;
+    decltype(&ssd_cpu_sink_vram_reserve_pass) vram_reserve_pass;
+    decltype(&ssd_cpu_sink_run_rows) run_rows;
+    decltype(&ssd_cpu_prefill_reserve) prefill_reserve;
+    decltype(&ssd_cpu_prefill_release) prefill_release;
+    decltype(&ssd_cpu_sink_vram_device_bytes) vram_device_bytes;
+    decltype(&ssd_cpu_sink_vram_release) vram_release;
 };
 using get_api_v2 = const api_v2 * (*)();
 
 // Check the prefix before accessing members from a possibly different build.
 inline bool valid(const api_v2 * api) noexcept {
-    return api && api->version == 2 && api->size == sizeof(api_v2) &&
+    return api && api->version == 14 && api->size == sizeof(api_v2) &&
         api->runtime_services_size == sizeof(runtime_services) &&
-        api->source_size &&
         api->create &&
         api->run &&
         api->run_activation &&
         api->destroy &&
-        api->call_open && api->call_close && api->call_join &&
+        api->call_open && api->call_close && api->call_join && api->decode_threads &&
         api->cache_configure &&
-        api->expert_formats &&
-        api->cache_begin &&
+        api->cache_begin && api->request_begin &&
         api->vram_phase_complete &&
         api->cache_get_stats &&
         api->cache_make_room &&
         api->cache_prefill_room &&
         api->prefetch_hint &&
+        api->prefill_hint &&
         api->vram_reserve &&
+        api->preload &&
         api->prefill_create &&
         api->prefill_run &&
         api->prefill_run_activation &&
         api->prefill_destroy &&
-        api->take_room && api->attach_services;
+        api->take_room && api->attach_services && api->vram_reserve_pass && api->run_rows &&
+        api->prefill_reserve && api->prefill_release &&
+        api->vram_device_bytes && api->vram_release;
 }
 } } // namespace ssd::cpu

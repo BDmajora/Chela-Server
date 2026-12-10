@@ -32,6 +32,7 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
 // tokens per expert
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);
+size_t ggml_metal_op_lightning_indexer_select_alloc_size(const struct ggml_tensor * op);
 
 // id map [n_tokens, n_expert]
 size_t ggml_metal_op_mul_mat_id_extra_ids(const struct ggml_tensor * op);
@@ -85,6 +86,13 @@ int ggml_metal_op_roll              (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_arange            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_timestep_embedding(ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_argmax            (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_row_mask          (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_top_k_mask        (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_lightning_indexer (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_lightning_indexer_select(ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_dsv4_hc_comb      (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_dsv4_hc_pre       (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_dsv4_hc_post      (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_argsort           (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_top_k             (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_tri               (ggml_metal_op_t ctx, int idx);

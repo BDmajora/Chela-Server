@@ -9,6 +9,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "server-common.h"
+#include "inferssd/code-mode.h"
 #include "server-ssd-reservation.h"
 
 #include <algorithm>
@@ -154,6 +155,28 @@ json task_params::to_json(bool only_metrics) const {
 //
 // task_result_state
 //
+
+// The message as it goes to the client: the request's identifiers in place of the stand-ins (see
+// inferssd/identifiers.h). Only the part being written can still grow: the reasoning until content or a tool call
+// follows, the content until a tool call follows, and the last tool call's arguments.
+static common_chat_msg msg_with_identifiers(const server_identifier_map & identifiers, const common_chat_msg & msg,
+                                            bool is_partial) {
+    common_chat_msg out = msg;
+    const bool content_grows   = is_partial && msg.tool_calls.empty();
+    const bool reasoning_grows = content_grows && msg.content.empty() && msg.content_parts.empty();
+    out.reasoning_content = identifiers.to_identifiers(msg.reasoning_content, reasoning_grows);
+    out.content           = identifiers.to_identifiers(msg.content, content_grows);
+    for (size_t i = 0; i < out.content_parts.size(); ++i) {
+        out.content_parts[i].text =
+            identifiers.to_identifiers(msg.content_parts[i].text, content_grows && i + 1 == out.content_parts.size());
+    }
+    for (size_t i = 0; i < out.tool_calls.size(); ++i) {
+        out.tool_calls[i].arguments =
+            identifiers.to_identifiers(msg.tool_calls[i].arguments, is_partial && i + 1 == out.tool_calls.size());
+    }
+    return out;
+}
+
 common_chat_msg task_result_state::update_chat_msg(
         const std::string & text_added,
         bool is_partial,
@@ -166,7 +189,8 @@ common_chat_msg task_result_state::update_chat_msg(
         // Offsets always refer to generated_text, never to the last token.
         output_source = *source;
     }
-    auto msg_prv_copy = chat_msg;
+    // the diffs go to the client: they are taken between the messages as sent
+    auto msg_prv_copy = chat_msg_sent;
     //SRV_DBG("Parsing chat message: %s\n", generated_text.c_str());
     common_chat_msg new_msg;
 
@@ -274,7 +298,7 @@ common_chat_msg task_result_state::update_chat_msg(
                 // msg_prv_copy stays the original empty chat_msg on the
                 // next call and the diff invariant is preserved.
                 diffs.clear();
-                return chat_msg;
+                return chat_msg_sent;
             }
 
             // Compute the strip count once.
@@ -325,8 +349,9 @@ common_chat_msg task_result_state::update_chat_msg(
         }
 
         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
-        chat_msg = new_msg;
-        auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
+        chat_msg      = new_msg;
+        chat_msg_sent = identifiers.empty() ? chat_msg : msg_with_identifiers(identifiers, chat_msg, is_partial);
+        auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg_sent);
 
         if (!filter_tool_calls) {
             diffs = std::move(all_diffs);
@@ -385,7 +410,7 @@ common_chat_msg task_result_state::update_chat_msg(
             }
         }
     }
-    return chat_msg;
+    return chat_msg_sent;
 }
 
 //
@@ -459,6 +484,11 @@ task_params server_task::params_from_json_cmpl(
     params.sampling.n_probs            = json_value(data, "n_probs",             defaults.sampling.n_probs);
     params.sampling.min_keep           = json_value(data, "min_keep",            defaults.sampling.min_keep);
     params.sampling.backend_sampling   = json_value(data, "backend_sampling",    defaults.sampling.backend_sampling);
+    if (data.contains("backend_sampling") && data.at("backend_sampling").is_boolean()) {
+        params.sampling.backend_sampling_disabled = !params.sampling.backend_sampling;
+    } else {
+        params.sampling.backend_sampling_disabled = defaults.sampling.backend_sampling_disabled;
+    }
     params.post_sampling_probs         = json_value(data, "post_sampling_probs", defaults.post_sampling_probs);
 
     params.speculative = defaults.speculative;
@@ -466,7 +496,15 @@ task_params server_task::params_from_json_cmpl(
     // TODO: for now, be able to adjust only the draft-model based speculative parameters
     params.speculative.draft.n_min = json_value(data, "speculative.n_min", defaults.speculative.draft.n_min);
     params.speculative.draft.n_max = json_value(data, "speculative.n_max", defaults.speculative.draft.n_max);
-    params.speculative.draft.p_min = json_value(data, "speculative.p_min", defaults.speculative.draft.p_min);
+    if (data.contains("speculative.p_min") && !data.at("speculative.p_min").is_null()) {
+        try {
+            params.speculative.draft.p_min = data.at("speculative.p_min").get<float>();
+            params.speculative.draft.p_min_explicit = true;
+        } catch (NLOHMANN_JSON_NAMESPACE::detail::type_error const & err) {
+            LOG_WRN("Wrong type supplied for parameter 'speculative.p_min'. Expected '%s', using default value: %s\n",
+                    json(defaults.speculative.draft.p_min).type_name(), err.what());
+        }
+    }
 
     params.speculative.draft.n_min = std::min(params.speculative.draft.n_max, params.speculative.draft.n_min);
     params.speculative.draft.n_min = std::max(params.speculative.draft.n_min, 0);
@@ -588,6 +626,15 @@ task_params server_task::params_from_json_cmpl(
         params.tool_call_required = params.chat_parser_params.parse_tool_calls && json_value(data, "tool_call_required", false);
         if (data.contains("chat_parser")) {
             params.chat_parser_params.parser.load(data.at("chat_parser").get<std::string>());
+        }
+        params.identifiers = server_identifier_map::from_json(json_value(data, "prompt_identifiers", json()));
+        params.turn_context = json_value(data, "turn_context", std::string());
+        params.custom_tools = json_value(data, SERVER_CUSTOM_TOOLS, std::vector<std::string>());
+        const json code_mode       = json_value(data, SERVER_CODE_MODE, json::object());
+        const json code_mode_tools = json_value(code_mode, "tools", json::object());
+        params.code_mode.exec = json_value(code_mode, "exec", std::string());
+        for (const auto & [name, string_input] : code_mode_tools.items()) {
+            params.code_mode.tools[name] = string_input.is_boolean() && string_input.get<bool>();
         }
     }
 
@@ -1101,6 +1148,40 @@ static json oai_resp_function_call(json item, const std::string & name) {
     return item;
 }
 
+static bool oai_resp_custom_tool(const std::vector<std::string> & custom_tools, const std::string & name) {
+    return std::find(custom_tools.begin(), custom_tools.end(), name) != custom_tools.end();
+}
+
+// A finished tool call as a Responses output item: a function_call, or for a custom tool (task_params::custom_tools)
+// a custom_tool_call with the tool's input, or for a tool a code-mode exec declares (task_params::code_mode) a
+// custom_tool_call of exec with the script that calls the tool.
+static json oai_resp_tool_call(const common_chat_tool_call & tool_call, const std::vector<std::string> & custom_tools,
+                               const task_code_mode & code_mode) {
+    if (code_mode.has(tool_call.name)) {
+        return oai_resp_function_call(json {
+            {"type",    "custom_tool_call"},
+            {"status",  "completed"},
+            {"input",   server_code_mode_input(tool_call.name, tool_call.arguments,
+                                               code_mode.tools.at(tool_call.name))},
+            {"call_id", "fc_" + tool_call.id},
+        }, code_mode.exec);
+    }
+    if (oai_resp_custom_tool(custom_tools, tool_call.name)) {
+        return oai_resp_function_call(json {
+            {"type",    "custom_tool_call"},
+            {"status",  "completed"},
+            {"input",   server_chat_custom_tool_input(tool_call.arguments, false)},
+            {"call_id", "fc_" + tool_call.id},
+        }, tool_call.name);
+    }
+    return oai_resp_function_call(json {
+        {"type",      "function_call"},
+        {"status",    "completed"},
+        {"arguments", tool_call.arguments},
+        {"call_id",   "fc_" + tool_call.id},
+    }, tool_call.name);
+}
+
 json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     common_chat_msg msg;
     if (!oaicompat_msg.empty()) {
@@ -1142,12 +1223,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     }
 
     for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
-        output.push_back(oai_resp_function_call(json {
-            {"type",      "function_call"},
-            {"status",    "completed"},
-            {"arguments", tool_call.arguments},
-            {"call_id",   "fc_" + tool_call.id},
-        }, tool_call.name));
+        output.push_back(oai_resp_tool_call(tool_call, oai_resp_custom_tools, oai_resp_code_mode));
     }
 
     std::time_t t = std::time(0);
@@ -1240,12 +1316,18 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     }
 
     for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
-        const json output_item = oai_resp_function_call(json {
-            {"type",      "function_call"},
-            {"status",    "completed"},
-            {"arguments", tool_call.arguments},
-            {"call_id",   "fc_" + tool_call.id},
-        }, tool_call.name);
+        const json output_item = oai_resp_tool_call(tool_call, oai_resp_custom_tools, oai_resp_code_mode);
+        if (oai_resp_code_mode.has(tool_call.name)) {
+            // the exec call of a tool a code-mode exec declares: its input, which the stream has held back, whole
+            server_sent_events.push_back(json {
+                {"event", "response.custom_tool_call_input.delta"},
+                {"data", json {
+                    {"type",    "response.custom_tool_call_input.delta"},
+                    {"delta",   output_item.at("input")},
+                    {"item_id", "fc_" + tool_call.id},
+                }},
+            });
+        }
         server_sent_events.push_back(json {
             {"event", "response.output_item.done"},
             {"data", json {
@@ -1555,6 +1637,10 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
 //
 void server_task_result_cmpl_partial::update(task_result_state & state) {
     is_updated = true;
+    if (is_begin) {
+        // The header marker emits no deltas. Leave the generation prompt for the first model output.
+        return;
+    }
     state.update_chat_msg(content, true, oaicompat_msg_diffs, false, &output_source);
 
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
@@ -1567,7 +1653,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     oai_resp_fc_id         = state.oai_resp_fc_id;
 
     // track if the accumulated message has any reasoning content
-    anthropic_has_reasoning = !state.chat_msg.reasoning_content.empty();
+    anthropic_has_reasoning = !state.chat_msg_sent.reasoning_content.empty();
 
     // Pre-compute state updates based on diffs (for next chunk)
     for (const common_chat_msg_diff & diff : oaicompat_msg_diffs) {
@@ -1581,10 +1667,42 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
             state.oai_resp_fc_id = diff.tool_call_delta.id;
         }
     }
+
+    // A custom tool's input streams as its text, taken from the arguments it is written in as far as they go. A call
+    // of a tool a code-mode exec declares opens as an exec call, whose input comes whole with the final result.
+    oai_resp_custom_inputs.clear();
+    oai_resp_custom_names.clear();
+    if (res_type == TASK_RESPONSE_TYPE_OAI_RESP && (!state.custom_tools.empty() || !state.code_mode.tools.empty())) {
+        const std::vector<common_chat_tool_call> & calls = state.chat_msg_sent.tool_calls;
+        for (const common_chat_msg_diff & diff : oaicompat_msg_diffs) {
+            const size_t i = diff.tool_call_index;
+            if (i < calls.size() && state.code_mode.has(calls[i].name)) {
+                oai_resp_custom_inputs.emplace_back(std::string());
+                oai_resp_custom_names.push_back(state.code_mode.exec);
+                continue;
+            }
+            if (i >= calls.size() || !oai_resp_custom_tool(state.custom_tools, calls[i].name)) {
+                oai_resp_custom_inputs.emplace_back();
+                oai_resp_custom_names.emplace_back();
+                continue;
+            }
+            oai_resp_custom_names.push_back(calls[i].name);
+            if (state.custom_input_sent.size() <= i) {
+                state.custom_input_sent.resize(i + 1, 0);
+            }
+            size_t & sent = state.custom_input_sent[i];
+            const std::string input = server_chat_custom_tool_input(calls[i].arguments, true);
+            oai_resp_custom_inputs.emplace_back(input.size() > sent ? input.substr(sent) : std::string());
+            sent = std::max(sent, input.size());
+        }
+    }
 }
 
 json server_task_result_cmpl_partial::to_json() {
     GGML_ASSERT(is_updated && "update() must be called before to_json()");
+    if (is_begin) {
+        return nullptr; // send only the HTTP headers and status code
+    }
     switch (res_type) {
         case TASK_RESPONSE_TYPE_NONE:
             return to_json_non_oaicompat();
@@ -1748,7 +1866,12 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
         });
     }
 
-    for (const common_chat_msg_diff & diff : oaicompat_msg_diffs) {
+    for (size_t d = 0; d < oaicompat_msg_diffs.size(); ++d) {
+        const common_chat_msg_diff & diff = oaicompat_msg_diffs[d];
+        // the input of a custom tool streams as its text (see update)
+        const std::optional<std::string> custom_input =
+            d < oai_resp_custom_inputs.size() ? oai_resp_custom_inputs[d] : std::nullopt;
+
         if (!diff.reasoning_content_delta.empty()) {
             if (!thinking_block_started) {
                 events.push_back(json {
@@ -1815,7 +1938,21 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
             });
         }
 
-        if (!diff.tool_call_delta.name.empty()) {
+        if (!diff.tool_call_delta.name.empty() && custom_input) {
+            events.push_back(json {
+                {"event", "response.output_item.added"},
+                {"data", json {
+                    {"type",  "response.output_item.added"},
+                    {"item", oai_resp_function_call(json {
+                        {"input",   ""},
+                        {"call_id", "fc_" + diff.tool_call_delta.id},
+                        {"type",    "custom_tool_call"},
+                        {"status",  "in_progress"},
+                    }, d < oai_resp_custom_names.size() ? oai_resp_custom_names[d] : diff.tool_call_delta.name)},
+                }},
+            });
+            oai_resp_fc_id = diff.tool_call_delta.id;
+        } else if (!diff.tool_call_delta.name.empty()) {
             events.push_back(json {
                 {"event", "response.output_item.added"},
                 {"data", json {
@@ -1831,7 +1968,18 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
             oai_resp_fc_id = diff.tool_call_delta.id;
         }
 
-        if (!diff.tool_call_delta.arguments.empty()) {
+        if (custom_input) {
+            if (!custom_input->empty()) {
+                events.push_back(json {
+                    {"event", "response.custom_tool_call_input.delta"},
+                    {"data", json {
+                        {"type",    "response.custom_tool_call_input.delta"},
+                        {"delta",   *custom_input},
+                        {"item_id", "fc_" + oai_resp_fc_id},
+                    }},
+                });
+            }
+        } else if (!diff.tool_call_delta.arguments.empty()) {
             events.push_back(json {
                 {"event", "response.function_call_arguments.delta"},
                 {"data", json {

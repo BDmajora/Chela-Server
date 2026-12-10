@@ -18,7 +18,7 @@ static server_prompt_checkpoint server_get_checkpoint(llama_context * ctx, int i
         /*.pos_min  = */ pos_min,
         /*.pos_max  = */ pos_max,
         /*.n_tokens = */ n_tokens,
-        /*.data     = */ std::vector<uint8_t>(checkpoint_size),
+        /*.data     = */ server_state_bytes(checkpoint_size),
     };
 
     const size_t n = llama_state_seq_get_data_ext(ctx, cur.data.data(), checkpoint_size, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -41,7 +41,7 @@ static server_prompt_checkpoint server_get_checkpoint_at(llama_context * ctx, in
         /*.pos_min  = */ pos_min,
         /*.pos_max  = */ (llama_pos) n_tokens - 1,
         /*.n_tokens = */ n_tokens,
-        /*.data     = */ std::vector<uint8_t>(checkpoint_size),
+        /*.data     = */ server_state_bytes(checkpoint_size),
     };
 
     const size_t n = llama_state_seq_get_data_at(ctx, cur.data.data(), checkpoint_size, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, n_tokens);

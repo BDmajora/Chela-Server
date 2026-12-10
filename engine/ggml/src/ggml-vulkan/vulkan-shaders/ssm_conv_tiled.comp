@@ -1,0 +1,118 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+#include "types.glsl"
+
+layout(constant_id = 0) const uint APPLY_SILU = 0;
+
+// Shared-memory tiled 1D depthwise convolution with channel-to-token transpose.
+// src0 is [ncs, nr, n_s] (time-contiguous), dst is [nr, n_t, n_s] (channel-contiguous).
+// Each workgroup loads a [TILE_C, TILE_T + nc - 1] tile coalesced along time, then
+// computes the convolution and writes [TILE_C, TILE_T] coalesced along channels.
+#define TILE_C 32u
+#define TILE_T 32u
+#define MAX_TILE_NC 8u
+// Odd stride >= TILE_T + MAX_TILE_NC - 1 (= 39) avoids shared memory bank conflicts
+// when consecutive lanes read sh_in[tid_x][t + k] across channels.
+#define TILE_T_STRIDE 41u
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Src0 { float src0[]; };
+layout(binding = 1) readonly buffer Src1 { float src1[]; };
+layout(binding = 2) buffer Dst { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint nb01; uint nb02;
+    uint nb11;
+    uint dst_nb0; uint dst_nb1; uint dst_nb2;
+    uint nc; uint ncs; uint nr; uint n_t; uint n_s;
+};
+
+shared float sh_in[TILE_C][TILE_T_STRIDE];
+
+void main() {
+    const uint c0 = gl_WorkGroupID.x * TILE_C;
+    const uint t0 = gl_WorkGroupID.y * TILE_T;
+    const uint i3 = gl_WorkGroupID.z;
+
+    if (c0 >= nr || t0 >= n_t || i3 >= n_s) {
+        return;
+    }
+
+    const uint tid_x = gl_LocalInvocationID.x;
+    const uint tid_y = gl_LocalInvocationID.y;
+
+    const uint s0_stride_c = nb01 / 4u;
+    const uint s0_seq_base = i3 * (nb02 / 4u);
+    const uint halo = nc - 1u;
+    const uint valid_t = min(TILE_T + halo, ncs - t0);
+
+    [[unroll]] for (uint y = 0u; y < 4u; ++y) {
+        const uint lc = tid_y + 8u * y;
+        const uint gc = c0 + lc;
+        if (gc < nr) {
+            const uint row_base = s0_seq_base + gc * s0_stride_c + t0;
+            if (tid_x < valid_t) {
+                sh_in[lc][tid_x] = src0[row_base + tid_x];
+            }
+            if (tid_x < halo && (TILE_T + tid_x) < valid_t) {
+                sh_in[lc][TILE_T + tid_x] = src0[row_base + TILE_T + tid_x];
+            }
+        }
+    }
+
+    barrier();
+
+    const uint i1 = c0 + tid_x;
+    if (i1 >= nr) {
+        return;
+    }
+
+    const uint src1_base = i1 * (nb11 / 4u);
+    const uint dst_seq_base = i3 * (dst_nb2 / 4u) + i1;
+    const uint dst_stride_t = dst_nb1 / 4u;
+
+    if (nc == 4u) {
+        const vec4 w = vec4(
+            src1[src1_base + 0u],
+            src1[src1_base + 1u],
+            src1[src1_base + 2u],
+            src1[src1_base + 3u]
+        );
+        [[unroll]] for (uint y = 0u; y < 4u; ++y) {
+            const uint lt = tid_y + 8u * y;
+            const uint i2 = t0 + lt;
+            if (i2 < n_t) {
+                float sum = dot(
+                    vec4(sh_in[tid_x][lt + 0u], sh_in[tid_x][lt + 1u], sh_in[tid_x][lt + 2u], sh_in[tid_x][lt + 3u]),
+                    w
+                );
+                if (APPLY_SILU != 0u) {
+                    sum = sum / (1.0f + exp(-sum));
+                }
+                dst[dst_seq_base + i2 * dst_stride_t] = sum;
+            }
+        }
+    } else {
+        float w[MAX_TILE_NC];
+        for (uint k = 0u; k < nc; ++k) {
+            w[k] = src1[src1_base + k];
+        }
+        [[unroll]] for (uint y = 0u; y < 4u; ++y) {
+            const uint lt = tid_y + 8u * y;
+            const uint i2 = t0 + lt;
+            if (i2 < n_t) {
+                float sum = 0.0f;
+                for (uint k = 0u; k < nc; ++k) {
+                    sum += sh_in[tid_x][lt + k] * w[k];
+                }
+                if (APPLY_SILU != 0u) {
+                    sum = sum / (1.0f + exp(-sum));
+                }
+                dst[dst_seq_base + i2 * dst_stride_t] = sum;
+            }
+        }
+    }
+}

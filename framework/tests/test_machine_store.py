@@ -7,6 +7,7 @@ import copy
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -47,7 +48,7 @@ def test_default_locations(tmp_path):
 
 
 def test_default_location_follows_this_host(tmp_path):
-    system = "darwin" if sys.platform == "darwin" else "linux"
+    system = {"darwin": "darwin", "win32": "windows"}.get(sys.platform, "linux")
     assert default_path(environ={}, home=tmp_path) == default_path(system, {}, tmp_path)
 
 
@@ -115,6 +116,23 @@ def test_lock_excludes_other_holders_and_is_reentrant(tmp_path):
         os.close(holder)
     with exclusive(path):
         pass
+
+
+def test_machine_profile_lock_remains_exclusive_across_threads(tmp_path):
+    path = tmp_path / "machine.json"
+    with exclusive(path), ThreadPoolExecutor(max_workers=1) as worker:
+        save(sample(), path)  # The owning thread can still save under the existing lock.
+        before = path.read_bytes()
+        next_sample = sample()
+        next_sample["created_utc"] = "2026-10-30T00:00:00Z"
+        pending = worker.submit(save, next_sample, path, wait_s=0)
+        with pytest.raises(LockBusy, match="another inferssd profile holds"):
+            pending.result(timeout=5)
+        assert path.read_bytes() == before
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(save, next_sample, path, wait_s=0).result(timeout=5)
+    assert load_current(path) == next_sample
 
 
 def identity():

@@ -70,13 +70,11 @@ int main(int argc, char ** argv) {
 
     LOG_INF("%s: loading model: %s\n", __func__, params.model.path.c_str());
 
-    mtmd::context_ptr ctx_mtmd;
     common_init_result_ptr llama_init;
+    mtmd::context_ptr ctx_mtmd;
     common_debug_cb_user_data cb_data;
 
-    llama_init = common_init_from_params(params);
-    {
-        auto * model = llama_init->model();
+    llama_init = common_init_from_params(params, [&](llama_model * model) {
         const char * clip_path = params.mmproj.path.c_str();
         mtmd_context_params mparams = mtmd_context_params_default();
         mparams.use_gpu          = params.mmproj_use_gpu;
@@ -96,6 +94,10 @@ int main(int argc, char ** argv) {
             LOG_ERR("Failed to load vision model from %s\n", clip_path);
             exit(1);
         }
+        return true;
+    });
+    if (!llama_init->model() || !llama_init->context()) {
+        return 1;
     }
 
     std::string input;

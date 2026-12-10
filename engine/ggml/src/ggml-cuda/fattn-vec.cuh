@@ -115,6 +115,7 @@ static __global__ void flash_attn_ext_vec(
     V += nb23*sequence + nb22*(head / gqa_ratio);
 
     const half * maskh  = (const half  *) (mask + nb33*(sequence % ne33) + nb31*ic0);
+    const bool is_range_mask = mask && (ne32 == FATTN_RANGE_MASK_NE32);
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
@@ -280,13 +281,44 @@ static __global__ void flash_attn_ext_vec(
         __syncthreads();
     }
 
-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
-    K     += blockIdx.y*nthreads * nb11;
-    V     += blockIdx.y*nthreads * nb21;
-    maskh += blockIdx.y*nthreads;
-    for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
+    int2 range_reg[ncols];
+    int k_VKQ_min = 0;
+    int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    if (is_range_mask) {
+        const int2 * mask_r = (const int2 *) maskh;
+        const int stride_r = nb31 / sizeof(int2);
+        int min_lo = ne11;
+        int max_hi = 0;
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            int2 rng = make_int2(0, 0);
+            if (ncols == 1 || ic0 + j < int(ne01.z)) {
+                rng = mask_r[j * stride_r];
+                rng.x = max(0, min(ne11, rng.x));
+                rng.y = max(0, min(ne11, rng.y));
+                if (rng.x < rng.y) {
+                    min_lo = min(min_lo, rng.x);
+                    max_hi = max(max_hi, rng.y);
+                } else {
+                    rng = make_int2(0, 0);
+                }
+            }
+            range_reg[j] = rng;
+        }
+        if (min_lo < max_hi) {
+            k_VKQ_min = (min_lo / nthreads) * nthreads;
+            k_VKQ_max = min(k_VKQ_max, min(ne11, ((max_hi + nthreads - 1) / nthreads) * nthreads));
+        } else {
+            k_VKQ_min = 0;
+            k_VKQ_max = 0;
+        }
+    }
+    K     += (int64_t(k_VKQ_min) + int64_t(blockIdx.y)*nthreads) * nb11;
+    V     += (int64_t(k_VKQ_min) + int64_t(blockIdx.y)*nthreads) * nb21;
+    maskh += (int64_t(k_VKQ_min) + int64_t(blockIdx.y)*nthreads);
+    for (int k_VKQ_0 = k_VKQ_min + blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
-             K += gridDim.y*nthreads*nb11, V += gridDim.y*nthreads*nb21, maskh += gridDim.y*nthreads) {
+             K += int64_t(gridDim.y)*nthreads*nb11, V += int64_t(gridDim.y)*nthreads*nb21, maskh += int64_t(gridDim.y)*nthreads) {
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
@@ -353,7 +385,14 @@ static __global__ void flash_attn_ext_vec(
                 }
 
                 if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                    sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                    if (is_range_mask) {
+                        const int k_col = k_VKQ_0 + i_KQ;
+                        if (k_col < range_reg[j].x || k_col >= range_reg[j].y) {
+                            sum = -INFINITY;
+                        }
+                    } else {
+                        sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                    }
                 }
 
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -717,7 +756,7 @@ static __global__ void flash_attn_ext_vec(
                     }
                 }
                 if (gridDim.y == 1) {
-                    dst_val /= KQ_sum[j_VKQ];
+                    dst_val = KQ_sum[j_VKQ] == 0.0f ? 0.0f : dst_val / KQ_sum[j_VKQ];
                 }
                 dst[(((sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head)*gridDim.y + blockIdx.y)*D + i0 + tid] = dst_val;
             }

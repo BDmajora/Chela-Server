@@ -1,4 +1,8 @@
 #include "models.h"
+#include "ssd/ple-reader.h"
+
+#include <algorithm>
+#include <optional>
 
 // get 2D slice view from a 3D tensor, the idx corresponds to the 3rd dim
 static ggml_tensor * ggml_view_2d_slice(ggml_context * ctx0, ggml_tensor * x, int idx) {
@@ -37,7 +41,40 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
         inp_per_layer = project_per_layer_inputs(inpL, inp_per_layer);
     }
 
+    // Shared-KV layers only read the earlier layers' KV. For ordinary single-sequence
+    // generation their other query rows cannot contribute to an output or a later KV write.
+    const int first_shared = hparams.n_layer_kv_from_start;
+    const bool prune_shared = first_shared > 0 && first_shared < n_layer && n_outputs < n_tokens &&
+            cparams.n_seq_max == 1 && ubatch.token && hparams.n_pos_per_embd() == 1 &&
+            !cparams.embeddings && !cparams.embeddings_nextn &&
+            std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
+                         [](bool requested) { return requested; });
+    std::optional<llm_graph_input_attn_kv_iswa> shared_attn;
+    int64_t n_rows = n_tokens;
+
     for (int il = 0; il < n_layer; ++il) {
+        if (prune_shared && il == first_shared) {
+            inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
+            if (n_outputs == 0) {
+                break; // all KV writes are already in the graph
+            }
+
+            n_rows = n_outputs;
+            inp_pos = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0,
+                    ggml_reshape_2d(ctx0, inp_pos, 1, n_tokens), inp_out_ids), n_rows);
+
+            // The registered graph input still fills the full masks for the KV-writing layers.
+            // Keep the backend's mask precision (get_rows promotes floating-point rows to F32).
+            auto select_mask = [&](ggml_tensor * mask) {
+                ggml_tensor * rows = ggml_get_rows(ctx0, mask, inp_out_ids);
+                return rows->type == mask->type ? rows : ggml_cast(ctx0, rows, mask->type);
+            };
+            shared_attn.emplace(*inp_attn);
+            shared_attn->self_kq_mask_cnv = select_mask(inp_attn->get_kq_mask());
+            shared_attn->self_kq_mask_swa_cnv = select_mask(inp_attn->get_kq_mask_swa());
+            inp_attn = &*shared_attn;
+        }
+
         const int64_t n_embd_head = hparams.n_embd_head_k(il);
         GGML_ASSERT(n_embd_head == hparams.n_embd_head_v(il));
 
@@ -65,7 +102,7 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
             Qcur = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s);
             cb(Qcur, "Qcur", il);
 
-            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
+            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_rows);
 
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
             cb(Qcur, "Qcur_normed", il);
@@ -109,8 +146,7 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
                     Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
         }
 
-        // TODO @ngxson : strip unused token right after the last KV layer to speed up prompt processing
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (!prune_shared && il == n_layer - 1 && inp_out_ids) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
@@ -209,8 +245,7 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
 
             ggml_tensor * inp_this_layer = ggml_view_2d_slice(ctx0, inp_per_layer, il); // [n_embd_per_layer, n_tokens]
 
-            // TODO @ngxson : improve this
-            if (il == n_layer - 1 && inp_out_ids) {
+            if ((prune_shared && il >= first_shared) || (il == n_layer - 1 && inp_out_ids)) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
             }
 
@@ -271,7 +306,26 @@ ggml_tensor * llm_build_gemma4_iswa::build_inp_per_layer() {
         ggml_set_input(inp->tokens);
         res->t_inp_tokens = inp->tokens;
 
-        inp_per_layer = ggml_get_rows  (ctx0, model.per_layer_tok_embd, inp->tokens);
+        const size_t region_idx = (ple_reader && sched && backend_cpu &&
+                                   model.per_layer_tok_embd &&
+                                   ssd::ple_reader::should_use_direct(n_tokens, n_tokens, model.per_layer_tok_embd->ne[0]) &&
+                                   ssd::ple_reader::supports_tensor(model.per_layer_tok_embd))
+            ? ple_reader->find_region(model.per_layer_tok_embd)
+            : SIZE_MAX;
+        if (region_idx != SIZE_MAX) {
+            inp->table          = model.per_layer_tok_embd;
+            inp->ple_reader     = ple_reader;
+            inp->ple_region_idx = region_idx;
+            ggml_tensor * args[] = { model.per_layer_tok_embd, inp->tokens };
+            inp_per_layer = ggml_custom_4d(
+                ctx0, GGML_TYPE_F32, model.per_layer_tok_embd->ne[0], n_tokens, 1, 1,
+                args, 2, ssd::ple_reader::ggml_op, /*n_tasks=*/1,
+                ple_reader->region_op_context(region_idx));
+            ggml_backend_sched_set_tensor_backend(sched, inp->tokens, backend_cpu);
+            ggml_backend_sched_set_tensor_backend(sched, inp_per_layer, backend_cpu);
+        } else {
+            inp_per_layer = ggml_get_rows(ctx0, model.per_layer_tok_embd, inp->tokens);
+        }
         inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_per_layer, n_layer, n_tokens);
         inp_per_layer = ggml_scale     (ctx0, inp_per_layer, tok_embd_scale);
         cb(inp_per_layer, "inp_per_layer_selected", -1);

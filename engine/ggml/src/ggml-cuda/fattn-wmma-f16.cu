@@ -92,9 +92,10 @@ static __global__ void flash_attn_ext_f16(
     const float * Q_f    = (const float *) (Q    + nb03* sequence         + nb02* head              + nb01*ic0);
     const half  * K_h    = (const half  *) (K    + nb13* sequence         + nb12*(head / gqa_ratio));
     const half  * V_h    = (const half  *) (V    + nb13* sequence         + nb12*(head / gqa_ratio)); // K and V have same shape
-    const half  * maskh  = (const half  *) (mask + nb33*(sequence % ne33)                           + nb31*ic0);
+    const half  * maskh  = (const half  *) (mask + nb33*(sequence % ne33)                           + int64_t(nb31)*ic0);
     const half2 * mask2  = (const half2 *)  maskh;
     const float * sinksf = (const float *) sinks;
+    const bool is_range_mask = mask && (ne32 == FATTN_RANGE_MASK_NE32);
 
     const int stride_Q  = nb01 / sizeof(float);
     const int stride_KV = nb11 / sizeof(half);
@@ -188,8 +189,48 @@ static __global__ void flash_attn_ext_f16(
     __syncthreads();
 
     // Iterate over ne11 == previous tokens:
-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
-    for (int k_VKQ_0 = blockIdx.y*FATTN_KQ_STRIDE; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*FATTN_KQ_STRIDE) {
+    int k_VKQ_min = 0;
+    int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    int2 range_reg[ncols/nwarps];
+    if (is_range_mask) {
+        const int2 * mask_r = (const int2 *) maskh;
+        const int stride_r = nb31 / sizeof(int2);
+#pragma unroll
+        for (int j0 = 0; j0 < ncols; j0 += nwarps) {
+            const int j = j0 + threadIdx.y;
+            int2 rng = make_int2(0, 0);
+            if (ic0 + j < int(ne01.z)) {
+                rng = mask_r[j * stride_r];
+                rng.x = max(0, min(ne11, rng.x));
+                rng.y = max(0, min(ne11, rng.y));
+                if (rng.x >= rng.y) {
+                    rng = make_int2(0, 0);
+                }
+            }
+            range_reg[j0/nwarps] = rng;
+        }
+        int min_lo = ne11;
+        int max_hi = 0;
+        for (int j = 0; j < ncols; ++j) {
+            if (ic0 + j < int(ne01.z)) {
+                const int2 r = mask_r[j * stride_r];
+                const int lo = max(0, min(ne11, r.x));
+                const int hi = max(0, min(ne11, r.y));
+                if (lo < hi) {
+                    min_lo = min(min_lo, lo);
+                    max_hi = max(max_hi, hi);
+                }
+            }
+        }
+        if (min_lo < max_hi) {
+            k_VKQ_min = (min_lo / FATTN_KQ_STRIDE) * FATTN_KQ_STRIDE;
+            k_VKQ_max = min(k_VKQ_max, min(ne11, ((max_hi + FATTN_KQ_STRIDE - 1) / FATTN_KQ_STRIDE) * FATTN_KQ_STRIDE));
+        } else {
+            k_VKQ_min = 0;
+            k_VKQ_max = 0;
+        }
+    }
+    for (int k_VKQ_0 = k_VKQ_min + blockIdx.y*FATTN_KQ_STRIDE; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*FATTN_KQ_STRIDE) {
         // Calculate tile of KQ:
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < FATTN_KQ_STRIDE; i_KQ_0 += KQ_stride_tc) {
@@ -239,8 +280,17 @@ static __global__ void flash_attn_ext_f16(
                 for (int k0 = 0; k0 < FATTN_KQ_STRIDE; k0 += warp_size) {
                     const int k = k0 + threadIdx.x;
 
-                    KQ_f_tmp[k0/warp_size] += mask && ic0 + j < int(ne01.z) ?
-                        __half2float(slopeh*maskh[j*(nb31/sizeof(half)) + k_VKQ_0 + k]) : 0.0f;
+                    if (mask && ic0 + j < int(ne01.z)) {
+                        if (is_range_mask) {
+                            const int2 rng = range_reg[j0/nwarps];
+                            const int k_col = k_VKQ_0 + k;
+                            if (k_col < rng.x || k_col >= rng.y) {
+                                KQ_f_tmp[k0/warp_size] = -INFINITY;
+                            }
+                        } else {
+                            KQ_f_tmp[k0/warp_size] += __half2float(slopeh*maskh[j*(nb31/sizeof(half)) + k_VKQ_0 + k]);
+                        }
+                    }
                     KQ_max_new = max(KQ_max_new, KQ_f_tmp[k0/warp_size] + FATTN_KQ_MAX_OFFSET);
                 }
                 KQ_max_new = warp_reduce_max<warp_size>(KQ_max_new);
@@ -292,7 +342,17 @@ static __global__ void flash_attn_ext_f16(
                 for (int k0 = 0; k0 < FATTN_KQ_STRIDE/2; k0 += warp_size) {
                     const int k = k0 + threadIdx.x;
 
-                    KQ2_tmp[k0/warp_size] += mask && ic0 + j < int(ne01.z) ? slope2*mask2[(j*ne11 + k_VKQ_0)/2 + k] : make_half2(0.0f, 0.0f);
+                    if (mask && ic0 + j < int(ne01.z)) {
+                        if (is_range_mask) {
+                            const int2 rng = range_reg[j0/nwarps];
+                            const int k_col0 = k_VKQ_0 + 2*k;
+                            const float rm0 = (k_col0     < rng.x || k_col0     >= rng.y) ? -INFINITY : 0.0f;
+                            const float rm1 = (k_col0 + 1 < rng.x || k_col0 + 1 >= rng.y) ? -INFINITY : 0.0f;
+                            KQ2_tmp[k0/warp_size] += make_half2(rm0, rm1);
+                        } else {
+                            KQ2_tmp[k0/warp_size] += slope2*mask2[(j*ne11 + k_VKQ_0)/2 + k];
+                        }
+                    }
                     KQ_max_new = ggml_cuda_hmax2(KQ_max_new, KQ2_tmp[k0/warp_size]);
                 }
                 KQ_max_new = __half2half2(warp_reduce_max<warp_size>(ggml_cuda_hmax(__low2half(KQ_max_new), __high2half(KQ_max_new))));
@@ -474,7 +534,7 @@ static __global__ void flash_attn_ext_f16(
             }
             float dst_val = VKQ[j_VKQ*D_padded + i];
             if (gridDim.y == 1) {
-                dst_val /= KQ_rowsum_j;
+                dst_val = KQ_rowsum_j == 0.0f ? 0.0f : dst_val / KQ_rowsum_j;
             }
             dst[j_dst_unrolled*D + i] = dst_val;
         }

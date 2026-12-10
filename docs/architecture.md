@@ -12,68 +12,56 @@ flowchart LR
     I --> R[RAM expert cache]
     E --> R
     R --> C[CPU expert compute]
-    R --> G[Linux CUDA expert tier]
+    R --> G[CUDA or ROCm expert VRAM tier]
+    R --> L[GPU lane: Vulkan or Metal]
     C --> O[Model output]
     G --> O
-    D[Dense compute: Metal or CUDA] --> O
+    L --> O
+    D[Dense compute: Metal, CUDA, ROCm or Vulkan] --> O
 ```
 
 ## Expert sources and caching
 
-Source indexes locate expert byte ranges in the original GGUF files or a matching v1 expert pack. Indexing GGUF headers does not copy the model payload. Packs group expert slices by layer and expert with **4 KiB alignment**, preserving the existing quantized bytes. The v1 format has no checkpoint fingerprint, so keep each pack paired with its source checkpoint.
+Source indexes locate expert byte ranges in the model's GGUF files, a matching v1 expert pack, or an alias index of other files. The engine indexes GGUF files from their headers with ggml's own reader, without copying the payload. The framework reads no GGUF file: before a launch it asks the server for the model's facts (`inferssd-server --ssd-model-facts MODEL`), which the engine builds by the steps of its load, the routed experts' layout among them, without reading a weight or starting a backend. Packs group expert slices by layer and expert with **4 KiB alignment**, preserving the existing quantized bytes. The v1 format has no checkpoint fingerprint, so keep each pack paired with its source checkpoint.
 
-The runtime owns immutable source metadata, readers, host-budget accounting and telemetry for each context. Executors borrow those services. Linux, macOS and Windows run configured experts on the same CPU sink, which reads through the OS read ring (`io_uring` on Linux, IoRing on Windows, persistent reader threads with `F_NOCACHE` on macOS) into its RAM cache; with CUDA, or with HIP on AMD GPUs (the `linux-rocm` preset builds the same tier sources through ggml's CUDA-to-HIP names), Linux adds the GPU cache tier. A GPU backend without that tier, such as Metal, runs the dense layers, and the sink computes every routed expert on the CPU. Device and source validation remains necessary for the selected configuration.
+The runtime owns immutable source metadata, readers, host-budget accounting and telemetry for each context. Executors borrow those services. Linux, macOS and Windows run configured experts on the same CPU sink, which reads through the OS read ring (`io_uring` on Linux, IoRing on Windows, persistent reader threads with `F_NOCACHE` on macOS) into its RAM cache; with CUDA, or ROCm for an AMD GPU, the GPU cache tier joins it. A GPU backend without that tier, such as Metal, runs the dense layers, and the sink computes the routed experts on the CPU, but for a prompt's heavy experts on a GPU that shares host memory ([the GPU lane](#the-gpu-lane)). Device and source validation remains necessary for the selected configuration.
 
-## Expert prediction
+## The GPU lane
 
-Each context's sink keeps a request-level expert predictor (`ggml-ssd/place/expert-trace.h`, typed `trace.*` settings). It sees the routes of every prompt through grouped prefill and the selections of every decode token, and when a request's decode starts it predicts the rate at which each routed expert of each layer will be selected per token. Five sources are mixed:
+A GPU that shares host memory and has no CUDA tier takes the heavy experts of a prompt pass through the graph lane (`ggml/src/ggml-ssd/gpu/graph-lane.cpp`), on Vulkan and Metal alike. The lane is written over the ordinary ggml backend interface: it reads the weights in place from the read ring, runs up, gate, the activation and down as one graph over the experts whose reads have landed, and adds the rows into the pass's output. An expert with many tokens costs the GPU far less than the CPU: one matrix is read once for all its rows.
 
-| Source | What it predicts from | After |
-| --- | --- | --- |
-| prompt | the experts the request's own prefill routed: decode keeps to the domain of its prompt | DoMoE (IJCAI 2026), prefill-stage domain prediction |
-| traced | the decodes of earlier requests whose prompts routed alike: expert activation matrices kept in a bounded collection, matched by mean per-layer cosine similarity, the least matched replaced first | MoE-Infinity (arXiv:2401.14361), request-level activation tracing |
-| last | the previous request's decode: consecutive turns of one conversation | |
-| profile | a decayed usage profile of every request, kept across runs in `trace.file` | moe-cache usage profiles (warm start) |
-| uniform | every expert alike, so that no rate is zero | |
+The sink's cost table chooses the experts, from the lines it measures while the pass runs, exactly as it does for the CUDA tier. The lane holds nothing across layers, so decode stays on the CPU, where one row per expert favours it, and the host budget is unchanged. A pass limited by the drive moves little: its compute is already hidden behind its reads.
 
-The mixture weights are fitted online to the selections decode makes (online EM for mixture weights); a source with no data for a layer drops out of that layer's mixture. With `trace.prior` the GPU tier starts the request's decode from the predicted rates, turned into the decayed selection counts they would have left (`vram_slot_table::set_prior`), instead of the previous request's heat. Its admissions and evictions then price the experts the request is expected to use as if it had already used them, under the same cost rule as before, and the request's own selections take over within a few half-lives. A prior changes which experts the tier holds, never a result. The RAM cache takes the same prediction for the experts above each layer's mean rate. A replay of a synthetic multi-domain request stream through the slot table (`test-kimi-vram-prior-replay`) is the model-free check of the mechanism; gains on a real model are device measurements.
+The first successful graph containing a new weight-format pair, geometry, activation kind or exact expert row count stays out of the steady cost fit. Its execution time and expert/route counts remain in the request's measurements; later graphs of warmed shapes supply fit observations.
 
-Within a token, the next layer's router is known before the layer runs: its gate takes the current layer's output, and the sink reads ahead what the hint predicts. With `vram.lookahead` the highest-ranked of those experts also go from RAM to the GPU tier ahead of their selection, as far as the measured uploads fit in the measured time to the next layer (`vram_slot_table::reserve_lookahead`). The admission's expected hits are weighed by how often that rank of the hint proves right, measured per rank, so a poor hint admits nothing.
-
-Two optional mechanisms are approximate, and `decode.drop_mass` and `vram.warm_mib` keep them off by default. Expert drop skips, per token and layer, the cold experts of least routing weight, within a budget of that weight, and scales the rest back to the original sum (MoE-Infinity's measured tolerance of low-mass experts, moe-cache's expert skip). The warm pool (`vram-warm-pool.h`) follows DynaExq's hot-high, cold-low precision without its online retraining: when the slot table evicts an expert the device requantizes it in place to Q4_0 or Q2_0 and keeps serving it at that precision, the most recently evicted staying, until the ordinary admission rule promotes it. Each conversion's readers and the upload that overwrites its slot wait for it on an event, so nothing stalls the sink's thread.
-
-Grouped prefill moves to the GPU the experts whose computation saves the most CPU time, and its GPU lane runs them in Johnson's order for the two-stage flow shop of their copies and computations where the pipeline model ends sooner (ES-MoE's expert-level scheduling, PMLR 235). With one expert size every copy is equal and that is the order by routes in which they are chosen.
-
-The tier's upload streams and compute stream already overlap: a deferred upload runs on its own stream and thread while the layer computes, and a layer's next prepare waits only for what it needs (DeepSpeed-FastGen's overlapped streams and ZeRO-Inference's host offload, in the tier's own form).
+`vram.budget = 0` keeps every expert on the CPU. A pass whose working memory the host budget refuses stays on the CPU by itself. The lane supplies F32 input tensors to ggml, but quantized weight kernels may quantize the input and hidden activations internally for integer dot products. CPU and lane rows can differ with the backend's precision, and the plan depends on measured times, so a reply can differ between runs where the lane is in use.
 
 ## Threads
 
-CPU compute runs on one pool, ggml's threadpool, for dense and expert work alike. A sink node is an ordinary multi-threaded ggml op: every CPU-backend thread of the graph enters it, thread 0 opens a call for the node's thread count and runs the layer, and the other threads join the call as its compute participants until it closes. Each compute phase splits its rows over the participants, by atomic row chunks or explicit row weights; a decode phase uses the first N of them, where N is all of them or the number that fits the fastest CPU cluster, whichever measures faster, or `cpu.decode_participants`. Grouped prefill and the cache executor dispatch through the same phases. The participants take no lock: thread 0 publishes each phase in one atomic word, and the others park on it through the OS's wait-on-address primitive between phases, so one wake reaches all of them.
+CPU compute runs on one pool, ggml's threadpool, for dense and expert work alike. A sink node is an ordinary multi-threaded ggml op: every CPU-backend thread of the graph enters it, thread 0 opens a call for the node's thread count and runs the layer, and the other threads join the call as its compute participants until it closes. Each compute phase splits its rows over the participants, by atomic row chunks or explicit row weights; a decode phase uses all of them, or the first `cpu.decode_participants`. A call closes only once every thread of the node has joined it and ggml's barrier after the node waits for each one, so the launch sizes the decode pool to the fewest threads that stream the experts' weights at the best measured rate: past that, memory bandwidth adds nothing and each thread only adds a wait. Between decode tokens the sink also measures the busy time of the CPUs the process may run on that the graph's threads did not take (the GPU backend's threads, the reads, other processes): a decode graph then runs on the pool's threads less that many CPUs, rounded up, and the threads it leaves out wait without polling, since another thread taking a graph thread's CPU would hold that layer's barrier. Grouped prefill and the cache executor dispatch through the same phases. The participants take no lock: thread 0 publishes each phase in one atomic word, and the others poll it for up to 3 ms after a phase, then park on it through the OS's wait-on-address primitive, so one wake reaches all of them.
 
 Placement is ggml's. `-t` and `-tb` set the decode and batch thread counts, `-C` and `-Cb` their CPU masks, and `--cpu-strict` and `--cpu-strict-batch` place thread i on the i-th CPU of its mask in increasing order; `--prio` and `--poll` set priority and polling. The sink keeps only its own I/O thread, its prefetch readers and, on unified memory, a watch thread, all placed by `cpu.io_cpus`.
 
-The CUDA cache tier's worker and upload threads run with thread 0, which waits for them: the sink gives the tier thread 0's CPUs at its first layer on the tier and again whenever they change, so with `--cpu-strict` they share thread 0's core.
+Thread 0 launches a decode layer's work on the CUDA cache tier itself. The tier's worker and upload threads run on the process's CPUs other than thread 0's (all of them when none is left), set at the tier's first layer and again whenever thread 0's change.
 
 ## Batching
 
-Prompt batching lets tokens share weight access. `inferssd launch --batch` and `--ubatch` set the native batch and micro-batch capacities. The Linux controller consumes native telemetry to inform placement and prefill decisions; see [controller observations](architecture/controller-observations.md).
-
-On macOS the launcher supports static settings only; it does not include an online adaptive controller. The settings used in the recorded Mac benchmark runs are listed in [benchmark methodology](benchmark.md#engine-configurations).
+Prompt batching lets tokens share weight access. The launch strategy sets the native batch and micro-batch capacities. Each launch's settings stay fixed while it runs; the engine itself sizes its caches to the machine as it goes. A run's native events record placement and prefill; see [native observations](architecture/native-observations.md). The settings used in the recorded Mac benchmark runs are listed in [benchmark methodology](benchmark.md#engine-configurations).
 
 ## Modules
 
-The runtime extends the bundled llama.cpp snapshot. Its integration points are listed in [upstream patches](development/upstream-patches.md).
+The runtime extends the llama.cpp snapshot bundled under `engine/`: commit `8884f83` in the history of `main`, which imports upstream llama.cpp `f42e29fdf1`. [NOTICE](../NOTICE) lists its attribution and the code ported from other sources. InferSSD does not move the snapshot to a newer llama.cpp as a whole. It ports each upstream change it needs on its own, and the commit that ports it names the upstream commit, so `git log --grep=<upstream commit>` finds it. `git diff 8884f83:<path> HEAD:engine/<path>` shows how a bundled file differs from the snapshot.
 
 | Layer | Directory | Owns |
 | --- | --- | --- |
-| Core | `engine/ggml/src/ggml-ssd/store` | Immutable per-context source indexes and explicit pack/alias parsing |
-| Core | `engine/ggml/src/ggml-ssd/io` | Independent syscall and liburing readers; portable pread |
+| Core | `engine/ggml/src/ggml-ssd/store` | Immutable per-context source indexes (GGUF headers, packs, alias indexes) and the expert layout: each routed layer's format and every expert role's place, described once at load for every executor |
+| Core | `engine/ggml/src/ggml-ssd/io` | One read ring per OS (io_uring through system calls, IoRing, reader threads), an instance per reader; portable pread |
 | Core | `engine/ggml/src/ggml-ssd/host` | Process host arbiter, per-context leases, expert cache and page accounting |
-| Core | `engine/ggml/src/ggml-ssd/place` | Shared placement cost evaluation, learning state, prefetch decisions and request-level expert prediction |
-| Core | `engine/ggml/src/ggml-ssd/stream` | Expert ranges, dense lookahead, seed ordering and copy observations |
+| Core | `engine/ggml/src/ggml-ssd/place` | Shared placement cost evaluation, learning state and prefetch decisions |
+| Core | `engine/ggml/src/ggml-ssd/stream` | The weights a context keeps in host memory or on the drive, streamed to its GPU for each graph: the device ring their copies land in, ahead of their use, and their counters |
 | Core | `engine/ggml/src/ggml-ssd/settings`, `telemetry` | Immutable validated settings, source receipts and owned JSONL writers |
-| Executors | `engine/ggml/src/ggml-cpu/ssd`, `engine/ggml/src/ggml-cuda/ssd` | CPU scheduling and compute; GPU tier (CUDA and HIP), staging, events and format kernels |
-| Runtime | `engine/src/ssd` | Context assembly, backend registry binding, model sources, model adaptation, graph admission and diagnostics |
+| Executors | `engine/ggml/src/ggml-cpu/ssd`, `engine/ggml/src/ggml-cuda/ssd` | CPU scheduling and compute; the VRAM tier, staging, events and format kernels, built into the CUDA backend and, from the same sources, the HIP backend for AMD GPUs |
+| Runtime | `engine/src/ssd` | Context assembly, backend registry binding, model sources, model adaptation, graph admission and diagnostics; a model's facts from its headers alone (`--ssd-model-facts`), which the launch strategy reads; where a model without routed experts keeps its layers (the GPU's memory as far as it has room, else pinned host memory within the host budget, else the drive) |
 | llama extensions | `engine/src/inferssd` | KV state codecs and positional state serialization |
 | Common | `engine/common/inferssd` | CLI glue, model chat parsing, reasoning budgets |
 | Server | `engine/tools/server/inferssd` | Prompt cache, checkpoints and request lifecycle |
@@ -91,13 +79,13 @@ Run `python3 scripts/inferssd/check-layering.py` to check these boundaries.
 
 ## Runtime ownership
 
-The context owns sources, host registration, the telemetry writer, transport and diagnostics; executors borrow them. Graph failure fences outstanding seed consumers before reset. A precompute transaction restores touched and purged KV metadata without allocating, and it ends before compute submission. Stateful memory that cannot roll back a submitted failure clears the affected sequences for checkpoint restore or replay. Backend destruction quiesces transport before destroying CUDA streams. The writer and source descriptors close after all borrowers stop.
+The context owns sources, host registration, the telemetry writer, transport and diagnostics; executors borrow them. A precompute transaction restores touched and purged KV metadata without allocating, and it ends before compute submission. Stateful memory that cannot roll back a submitted failure clears the affected sequences for checkpoint restore or replay. Backend destruction quiesces transport before destroying CUDA streams. The writer and source descriptors close after all borrowers stop.
 
 Allocation admission precedes allocation and first touch; committed allocations invalidate learning intervals when they are later freed or replaced. An admission that does not fit first has the context's expert caches give room back: the executor registers their reclaimer with the context's host client, so every allocation, including the CPU backend's work buffer, gets that room without asking for it. Linux uses finite cgroup constraints; macOS and Windows use the process envelope described in [configuration](configuration.md).
 
 ## Settings and deployment
 
-Production configuration uses the typed `inferssd-settings 1` format described in [configuration](configuration.md). Retired environment names are rejected by name without reporting their values. Only `INFERSSD_DEBUG` and `INFERSSD_TRACE_DIR` are observation channels, and trace or profile output requires an owned telemetry writer. Options inherited from llama.cpp keep their upstream behavior.
+Production configuration uses the typed `inferssd-settings 1` format described in [configuration](configuration.md). Retired environment names are rejected by name without reporting their values. Only `INFERSSD_DEBUG` and `INFERSSD_TRACE_DIR` are observation channels, and trace or profile output requires an owned telemetry writer. The server's `INFERSSD_USAGE_DIR` selects where it records [usage events](usage-events.md) for its host. Options inherited from llama.cpp keep their upstream behavior.
 
 Deployment paths and capabilities are declared as explicit [engine resources](engine-resources.md), so the installed framework needs no source checkout. Native probes live in `engine/tools/inferssd-probe` and run only when requested.
 

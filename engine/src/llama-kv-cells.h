@@ -17,7 +17,8 @@ struct llama_kv_cell_ext {
     llama_pos x = 0;
     llama_pos y = 0;
 
-    // when tok = LLAMA_TOKEN_NULL when the cell is produced by embedding input (i.e. multimodal)
+    // tok = LLAMA_TOKEN_NULL when the cell is produced by embedding input (i.e. multimodal), except in a model with
+    // PLE n-gram embeddings, where such a cell holds the image token (ple_image_token_id, else ple_eos_token_id)
     // use case: n-gram embeddings hash
     llama_token tok = LLAMA_TOKEN_NULL;
 
@@ -117,6 +118,7 @@ public:
         }
         has_shift = saved.has_shift;
         saved.owner = nullptr;
+        seq_range_invalidate_all();
         return true;
     }
 
@@ -134,6 +136,7 @@ public:
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
+            seq_range[s] = seq_range_t{};
         }
     }
 
@@ -156,6 +159,26 @@ public:
         seq.resize(n);
 
         reset();
+    }
+
+    // n cells, the ones held keeping what they hold and the new ones empty
+    void grow(uint32_t n) {
+        assert(n >= pos.size());
+
+        pos.resize(n, -1);
+        ext.resize(n);
+        shift.resize(n, 0);
+        seq.resize(n);
+    }
+
+    // the first n cells, the ones past them holding nothing
+    void shrink(uint32_t n) {
+        assert(n <= pos.size() && used_max_p1() <= n);
+
+        pos.resize(n);
+        ext.resize(n);
+        shift.resize(n);
+        seq.resize(n);
     }
 
     bool is_empty(uint32_t i) const {
@@ -223,6 +246,8 @@ public:
             assert(shift[idx] == 0);
         }
 
+        res.seq_range_invalidate_all();
+
         return res;
     }
 
@@ -241,6 +266,8 @@ public:
 
             assert(shift[idx] == 0);
         }
+
+        res.seq_range_invalidate_all();
 
         return res;
     }
@@ -274,6 +301,8 @@ public:
 
             assert(shift[idx] == 0);
         }
+
+        seq_range_invalidate_all();
     }
 
     // set the state of cells [idxs[0], idxs[1], ..., idxs[idxs.size() - 1])
@@ -305,12 +334,20 @@ public:
 
             assert(shift[idx] == 0);
         }
+
+        seq_range_invalidate_all();
     }
 
     // clear a non-empty cell
     void rm(uint32_t i) {
         assert(i < pos.size());
         assert(pos[i] != -1);
+
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (seq[i].test(s)) {
+                seq_range_on_rm(s, i);
+            }
+        }
 
         seq_pos_rm(i);
         seq[i].reset();
@@ -329,6 +366,8 @@ public:
         assert(seq[i].test(seq_id));
         assert(pos[i] != -1);
         assert(seq_id >= 0);
+
+        seq_range_on_rm(seq_id, i);
 
         seq[i].reset(seq_id);
         seq_pos_dec(seq_id, i);
@@ -351,6 +390,11 @@ public:
         assert(i < pos.size());
 
         if (seq[i].test(seq_id)) {
+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                if (s != seq_id && seq[i].test(s)) {
+                    seq_range_on_rm(s, i);
+                }
+            }
             seq_pos_rm(i);
             seq[i].reset();
 
@@ -361,6 +405,11 @@ public:
         }
 
         if (seq[i].any()) {
+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                if (seq[i].test(s)) {
+                    seq_range_on_rm(s, i);
+                }
+            }
             seq_pos_rm(i);
             seq[i].reset();
 
@@ -435,6 +484,7 @@ public:
 
         seq[i].set(seq_id);
         seq_pos_inc(seq_id, i);
+        seq_range_on_add(seq_id, i);
     }
 
     // return the sequence id of this cell
@@ -523,6 +573,13 @@ public:
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
         assert(i < ext.size());
         ext[i] = p;
+        if (seq[i].any()) {
+            for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                if (seq[i].test(s)) {
+                    seq_range[s].valid = false;
+                }
+            }
+        }
     }
 
     // pos[i] = pos[i] + d
@@ -531,6 +588,12 @@ public:
     bool pos_add(uint32_t i, llama_pos d) {
         assert(i < pos.size());
         assert(pos[i] != -1);
+
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (seq[i].test(s)) {
+                seq_range[s].valid = false;
+            }
+        }
 
         seq_pos_rm(i);
 
@@ -561,6 +624,12 @@ public:
         assert(i < pos.size());
         assert(pos[i] != -1);
 
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (seq[i].test(s)) {
+                seq_range[s].valid = false;
+            }
+        }
+
         const llama_pos p_old = pos[i];
 
         seq_pos_rm(i);
@@ -571,6 +640,98 @@ public:
         seq_pos_add(i);
 
         has_shift = true;
+    }
+
+    struct seq_range_t {
+        bool valid      = true;
+        bool contiguous = true;
+        bool empty      = true;
+        bool unit_step  = true;
+        bool mono_2d    = true;
+
+        uint32_t  c_lo   = 0;
+        uint32_t  c_hi   = 0;
+        llama_pos pos_lo = 0;
+        llama_pos pos_hi = 0;
+    };
+
+    // Exact cached summary of whether sequence s occupies a single contiguous cell range [c_lo, c_hi)
+    // with monotonically non-decreasing positions (and monotonic 2D M-RoPE coordinates when positions tie).
+    // O(1) on normal append/prefix-evict/suffix-trim.
+    const seq_range_t & seq_range_get(llama_seq_id s) const {
+        assert(s >= 0 && s < LLAMA_MAX_SEQ);
+
+        auto & r = seq_range[s];
+        if (r.valid) {
+            return r;
+        }
+
+        r.valid = true;
+        if (seq_pos[s].empty()) {
+            r.contiguous = true;
+            r.empty      = true;
+            r.unit_step  = true;
+            r.mono_2d    = true;
+            r.c_lo       = 0;
+            r.c_hi       = 0;
+            r.pos_lo     = 0;
+            r.pos_hi     = 0;
+            return r;
+        }
+
+        const uint32_t j_begin = used_min();
+        const uint32_t j_end   = used_max_p1();
+
+        int               state      = 0;
+        uint32_t          c_lo       = 0;
+        uint32_t          c_hi       = 0;
+        llama_pos         prev_pos   = 0;
+        llama_kv_cell_ext prev_ext   = {};
+        bool              unit_step  = true;
+        bool              mono_2d    = true;
+        bool              contiguous = true;
+
+        for (uint32_t j = j_begin; j < j_end; ++j) {
+            if (pos[j] != -1 && seq[j].test(s)) {
+                if (state == 2) {
+                    contiguous = false;
+                    break;
+                }
+                const llama_pos p0 = pos[j];
+                if (state == 0) {
+                    c_lo     = j;
+                    prev_pos = p0;
+                    prev_ext = ext[j];
+                    state    = 1;
+                } else {
+                    if (p0 < prev_pos) {
+                        contiguous = false;
+                        break;
+                    }
+                    if (p0 == prev_pos && prev_ext.is_2d_gt(ext[j].x, ext[j].y)) {
+                        mono_2d = false;
+                    }
+                    if (p0 != prev_pos + 1) {
+                        unit_step = false;
+                    }
+                    prev_pos = p0;
+                    prev_ext = ext[j];
+                }
+                c_hi = j + 1;
+            } else if (state == 1) {
+                state = 2;
+            }
+        }
+
+        r.contiguous = contiguous;
+        r.empty      = (state == 0);
+        r.unit_step  = unit_step;
+        r.mono_2d    = mono_2d;
+        r.c_lo       = c_lo;
+        r.c_hi       = c_hi;
+        r.pos_lo     = (state == 0) ? 0 : pos[c_lo];
+        r.pos_hi     = (state == 0) ? 0 : pos[c_hi - 1];
+        return r;
     }
 
 private:
@@ -613,6 +774,73 @@ private:
     //  - some vision models have input embeddings with repeating positions
     //
     std::set<std::pair<llama_pos, uint32_t>> seq_pos[LLAMA_MAX_SEQ];
+
+    mutable seq_range_t seq_range[LLAMA_MAX_SEQ];
+
+    void seq_range_invalidate_all() {
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            seq_range[s].valid = false;
+        }
+    }
+
+    void seq_range_on_add(llama_seq_id s, uint32_t i) {
+        auto & r = seq_range[s];
+        if (!r.valid || !r.contiguous) {
+            return;
+        }
+        const llama_pos p0 = pos[i];
+        if (r.empty) {
+            r.empty     = false;
+            r.c_lo      = i;
+            r.c_hi      = i + 1;
+            r.pos_lo    = p0;
+            r.pos_hi    = p0;
+            r.unit_step = true;
+            r.mono_2d   = true;
+        } else if (i == r.c_hi && p0 >= r.pos_hi) {
+            if (p0 == r.pos_hi && ext[r.c_hi - 1].is_2d_gt(ext[i].x, ext[i].y)) {
+                r.mono_2d = false;
+            }
+            r.unit_step = r.unit_step && (p0 == r.pos_hi + 1);
+            r.c_hi      = i + 1;
+            r.pos_hi    = p0;
+        } else {
+            r.valid = false;
+        }
+    }
+
+    void seq_range_on_rm(llama_seq_id s, uint32_t i) {
+        auto & r = seq_range[s];
+        if (r.valid && r.contiguous && !r.empty) {
+            if (i == r.c_lo) {
+                r.c_lo++;
+                if (r.c_lo == r.c_hi) {
+                    r.empty     = true;
+                    r.c_lo      = 0;
+                    r.c_hi      = 0;
+                    r.unit_step = true;
+                    r.mono_2d   = true;
+                } else {
+                    r.pos_lo = pos[r.c_lo];
+                }
+                return;
+            }
+            if (i == r.c_hi - 1) {
+                r.c_hi--;
+                if (r.c_lo == r.c_hi) {
+                    r.empty     = true;
+                    r.c_lo      = 0;
+                    r.c_hi      = 0;
+                    r.unit_step = true;
+                    r.mono_2d   = true;
+                } else {
+                    r.pos_hi = pos[r.c_hi - 1];
+                }
+                return;
+            }
+        }
+        r.valid = false;
+    }
 
     // helper functions for updating `seq_pos`, once cell at a time:
 

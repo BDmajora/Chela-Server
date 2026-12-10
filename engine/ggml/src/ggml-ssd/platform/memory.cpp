@@ -61,8 +61,10 @@ void aligned_free(void * p) {
 #endif
 }
 
-void * arena_reserve(size_t bytes, std::string * why) {
+void * arena_reserve(size_t bytes, const uint64_t * units, size_t n, std::string * why) {
 #if defined(_WIN32)
+    (void) units;
+    (void) n;
     void * p = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
     if (!p && why) {
         const DWORD error = GetLastError();
@@ -76,6 +78,29 @@ void * arena_reserve(size_t bytes, std::string * why) {
         if (why) { *why = std::string("mmap: ") + std::strerror(error); }
         return nullptr;
     }
+#if defined(__APPLE__)
+    // Every unit its own VM object, which a discard replaces whole: a fresh mapping over part of one object frees
+    // only some of that part's pages at once and keeps the rest out of phys_footprint until the object goes.
+    bool whole = units && n && units[0] == 0 && units[n] == bytes;
+    for (size_t i = 0; whole && i < n; ++i) {
+        whole = units[i + 1] > units[i] && units[i] % page_size() == 0 && units[i + 1] % page_size() == 0;
+    }
+    if (whole) {
+        for (size_t i = 0; i < n; ++i) {
+            const size_t at = size_t(units[i]), unit = size_t(units[i + 1] - units[i]);
+            if (mmap(static_cast<char *>(p) + at, unit, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                const int error = errno;
+                munmap(p, bytes);
+                if (why) { *why = std::string("mmap unit: ") + std::strerror(error); }
+                return nullptr;
+            }
+        }
+    }
+#else
+    (void) units;
+    (void) n;
+#endif
     return p;
 #endif
 }
@@ -84,8 +109,6 @@ bool arena_commit(void * p, size_t bytes) {
     if (!bytes) { return true; }
 #if defined(_WIN32)
     return VirtualAlloc(p, bytes, MEM_COMMIT, PAGE_READWRITE) != nullptr;
-#elif defined(__APPLE__)
-    return madvise(p, bytes, MADV_FREE_REUSE) == 0;
 #else
     (void) p; // first touch charges
     return true;
@@ -97,9 +120,26 @@ bool arena_discard(void * p, size_t bytes) {
 #if defined(_WIN32)
     return VirtualFree(p, bytes, MEM_DECOMMIT) != 0;
 #elif defined(__APPLE__)
-    // Reusable pages leave phys_footprint at once and the kernel frees them without compressing when it needs
-    // them; the ledger counts them as available. A fresh mapping over part of the arena would not free its pages.
-    return madvise(p, bytes, MADV_FREE_REUSABLE) == 0;
+    // A fresh mapping over the unit (arena_reserve): its object goes, and its pages are free at once. Reusable pages
+    // (MADV_FREE_REUSABLE) would leave phys_footprint but stay resident, and the kernel compresses other memory
+    // before it takes them.
+    return mmap(p, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) !=
+        MAP_FAILED;
+#elif defined(__linux__)
+    // Replacing the mapping tears down the VMA (MMU_NOTIFY_UNMAP) instead of only zapping PTEs
+    // (MMU_NOTIFY_CLEAR). On Linux GPU drivers with deferred MMU-notifier userptr cleanup, MADV_DONTNEED
+    // returns 0 and clears residency transiently before the driver's restore worker asynchronously re-faults
+    // zero pages back into the intact VMA. Reapplying MADV_NOHUGEPAGE merges the VMA back with adjacent slots.
+    const size_t page = page_size();
+    if (reinterpret_cast<uintptr_t>(p) % page != 0 || bytes % page != 0) {
+        return madvise(p, bytes, MADV_DONTNEED) == 0;
+    }
+    if (mmap(p, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) ==
+            MAP_FAILED) {
+        return false;
+    }
+    (void) madvise(p, bytes, MADV_NOHUGEPAGE);
+    return true;
 #else
     return madvise(p, bytes, MADV_DONTNEED) == 0;
 #endif

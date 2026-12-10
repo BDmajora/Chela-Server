@@ -47,6 +47,9 @@ shared FLOAT_TYPEV4 tmpshv4[tmpsh_size];
 
 const uint32_t masksh_stride = Br + 1;
 shared FLOAT_TYPE masksh[Bc * masksh_stride];
+shared uint32_t sp_idx_sh[SPARSE_MASK ? Bc : 1];
+shared int32_t rng_lo[RANGE_MASK ? Br : 1];
+shared int32_t rng_hi[RANGE_MASK ? Br : 1];
 
 #ifndef MMQ
 const uint32_t qf_stride = HSK / 4 + 1;
@@ -193,50 +196,121 @@ void main() {
     uint32_t mask_opt = 0;
     uint32_t mask_opt_idx = ~0;
     uint32_t mask_opt_bits = 0;
+    const uint32_t KV_eff = SPARSE_MASK ? sp_nkv : KV;
+    const uint32_t sp_m_row_offset = m_offset + ((p.gqa_ratio > 1) ? 0u : i * KV);
+
+    int32_t rng_max_lo = 0;
+    int32_t rng_min_hi = 0;
+    if (RANGE_MASK) {
+        const uint32_t rng_seq_base = (p.nem3 > 1u ? (iq3 % p.nem3) * p.nem1 : 0u);
+        [[unroll]] for (uint32_t r = tid; r < Br; r += gl_WorkGroupSize.x) {
+            int32_t lo = 0;
+            int32_t hi = 0;
+            const bool r_valid = (p.gqa_ratio > 1u) ? (r < N) : (i * Br + r < N);
+            if (r_valid) {
+                const uint32_t q_row = (p.gqa_ratio > 1u) ? gqa_iq1 : (i * Br + r);
+                const uint32_t mr_idx = (rng_seq_base + q_row) * 2u;
+                lo = clamp(data_mr[mr_idx + 0u], 0, int32_t(KV));
+                hi = clamp(data_mr[mr_idx + 1u], 0, int32_t(KV));
+                if (lo >= hi) {
+                    lo = 0;
+                    hi = 0;
+                }
+            }
+            rng_lo[r] = lo;
+            rng_hi[r] = hi;
+        }
+        barrier();
+        int32_t min_lo = int32_t(KV);
+        int32_t max_lo = 0;
+        int32_t min_hi = int32_t(KV);
+        int32_t max_hi = 0;
+        const uint32_t nvalid = (p.gqa_ratio > 1u) ? min(Br, N) : min(Br, N - min(N, i * Br));
+        for (uint32_t r = 0u; r < nvalid; ++r) {
+            const int32_t lo = rng_lo[r];
+            const int32_t hi = rng_hi[r];
+            max_lo = max(max_lo, lo);
+            min_hi = min(min_hi, hi);
+            if (lo < hi) {
+                min_lo = min(min_lo, lo);
+                max_hi = max(max_hi, hi);
+            }
+        }
+        rng_max_lo = max_lo;
+        rng_min_hi = min_hi;
+        if (min_lo < max_hi) {
+            start_j = max(start_j, uint32_t(min_lo) / Bc);
+            end_j   = min(end_j, CEIL_DIV(uint32_t(max_hi), Bc));
+        } else {
+            start_j = end_j;
+        }
+    }
 
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; ++j) {
         if (MASK_ENABLE) {
-            if (USE_MASK_OPT && mask_opt_idx != j / 16) {
-                mask_opt_idx = j / 16;
-                mask_opt = data_mask_opt[mo_offset + mask_opt_idx];
-            }
-            mask_opt_bits = (mask_opt >> ((j % 16) * 2)) & 0x3;
-            if (mask_opt_bits == MASK_OPT_ALL_NEG_INF) {
-                // skip this block
-                continue;
-            }
-            // Only load if the block is not all zeros
-            if (mask_opt_bits != MASK_OPT_ALL_ZERO) {
-                bool nem1_bounds_check = !(p.gqa_ratio > 1) && (p.nem1 % Br) != 0;
-
-                float max_mask = NEG_FLT_MAX_OVER_2;
+            if (SPARSE_MASK) {
                 barrier();
-                [[unroll]] for (uint32_t idx = 0; idx < Bc * Br; idx += gl_WorkGroupSize.x) {
-                    uint32_t c = (idx + tid) % Bc;
-                    uint32_t r = (idx + tid) / Bc;
-                    if (idx + tid < Bc * Br) {
-                        if ((!KV_bounds_check || j * Bc + c < KV) && (!nem1_bounds_check || i * Br + r < p.nem1)) {
-                            FLOAT_TYPE m = FLOAT_TYPE(data_m[m_offset + (i * Br + r) * m_stride + (j * Bc + c)]);
-                            masksh[c * masksh_stride + r] = m;
-                            max_mask = max(max_mask, float(m));
-                        } else {
-                            masksh[c * masksh_stride + r] = FLOAT_TYPE(0);
-                        }
+                [[unroll]] for (uint32_t idx = tid; idx < Bc; idx += gl_WorkGroupSize.x) {
+                    if (j * Bc + idx < sp_nkv) {
+                        const uint32_t raw_kv = data_mask_opt[sp_base + 4u + j * Bc + idx];
+                        sp_idx_sh[idx] = raw_kv;
+                        masksh[idx] = SPARSE_IDX_MASK ? FLOAT_TYPE(0) : FLOAT_TYPE(data_m[sp_m_row_offset + raw_kv]);
+                    } else {
+                        sp_idx_sh[idx] = 0u;
+                        masksh[idx] = FLOAT_TYPE(0);
                     }
                 }
-                // skip the block if the mask is entirely -inf
-                bool all_less = subgroupAll(max_mask <= NEG_FLT_MAX_OVER_2);
                 barrier();
-                if (gl_SubgroupInvocationID == 0) {
-                    tmpsh[gl_SubgroupID] = all_less ? NEG_FLT_MAX_OVER_2 : 0.0f;
+            } else if (RANGE_MASK) {
+                const int32_t k0 = int32_t(j * Bc);
+                if (k0 >= rng_max_lo && k0 + int32_t(Bc) <= rng_min_hi) {
+                    mask_opt_bits = MASK_OPT_ALL_ZERO;
+                } else {
+                    mask_opt_bits = 0u;
                 }
-                barrier();
-                [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
-                    max_mask = max(max_mask, tmpsh[s]);
+            } else {
+                if (USE_MASK_OPT && mask_opt_idx != j / 16) {
+                    mask_opt_idx = j / 16;
+                    mask_opt = data_mask_opt[mo_offset + mask_opt_idx];
                 }
-                if (max_mask <= NEG_FLT_MAX_OVER_2) {
+                mask_opt_bits = (mask_opt >> ((j % 16) * 2)) & 0x3;
+                if (mask_opt_bits == MASK_OPT_ALL_NEG_INF) {
+                    // skip this block
                     continue;
+                }
+                // Only load if the block is not all zeros
+                if (mask_opt_bits != MASK_OPT_ALL_ZERO) {
+                    bool nem1_bounds_check = !(p.gqa_ratio > 1) && (p.nem1 % Br) != 0;
+
+                    float max_mask = NEG_FLT_MAX_OVER_2;
+                    barrier();
+                    [[unroll]] for (uint32_t idx = 0; idx < Bc * Br; idx += gl_WorkGroupSize.x) {
+                        uint32_t c = (idx + tid) % Bc;
+                        uint32_t r = (idx + tid) / Bc;
+                        if (idx + tid < Bc * Br) {
+                            if ((!KV_bounds_check || j * Bc + c < KV) && (!nem1_bounds_check || i * Br + r < p.nem1)) {
+                                FLOAT_TYPE m = FLOAT_TYPE(data_m[m_offset + (i * Br + r) * m_stride + (j * Bc + c)]);
+                                masksh[c * masksh_stride + r] = m;
+                                max_mask = max(max_mask, float(m));
+                            } else {
+                                masksh[c * masksh_stride + r] = FLOAT_TYPE(0);
+                            }
+                        }
+                    }
+                    // skip the block if the mask is entirely -inf
+                    bool all_less = subgroupAll(max_mask <= NEG_FLT_MAX_OVER_2);
+                    barrier();
+                    if (gl_SubgroupInvocationID == 0) {
+                        tmpsh[gl_SubgroupID] = all_less ? NEG_FLT_MAX_OVER_2 : 0.0f;
+                    }
+                    barrier();
+                    [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                        max_mask = max(max_mask, tmpsh[s]);
+                    }
+                    if (max_mask <= NEG_FLT_MAX_OVER_2) {
+                        continue;
+                    }
                 }
             }
         }
@@ -256,14 +330,15 @@ void main() {
                 uint32_t c = (idx + tid) / (HSK / 4);
                 if (idx + gl_WorkGroupSize.x <= Bc * HSK / 4 || c < Bc) {
                     FLOAT_TYPEV4 K_Tf = FLOAT_TYPEV4(0);
-                    if (!KV_bounds_check || j * Bc + c < KV) {
+                    if (!KV_bounds_check || j * Bc + c < KV_eff) {
+                        const uint32_t k_row = SPARSE_MASK ? sp_idx_sh[c] : (j * Bc + c);
 #if BLOCK_SIZE > 1
-                        uint coord = (j * Bc + c) * k_stride * BLOCK_SIZE + 4 * d;
+                        uint coord = k_row * k_stride * BLOCK_SIZE + 4 * d;
                         uint ib = coord / BLOCK_SIZE;
                         uint iqs = (coord % BLOCK_SIZE);
                         K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
 #else
-                        K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + (j * Bc + c) * k_stride / 4 + d]);
+                        K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + k_row * k_stride / 4 + d]);
 #endif
                     }
 
@@ -280,8 +355,9 @@ void main() {
                 const uint32_t block = ib % (HSK / 32);
                 if (idx + gl_WorkGroupSize.x <= quant_iters || c < Bc) {
                     const uint buf_ib = c * qf_stride + block;
-                    if (!KV_bounds_check || j * Bc + c < KV) {
-                        const uint global_ib = (j * Bc + c) * k_stride + block;
+                    if (!KV_bounds_check || j * Bc + c < KV_eff) {
+                        const uint32_t k_row = SPARSE_MASK ? sp_idx_sh[c] : (j * Bc + c);
+                        const uint global_ib = k_row * k_stride + block;
                         k_block_to_shmem(buf_ib, global_ib, iqs, k_offset);
                     } else {
                         k_block_to_shmem_zero(buf_ib, iqs);
@@ -303,21 +379,23 @@ void main() {
                 }
 
                 [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
-                    if (KV_bounds_check && j * Bc + c * cols_per_iter + col_tid >= KV) {
+                    const uint32_t col = c * cols_per_iter + col_tid;
+                    if (KV_bounds_check && j * Bc + col >= KV_eff) {
                         continue;
                     }
 
                     FLOAT_TYPEV4 K_Tf;
                     if (SHMEM_STAGING != 0) {
-                        K_Tf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
+                        K_Tf = kvsh[col * kvsh_stride + (d * D_split + d_tid)];
                     } else {
+                        const uint32_t k_row = SPARSE_MASK ? sp_idx_sh[col] : (j * Bc + col);
 #if BLOCK_SIZE > 1
-                        uint coord = (j * Bc + c * cols_per_iter + col_tid) * k_stride * BLOCK_SIZE + 4 * (d * D_split + d_tid);
+                        uint coord = k_row * k_stride * BLOCK_SIZE + 4 * (d * D_split + d_tid);
                         uint ib = coord / BLOCK_SIZE;
                         uint iqs = (coord % BLOCK_SIZE);
                         K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
 #else
-                        K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + (j * Bc + c * cols_per_iter + col_tid) * k_stride / 4 + d * D_split + d_tid]);
+                        K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + k_row * k_stride / 4 + d * D_split + d_tid]);
 #endif
                     }
                     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
@@ -327,22 +405,24 @@ void main() {
             }
         } else {
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
-                if (KV_bounds_check && j * Bc + c * cols_per_iter + col_tid >= KV) {
+                const uint32_t col = c * cols_per_iter + col_tid;
+                if (KV_bounds_check && j * Bc + col >= KV_eff) {
                     continue;
                 }
 
+                const uint32_t k_row = SPARSE_MASK ? sp_idx_sh[col] : (j * Bc + col);
                 [[unroll]] for (uint32_t d = 0; d < HSK_per_thread / 4; ++d) {
                     FLOAT_TYPEV4 K_Tf;
                     if (SHMEM_STAGING != 0) {
-                        K_Tf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
+                        K_Tf = kvsh[col * kvsh_stride + (d * D_split + d_tid)];
                     } else {
 #if BLOCK_SIZE > 1
-                        uint coord = (j * Bc + c * cols_per_iter + col_tid) * k_stride * BLOCK_SIZE + 4 * (d * D_split + d_tid);
+                        uint coord = k_row * k_stride * BLOCK_SIZE + 4 * (d * D_split + d_tid);
                         uint ib = coord / BLOCK_SIZE;
                         uint iqs = (coord % BLOCK_SIZE);
                         K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
 #else
-                        K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + (j * Bc + c * cols_per_iter + col_tid) * k_stride / 4 + d * D_split + d_tid]);
+                        K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + k_row * k_stride / 4 + d * D_split + d_tid]);
 #endif
                     }
                     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
@@ -358,17 +438,19 @@ void main() {
                                 (hsk4 % 2 == 0) ? 2 : 1;
 
         [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
-            if (KV_bounds_check && j * Bc + c * cols_per_iter + col_tid >= KV) {
+            const uint32_t col = c * cols_per_iter + col_tid;
+            if (KV_bounds_check && j * Bc + col >= KV_eff) {
                 continue;
             }
 
+            const uint32_t k_row = SPARSE_MASK ? sp_idx_sh[col] : (j * Bc + col);
             [[unroll]] for (uint32_t d_block = 0; d_block < HSK_per_thread / 4; d_block += d_per_step) {
                 int32_t k_quants[d_per_step];
                 ACC_TYPEV2 k_dm;
 
                 if (SHMEM_STAGING != 0) {
                     const uint k_block_idx = (d_tid * (HSK_per_thread / 4) + d_block) / 8;
-                    const uint buf_ib = (c * cols_per_iter + col_tid) * qf_stride + k_block_idx;
+                    const uint buf_ib = col * qf_stride + k_block_idx;
 #if QUANT_AUXF == 1
                     k_dm = ACC_TYPEV2(kblocksh[buf_ib].dm, 0.0);
 #else
@@ -396,7 +478,7 @@ void main() {
                         }
                     }
                 } else {
-                    const uint coord = (j * Bc + c * cols_per_iter + col_tid) * k_stride * BLOCK_SIZE + 4 * (d_tid * (HSK_per_thread / 4) + d_block);
+                    const uint coord = k_row * k_stride * BLOCK_SIZE + 4 * (d_tid * (HSK_per_thread / 4) + d_block);
                     const uint ib = coord / BLOCK_SIZE;
                     const uint iqs = (coord % BLOCK_SIZE);
 
@@ -474,11 +556,29 @@ void main() {
         }
 
         if (MASK_ENABLE && mask_opt_bits != MASK_OPT_ALL_ZERO) {
-            [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+            if (RANGE_MASK) {
+                const int32_t k_base = int32_t(j * Bc);
+                const ACC_TYPE NEG_INF = ACC_TYPE(uintBitsToFloat(0xFF800000u));
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                    FLOAT_TYPE mvf = masksh[(c * cols_per_iter + col_tid) * masksh_stride + tile_row(r)];
+                    const uint32_t tr = tile_row(r);
+                    const int32_t lo = rng_lo[tr];
+                    const int32_t hi = rng_hi[tr];
+                    [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+                        const int32_t k_col = k_base + int32_t(c * cols_per_iter + col_tid);
+                        if (k_col < lo || k_col >= hi) {
+                            Sf[r][c] = NEG_INF;
+                        }
+                    }
+                }
+            } else {
+                [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+                    [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                        FLOAT_TYPE mvf = SPARSE_MASK
+                            ? masksh[c * cols_per_iter + col_tid]
+                            : masksh[(c * cols_per_iter + col_tid) * masksh_stride + tile_row(r)];
 
-                    Sf[r][c] += slope[r]*mvf;
+                        Sf[r][c] += slope[r]*mvf;
+                    }
                 }
             }
         }
@@ -487,7 +587,7 @@ void main() {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             float rowmaxf = NEG_FLT_MAX_OVER_2;
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
-                if (KV_bounds_check && j * Bc + c * cols_per_iter + col_tid >= KV) {
+                if (KV_bounds_check && j * Bc + c * cols_per_iter + col_tid >= KV_eff) {
                     continue;
                 }
                 rowmaxf = max(rowmaxf, float(Sf[r][c]));
@@ -515,14 +615,15 @@ void main() {
                 uint32_t c = (idx + tid) / (HSV / 4);
                 if (idx + gl_WorkGroupSize.x <= Bc * HSV / 4 || c < Bc) {
                     FLOAT_TYPEV4 V_Tf = FLOAT_TYPEV4(0);
-                    if (!KV_bounds_check || j * Bc + c < KV) {
+                    if (!KV_bounds_check || j * Bc + c < KV_eff) {
+                        const uint32_t v_row = SPARSE_MASK ? sp_idx_sh[c] : (j * Bc + c);
 #if BLOCK_SIZE > 1
-                        uint coord = (j * Bc + c) * v_stride * BLOCK_SIZE + 4 * d;
+                        uint coord = v_row * v_stride * BLOCK_SIZE + 4 * d;
                         uint ib = coord / BLOCK_SIZE;
                         uint iqs = (coord % BLOCK_SIZE);
                         V_Tf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
 #else
-                        V_Tf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + (j * Bc + c) * v_stride / 4 + d]);
+                        V_Tf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + v_row * v_stride / 4 + d]);
 #endif
                     }
 
@@ -533,7 +634,8 @@ void main() {
         }
 
         [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
-            if (KV_bounds_check && j * Bc + c * cols_per_iter + col_tid >= KV) {
+            const uint32_t col = c * cols_per_iter + col_tid;
+            if (KV_bounds_check && j * Bc + col >= KV_eff) {
                 continue;
             }
 
@@ -543,18 +645,19 @@ void main() {
                 Lf[r] += Pf[r];
             }
 
+            const uint32_t v_row = SPARSE_MASK ? sp_idx_sh[col] : (j * Bc + col);
             [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
                 FLOAT_TYPEV4 Vf;
                 if (SHMEM_STAGING != 0) {
-                    Vf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
+                    Vf = kvsh[col * kvsh_stride + (d * D_split + d_tid)];
                 } else {
 #if BLOCK_SIZE > 1
-                    uint coord = (j * Bc + c * cols_per_iter + col_tid) * v_stride * BLOCK_SIZE + 4 * (d * D_split + d_tid);
+                    uint coord = v_row * v_stride * BLOCK_SIZE + 4 * (d * D_split + d_tid);
                     uint ib = coord / BLOCK_SIZE;
                     uint iqs = (coord % BLOCK_SIZE);
                     Vf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
 #else
-                    Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + (j * Bc + c * cols_per_iter + col_tid) * v_stride / 4 + d * D_split + d_tid]);
+                    Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + v_row * v_stride / 4 + d * D_split + d_tid]);
 #endif
                 }
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {

@@ -20,8 +20,58 @@ source tree.
    https://github.com/ggml-org/llama.cpp
    The bundled engine is based on llama.cpp revision
    f42e29fdf199481effd31f281bf095ec6067757b (upstream build b8961,
-   2026-04-28). Muse Spark model support is ported from upstream revision
-   ba3c05f71d. Copyright (c) 2023-2026 The ggml authors. MIT (engine/LICENSE).
+   2026-04-28). Code from later upstream revisions, such as support for newer
+   models and tensor formats, is ported into the engine under the same notice;
+   the commit that ports a change names its upstream commit. Copyright (c)
+   2023-2026 The ggml authors. MIT (engine/LICENSE).
+
+   Slot-start SSE headers and idle pings are backported from llama.cpp revisions
+   0821c5fcfd729af70037bc1e9e60769d42c081ba and
+   60130d18f9ac7f42cb4d7f6060b088a45d8f242e (pull requests 23884 and 24013).
+   The response-queue wait deadline is backported from revision
+   4e201388c319fc9f747fbe6a666793e2dc2a6d8e (pull request 29707).
+   The same MIT license applies.
+
+   Amazon Ergo support in the bundled engine and converter is by Xuan Son Nguyen,
+   backported from llama.cpp pull request 33485 at revision
+   c2f3eee984da93dd421d02f392d3fe8f987e48c7. The same MIT license applies.
+
+   Additional MoE decoder architectures in the bundled engine are adapted from
+   llama.cpp (snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c; the
+   same MIT license applies):
+   - Kimi-K3.1 (kimi-k31): by usrlocalben, introduced in pull request 31779
+     (bcb0152876e8f0b684ba70d3defcab6cdf35adb5), updated through
+     aa631e031e8043809cc9e79ad0a1488dcd80c4db (pull request 33178).
+   - BailingMoE3 (bailingmoe3): by Toby, introduced in pull request 26608
+     (373336672029b12e09f272bc027cc801345a3fd6), updated through
+     a386950136a817a6e0368446922a48431920103c (pull request 28898).
+   - Cohere2 MoE (cohere2moe): by Michael Wand, introduced in pull request 24260
+     (4988f6e866057afd130c1515ecef0c9bab9a15f8), updated through
+     a386950136a817a6e0368446922a48431920103c (pull request 28898).
+   - MiniCPM5 MoE (minicpm5_moe): by cyxu0401, introduced in pull request 32644
+     (e18d1b21505423004e48b85403e3c699407e97c1).
+   - HY V3 (hy_v3): by Satinder Grewal, introduced in pull request 25395
+     (2969d6d15d67a08e7b83f26164b15350c79c5248), updated through
+     a386950136a817a6e0368446922a48431920103c (pull request 28898).
+   - DSA KV cache (llama-kv-cache-dsa): by fairydreaming, introduced in pull
+     request 23346 (1f0aa2a6964091c33827b1daae1e2b74118c6fa7), updated through
+     c943331339fb503503b21cc490f08d986bfdb1cf (pull request 32960).
+   - DeepSeek-V3.2 (deepseek32): by fairydreaming, introduced in pull request
+     23346 (1f0aa2a6964091c33827b1daae1e2b74118c6fa7), updated through
+     a386950136a817a6e0368446922a48431920103c (pull request 28898).
+   - Mistral-Large-4 (mistral-large4): by Xuan-Son Nguyen, introduced in pull
+     request 31376 (78feec062d50ec9e8940244cac918ac4480b60cb), updated through
+     a386950136a817a6e0368446922a48431920103c (pull request 28898).
+   - HY V4 (hy_v4): by HongHuang, introduced in pull request 28127
+     (49c0dc82b849344f945b14ab997386bd793369ae), updated through
+     8b42ea7ed04fde8e42620ff2267d817b5a758469 (pull request 33644).
+   - DeepSeek-V4 (deepseek4): engine/src/models/deepseek4.cpp, adapted from
+     snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c, Copyright (c)
+     The ggml authors.
+   - GLM5-Next (glm5-next): engine/src/models/glm5-next.cpp and k-pool row
+     layout/mask compatibility helpers in engine/src/llama-memory-hybrid-idx.{h,cpp},
+     adapted from snapshot revision d50776f4637784862e6dc3cffbd3b89f8cf9232c,
+     Copyright (c) The ggml authors.
 
 2. DeepSeek V4 support
    https://github.com/nisparks/llama.cpp
@@ -57,8 +107,14 @@ source tree.
    Copyright (c) 2024-2025 The ik_llama.cpp authors.
    The MIT permission notice below applies.
 
-MIT permission notice for entries 1-5
--------------------------------------
+6. Model chat templates
+   The chat templates InferSSD adds under engine/models/templates/ are copied
+   from the models' repositories and keep the models' licenses.
+   engine/models/templates/README.md lists each one's source, revision and
+   license. The other templates there come with llama.cpp (entry 1).
+
+MIT permission notice for entries 1-5 and the MIT templates of entry 6
+----------------------------------------------------------------------
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -116,5 +172,5 @@ note acknowledges its origin and does not relicense it.
 External runtime dependencies
 -----------------------------
 
-liburing is not vendored. Binary distributions must comply with its selected
-license (the MIT option is available) and the NVIDIA CUDA runtime terms.
+Binary distributions built with CUDA must comply with the NVIDIA CUDA runtime
+terms.

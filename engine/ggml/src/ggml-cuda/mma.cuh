@@ -811,6 +811,30 @@ namespace ggml_cuda_mma {
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.b16 {%0, %1, %2, %3}, [%4];"
             : "=r"(xi[0]), "=r"(xi[2]), "=r"(xi[1]), "=r"(xi[3])
             : "l"(xs));
+#elif defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+        // Load two 4x4 half blocks via 64-bit LDS loads and transpose in-register
+        // using DPP quad_perm (0xB1 = xor 1, 0x4E = xor 2) + v_perm_b32.
+        static_assert(sizeof(T) == 4 && tile<16, 8, T>::ne == 4, "bad RDNA4 tile");
+        const int col_grp = (threadIdx.x % 16) / 4;
+        const int r       = threadIdx.x & 3;
+        const int r_base  = 8 * (threadIdx.x / 16);
+        const int odd     = r & 1;
+        const int hi2     = (r >> 1) & 1;
+        const uint32_t sel_pack = odd ? 0x03020706u : 0x05040100u;
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            uint2 raw;
+            ggml_cuda_memcpy_1<8>(&raw, xs0 + (r_base + 4*b + r)*stride + 2*col_grp);
+            const uint32_t v0 = raw.x;
+            const uint32_t v1 = raw.y;
+            const uint32_t p0 = __builtin_amdgcn_mov_dpp(v0, 0xB1, 0xF, 0xF, true);
+            const uint32_t p1 = __builtin_amdgcn_mov_dpp(v1, 0xB1, 0xF, 0xF, true);
+            const uint32_t t0 = __builtin_amdgcn_perm(p0, v0, sel_pack);
+            const uint32_t t1 = __builtin_amdgcn_perm(p1, v1, sel_pack);
+            const uint32_t recv = __builtin_amdgcn_mov_dpp(hi2 ? t0 : t1, 0x4E, 0xF, 0xF, true);
+            reinterpret_cast<uint32_t *>(t.x)[2*b + 0] = hi2 ? recv : t0;
+            reinterpret_cast<uint32_t *>(t.x)[2*b + 1] = hi2 ? t1 : recv;
+        }
 #elif defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         half * xh = (half *) t.x;
 #pragma unroll

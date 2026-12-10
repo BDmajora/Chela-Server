@@ -38,6 +38,9 @@ std::pair<long, std::vector<char>> common_remote_get_content(const std::string &
 // tag is optional and can be empty
 std::pair<std::string, std::string> common_download_split_repo_tag(const std::string & hf_repo_with_tag);
 
+// Read a pinned Hub file listing as JSON from stdin and print the selected paths.
+bool common_print_hf_plan();
+
 // Result of common_list_cached_models
 struct common_cached_model_info {
     std::string repo;
@@ -48,11 +51,14 @@ struct common_cached_model_info {
 };
 
 // Options for common_download_model and common_download_file_single
+enum class common_hf_file_role { model, projector, draft, vocoder, attachment };
+
 struct common_download_opts {
     std::string bearer_token;
     common_header_list headers;
     bool offline = false;
     common_download_callback * callback = nullptr;
+    common_hf_file_role hf_role = common_hf_file_role::model;
 };
 
 // Result of common_download_model
@@ -71,7 +77,7 @@ struct common_download_model_result {
 //
 // tag matching (for HF repos without model.hf_file):
 // - if tag is specified, searches for GGUF matching that quantization
-// - if no tag, searches for Q4_K_M, then Q4_0, then first available GGUF
+// - if no tag, searches for Q4_K_M, then Q8_0, then first available GGUF
 //
 // split GGUF: multi-part files like "model-00001-of-00003.gguf" are automatically
 // detected and all parts are downloaded
@@ -81,8 +87,8 @@ struct common_download_model_result {
 // - URLs: uses ETag-based caching
 //
 // when opts.offline=true, no network requests are made
-// when download_mmproj=true, searches for mmproj in same directory as model or any parent directory
-// then with the closest quantization bits
+// when download_mmproj=true, prefers a matching model name in the model directory or its ancestors,
+// then the closest directory and quantization
 //
 // returns result with model_path and mmproj_path (empty on failure)
 common_download_model_result common_download_model(

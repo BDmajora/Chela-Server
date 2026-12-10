@@ -1,3 +1,5 @@
+#pragma once
+
 #include "common.cuh"
 
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
@@ -8,6 +10,10 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc);
 
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+
+void ggml_cuda_mul_mat_vec_q_moe_reduce(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+    const ggml_tensor * probs, const ggml_tensor * prior, ggml_tensor * dst);
 
 // the most that ggml_cuda_mul_mat_vec_q takes from the memory pool
 size_t ggml_cuda_mul_mat_vec_q_pool_size(const ggml_tensor * src1);

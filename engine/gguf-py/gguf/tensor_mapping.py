@@ -211,6 +211,7 @@ class TensorNameMap:
 
         # Attention query-key-value
         MODEL_TENSOR.ATTN_QKV: (
+            "layers.{bid}.attention.wqkv",  # ergo
             "gpt_neox.layers.{bid}.attention.query_key_value",                     # gptneox
             "transformer.h.{bid}.attn.c_attn",                                     # gpt2 qwen jais
             "transformer.blocks.{bid}.attn.Wqkv",                                  # mpt
@@ -410,6 +411,12 @@ class TensorNameMap:
         ),
 
         # Post feed-forward norm
+        MODEL_TENSOR.FFN_POST_EXP_NORM: (
+            "layers.{bid}.feed_forward.expert_output_norm",                # ergo
+        ),
+        MODEL_TENSOR.FFN_POST_SHEXP_NORM: (
+            "layers.{bid}.feed_forward.shared_expert_output_norm",         # ergo
+        ),
         MODEL_TENSOR.FFN_POST_NORM: (
             "model.layers.{bid}.post_feedforward_layernorm",  # gemma2 olmo2
             "layers.{bid}.post_feedforward_layernorm",        # embeddinggemma
@@ -428,6 +435,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_GATE_INP: (
+            "layers.{bid}.feed_forward.gate_kernel",            # ergo
             "layers.{bid}.feed_forward.gate",                   # mixtral
             "model.layers.{bid}.block_sparse_moe.gate",         # mixtral phimoe
             "model.layers.{bid}.mlp.gate",                      # qwen2moe olmoe
@@ -453,6 +461,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_EXP_PROBS_B: (
+            "layers.{bid}.feed_forward.router_bias",  # ergo
             "model.layers.{bid}.mlp.gate.e_score_correction",               # deepseek-v3 dots1
             "model.layers.{bid}.mlp.moe_statics.e_score_correction",        # ernie4.5-moe
             "model.layers.{bid}.mlp.gate.expert_bias",                      # bailingmoe2
@@ -468,6 +477,7 @@ class TensorNameMap:
 
         # Feed-forward up
         MODEL_TENSOR.FFN_UP: (
+            "layers.{bid}.feed_forward.up",  # ergo
             "gpt_neox.layers.{bid}.mlp.dense_h_to_4h",                # gptneox
             "transformer.h.{bid}.mlp.c_fc",                           # gpt2 jais
             "transformer.blocks.{bid}.ffn.up_proj",                   # mpt
@@ -510,6 +520,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_UP_EXP: (
+            "layers.{bid}.feed_forward.up_proj",  # ergo
             "layers.{bid}.feed_forward.experts.w3",                 # mixtral (merged)
             "transformer.decoder_layer.{bid}.moe.linear_v",         # Grok (merged)
             "transformer.blocks.{bid}.ffn.experts.mlp.v1",          # dbrx
@@ -523,6 +534,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_UP_SHEXP: (
+            "layers.{bid}.feed_forward.shared_up_proj",  # ergo
             "model.layers.{bid}.mlp.shared_expert.up_proj",          # qwen2moe
             "model.layers.{bid}.mlp.shared_experts.up_proj",         # deepseek deepseek2
             "model.layers.{bid}.feed_forward.shared_expert.up_proj", # llama4
@@ -606,6 +618,7 @@ class TensorNameMap:
 
         # Feed-forward down
         MODEL_TENSOR.FFN_DOWN: (
+            "layers.{bid}.feed_forward.down",  # ergo
             "gpt_neox.layers.{bid}.mlp.dense_4h_to_h",                # gptneox
             "transformer.h.{bid}.mlp.c_proj",                         # gpt2 refact qwen jais
             "transformer.blocks.{bid}.ffn.down_proj",                 # mpt
@@ -643,6 +656,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_DOWN_EXP: (
+            "layers.{bid}.feed_forward.down_proj",  # ergo
             "layers.{bid}.feed_forward.experts.w2",                 # mixtral (merged)
             "transformer.decoder_layer.{bid}.moe.linear_1",         # Grok (merged)
             "transformer.blocks.{bid}.ffn.experts.mlp.w2",          # dbrx
@@ -658,6 +672,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_DOWN_SHEXP: (
+            "layers.{bid}.feed_forward.shared_down_proj",  # ergo
             "model.layers.{bid}.mlp.shared_expert.down_proj",          # qwen2moe
             "model.layers.{bid}.mlp.shared_experts.down_proj",         # deepseek deepseek2
             "model.layers.{bid}.feed_forward.shared_expert.down_proj", # llama4
@@ -675,6 +690,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_Q_NORM: (
+            "layers.{bid}.attention.q_norm",  # ergo
             "language_model.encoder.layers.{bid}.self_attention.q_layernorm",
             "model.layers.{bid}.self_attn.q_layernorm",                       # persimmon
             "model.layers.{bid}.self_attn.query_layernorm",                   # hunyuan
@@ -691,6 +707,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_K_NORM: (
+            "layers.{bid}.attention.k_norm",  # ergo
             "language_model.encoder.layers.{bid}.self_attention.k_layernorm",
             "model.layers.{bid}.self_attn.k_layernorm",                       # persimmon
             "model.layers.{bid}.self_attn.key_layernorm",                     # hunyuan
@@ -1357,7 +1374,56 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FC: (
-            "model.fc", # dflash
+            "model.fc",   # dflash
+            "encoder.fc", # dflash
+        ),
+
+        MODEL_TENSOR.DFLASH_ATTN_CONV_BASE: (
+            "model.layers.{bid}.attention_conv.base_kernel",
+        ),
+
+        MODEL_TENSOR.DFLASH_ATTN_CONV_PROJ: (
+            "model.layers.{bid}.attention_conv.kernel_projection",
+        ),
+
+        MODEL_TENSOR.DFLASH_FFN_CONV_BASE: (
+            "model.layers.{bid}.mlp_conv.base_kernel",
+        ),
+
+        MODEL_TENSOR.DFLASH_FFN_CONV_PROJ: (
+            "model.layers.{bid}.mlp_conv.kernel_projection",
+        ),
+
+        MODEL_TENSOR.DFLASH_SELECTOR_PREV: (
+            "model.candidate_selector.predecessor_codebook",
+        ),
+
+        MODEL_TENSOR.DFLASH_SELECTOR_NEXT: (
+            "model.candidate_selector.successor_codebook",
+        ),
+
+        MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN: (
+            "model.candidate_selector.hidden_projection",
+        ),
+
+        MODEL_TENSOR.DFLASH_CTX_MIX: (
+            "model.layers.{bid}.ctx_mix",
+        ),
+
+        MODEL_TENSOR.DFLASH_CTX_NORM: (
+            "model.layers.{bid}.ctx_norm",
+        ),
+
+        MODEL_TENSOR.DFLASH_ATTN_K_CTX: (
+            "model.layers.{bid}.self_attn.k_ctx_proj",
+        ),
+
+        MODEL_TENSOR.DFLASH_ATTN_V_CTX: (
+            "model.layers.{bid}.self_attn.v_ctx_proj",
+        ),
+
+        MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM: (
+            "model.layers.{bid}.self_attn.k_ctx_norm",
         ),
 
         MODEL_TENSOR.DSPARK_MARKOV_W1: (
@@ -1372,11 +1438,30 @@ class TensorNameMap:
             "model.confidence_head.proj", # dspark
         ),
 
+        MODEL_TENSOR.DSPARK_MASK_EMBD: (
+            "model.mask_embd", # dspark
+            "model.mask_embedding",
+        ),
+
+        MODEL_TENSOR.DSPARK_JOINT_PROJ: (
+            "model.markov_head.joint_proj", # dspark
+        ),
+
+        MODEL_TENSOR.DSPARK_MARKOV_CTX_MIX: (
+            "model.markov_ctx_mix", # dspark
+        ),
+
+        MODEL_TENSOR.DSPARK_MARKOV_CTX_NORM: (
+            "model.markov_ctx_norm", # dspark
+        ),
+
         ############################################################################
         # TODO: these do not belong to block_mappings_cfg - move them to mappings_cfg
         MODEL_TENSOR.ENC_OUTPUT_NORM: (
             "encoder.final_layer_norm", # t5
             "layer_norm",               # neobert
+            "model.hidden_norm",        # dflash
+            "encoder.output_norm_enc",  # dflash
         ),
 
         MODEL_TENSOR.CLS: (

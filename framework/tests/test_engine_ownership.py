@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +15,14 @@ from test_engine_runtime import policy, resolution
 from inferssd.engine import owned
 from inferssd.platform import worker
 from inferssd.platform.run_directory import reserve
+
+if sys.platform != "win32":
+    import fcntl
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX owned entry: the flock device lock, systemd scopes and process groups",
+)
 
 
 class Connection:
@@ -492,6 +500,68 @@ def test_command_mode_checks_natural_exit_and_descendants(
     assert result == expected
 
 
+@pytest.mark.parametrize("unit", [None, "inferssd-x.scope"])
+def test_a_container_worker_proves_cleanup_by_the_server_group(tmp_path, monkeypatch, unit):
+    # A container's cgroup also holds the processes that started the launch: its first process,
+    # the controller, the guardian. Only a scope of the launch's own must be left to the worker.
+    out = tmp_path / "run"
+    out.mkdir()
+
+    class Lease:
+        fd = 88
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def check(self):
+            pass
+
+        def close(self):
+            pass
+
+    class Resources:
+        baseline, scope = None, tmp_path / "cgroup"
+
+        def __init__(self, *_):
+            pass
+
+        def prepare(self):
+            return {}
+
+        def sample(self, pid):
+            return {}
+
+    child = SimpleNamespace(pid=123, returncode=0, poll=lambda: 0)
+    sleeps = []
+
+    def sleep(_):
+        sleeps.append(1)
+        if len(sleeps) > 3:
+            raise KeyboardInterrupt("worker kept the lock")
+
+    monkeypatch.setattr(worker, "Lease", Lease)
+    monkeypatch.setattr(worker, "Resources", Resources)
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *a, **kw: child)
+    monkeypatch.setattr(
+        worker,
+        "stop_owned",
+        lambda *a: {"group_gone": True, "forced_kill": False, "orphaned_descendants": False},
+    )
+    monkeypatch.setattr(worker, "scope_pids", lambda _: {1, 7, os.getpid()})
+    monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+    arguments = argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2)
+    specification = {"directory": str(out), "argv": ["fixture"], "command_mode": True, "unit": unit}
+    if unit is not None:
+        with pytest.raises(KeyboardInterrupt, match="kept the lock"):
+            worker.run_worker(arguments, specification, policy(tmp_path, "linux"))
+        return
+    assert worker.run_worker(arguments, specification, policy(tmp_path, "linux")) == 0
+    receipt = json.loads((out / "ownership.json").read_text())
+    assert receipt["server"] == {"owned_processes_gone": True, "resource_scope_gone": True}
+
+
 def test_inherited_batch_fd_must_match_existing_lock_inode(tmp_path):
     claim = reserve(str(tmp_path / "run"))
     p = policy(tmp_path)
@@ -506,3 +576,187 @@ def test_inherited_batch_fd_must_match_existing_lock_inode(tmp_path):
                 command_mode=True,
             )
     assert not (claim.directory / "runtime.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected_reason", "expect_mtime"),
+    [
+        ("run_stop", "run_stop", True),
+        ("runtime_stop", "runtime_stop", True),
+        ("signal", "signal:15", False),
+        ("child_exit", "child_exited:0", False),
+    ],
+)
+def test_worker_records_stop_reason_in_ownership_receipt(
+    tmp_path, monkeypatch, trigger, expected_reason, expect_mtime
+):
+    from pathlib import Path
+
+    out = tmp_path / "run"
+    out.mkdir()
+    p = policy(tmp_path, "linux")
+    registered = {}
+
+    class Lease:
+        fd = 88
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def check(self):
+            pass
+
+        def close(self):
+            pass
+
+    class Resources:
+        scope = None
+        baseline = {}
+
+        def __init__(self, _policy):
+            pass
+
+        def prepare(self):
+            return {}
+
+        def sample(self, pid):
+            if pid is not None:
+                if trigger == "run_stop":
+                    (out / "STOP").touch()
+                elif trigger == "runtime_stop":
+                    Path(p.stop_path).touch()
+                elif trigger == "signal":
+                    registered[15](15, None)
+            return {}
+
+    child = SimpleNamespace(pid=321, returncode=0 if trigger == "child_exit" else None)
+    child.poll = lambda: child.returncode
+
+    def stop(c, _seconds):
+        if c.returncode is None:
+            c.returncode = 0
+        return {"group_gone": True}
+
+    monkeypatch.setattr(worker, "Lease", Lease)
+    monkeypatch.setattr(worker, "Resources", Resources)
+    monkeypatch.setattr(worker, "spawn_owned", lambda *a, **kw: child)
+    monkeypatch.setattr(worker, "stop_owned", stop)
+    monkeypatch.setattr(worker.signal, "signal", lambda num, fn: registered.setdefault(num, fn))
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+    args = argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2)
+    worker.run_worker(args, {"directory": str(out), "argv": ["/fixture/server"]}, p)
+    receipt = json.loads((out / "ownership.json").read_text(encoding="utf-8"))
+    assert receipt["stop_reason"] == expected_reason
+    assert isinstance(receipt["stop_at"], str) and receipt["stop_at"].endswith("Z")
+    assert (receipt["stop_file_mtime"] is not None) is expect_mtime
+    assert receipt["worker_signals"] == ([15] if trigger == "signal" else [])
+
+
+def test_controller_exit_trace_records_pre_touch_stop_state_and_archive(tmp_path):
+    from pathlib import Path
+
+    from inferssd.engine.core import NativeEffects
+    from inferssd.platform.run_directory import RESERVED
+
+    assert "controller-exit.jsonl" in RESERVED
+    out = tmp_path / "run"
+    out.mkdir()
+    (out / "owner.log").write_text("", encoding="utf-8")
+    (out / "server.log").write_text("hello server\n", encoding="utf-8")
+    (out / "server-state.json").write_text('{"pid":10,"returncode":0}', encoding="utf-8")
+    (out / "ownership.json").write_text(
+        json.dumps(
+            {
+                "status": "passed",
+                "error": None,
+                "stop_reason": "runtime_stop",
+                "server": {"owned_processes_gone": True, "resource_scope_gone": True},
+                "evidence": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    p = policy(tmp_path, "linux")
+    Path(p.stop_path).touch()
+    handle = object.__new__(owned.OwnedProcess)
+    handle.directory = out
+    handle.policy = p
+    handle.guardian = SimpleNamespace(poll=lambda: 0, wait=lambda timeout: 0)
+    handle.connection = None
+    handle._lock = None
+
+    handle.stop()
+    NativeEffects("127.0.0.1").archive(str(out))
+
+    events = [
+        json.loads(line)
+        for line in (out / "controller-exit.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [item["event"] for item in events] == [
+        "owner_stop_begin",
+        "guardian_wait_done",
+        "owner_stop_done",
+        "archive_done",
+    ]
+    assert events[0]["run_stop_exists"] is False
+    assert events[0]["runtime_stop_exists"] is True
+    assert events[0]["runtime_stop_mtime"] is not None
+    assert events[2]["stop_reason"] == "runtime_stop"
+    assert events[3]["gz_bytes"] > 0
+
+
+def test_run_native_records_controller_finally_and_stop_done(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from inferssd.engine import command as engine_command
+
+    out = tmp_path / "run"
+    out.mkdir()
+    policy_file = tmp_path / "policy.json"
+    policy_file.write_text(json.dumps(policy(tmp_path, "linux").__dict__), encoding="utf-8")
+
+    class FakeEngine:
+        ok = True
+
+        def alive(self):
+            return False
+
+        def stop(self):
+            pass
+
+    class FakeRuntime:
+        def __init__(self, *a, **kw):
+            pass
+
+        def engine(self, *a, **kw):
+            return FakeEngine()
+
+    monkeypatch.setattr(engine_command, "Runtime", FakeRuntime)
+    monkeypatch.setattr(engine_command, "NativeHost", lambda: None)
+    monkeypatch.setattr(engine_command, "MachineSource", lambda *a, **kw: None)
+    monkeypatch.setattr(engine_command, "specification", lambda *a, **kw: None)
+    monkeypatch.setattr(engine_command, "io_uring_refusal", lambda: None)
+    monkeypatch.setattr(engine_command.signal, "signal", lambda *a: None)
+
+    args = argparse.Namespace(
+        result=None,
+        host_facts=None,
+        runtime_policy=policy_file,
+        output_dir=Path(out),
+        port=8080,
+        platform="linux",
+        machine=None,
+        reprofile=False,
+    )
+    inputs = SimpleNamespace(mode="server", extra=[])
+    assert engine_command.run_native(args, inputs) == 0
+    events = [
+        json.loads(line)
+        for line in (out / "controller-exit.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [(item["event"], item.get("exit_code")) for item in events] == [
+        ("controller_finally", 0),
+        ("controller_stop_done", 0),
+    ]
+    assert events[0]["trigger"] == "alive_ended"

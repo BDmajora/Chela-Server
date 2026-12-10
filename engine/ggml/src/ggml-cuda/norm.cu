@@ -71,7 +71,7 @@ static __global__ void group_norm_f32(const float * x, float * dst, const int gr
     }
 }
 
-template <int block_size, bool do_multiply = false, bool do_add = false>
+template <int block_size, bool do_multiply = false, bool do_add = false, bool do_scale = false>
 static __global__ void rms_norm_f32(const float * x,
                                     float *       dst,
                                     const int     ncols,
@@ -94,7 +94,8 @@ static __global__ void rms_norm_f32(const float * x,
                                     const uint3   add_ncols_packed     = make_uint3(0, 0, 0),
                                     const uint3   add_nrows_packed     = make_uint3(0, 0, 0),
                                     const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
-                                    const uint3   add_nsamples_packed  = make_uint3(0, 0, 0)) {
+                                    const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
+                                    const float   post_scale           = 1.0f) {
     const int nrows     = gridDim.x;
     const int nchannels = gridDim.y;
 
@@ -104,6 +105,7 @@ static __global__ void rms_norm_f32(const float * x,
     const int tid       = threadIdx.x;
 
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
+    static_assert(!do_scale || (!do_multiply && !do_add), "fusing post_scale is only supported on plain rms_norm");
 
     x   += sample*stride_sample + channel*stride_channel + row*stride_row;
     dst += ((sample*nchannels + channel)*nrows + row)*ncols;
@@ -134,7 +136,12 @@ static __global__ void rms_norm_f32(const float * x,
     tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
 
     const float mean = tmp / ncols;
-    const float scale = rsqrtf(mean + eps);
+    float scale = rsqrtf(mean + eps);
+    if constexpr (do_scale) {
+        scale *= post_scale;
+    } else {
+        (void) post_scale;
+    }
 
     for (int col = tid; col < ncols; col += block_size) {
         if constexpr (do_multiply && do_add) {
@@ -307,6 +314,35 @@ static void rms_norm_f32_cuda(
     } else {
         const dim3 block_dims(1024, 1, 1);
         rms_norm_f32<1024, false><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+    }
+}
+
+template <int block_size>
+static void launch_rms_norm_scale_f32(
+        const dim3 & blocks_num, const float * x, float * dst, const int ncols,
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
+        const float eps, const float post_scale, cudaStream_t stream) {
+    const dim3 block_dims(block_size, 1, 1);
+    const size_t smem = block_size > WARP_SIZE ? 32 * sizeof(float) : 0;
+    const uint3 zero_u3 = make_uint3(0, 0, 0);
+    rms_norm_f32<block_size, false, false, true><<<blocks_num, block_dims, smem, stream>>>(
+        x, dst, ncols, stride_row, stride_channel, stride_sample, eps,
+        nullptr, 0, 0, 0, zero_u3, zero_u3, zero_u3, zero_u3,
+        nullptr, 0, 0, 0, zero_u3, zero_u3, zero_u3, zero_u3,
+        post_scale);
+}
+
+static void rms_norm_scale_f32_cuda(
+        const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
+        const float eps, const float post_scale, cudaStream_t stream) {
+    const dim3 blocks_num(nrows, nchannels, nsamples);
+    if (ncols < 1024) {
+        launch_rms_norm_scale_f32<256>(blocks_num, x, dst, ncols, stride_row, stride_channel, stride_sample, eps, post_scale, stream);
+    } else if (ncols == 1024) {
+        launch_rms_norm_scale_f32<512>(blocks_num, x, dst, ncols, stride_row, stride_channel, stride_sample, eps, post_scale, stream);
+    } else {
+        launch_rms_norm_scale_f32<1024>(blocks_num, x, dst, ncols, stride_row, stride_channel, stride_sample, eps, post_scale, stream);
     }
 }
 
@@ -634,6 +670,44 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                           /*add_s00*/ add_s01, add_s02, add_s03,
                           add_ncols, add_nrows, add_nchannels, add_nsamples,
                           eps, stream);
+}
+
+void ggml_cuda_op_rms_norm_scale(ggml_backend_cuda_context & ctx,
+                                 ggml_tensor *               rms_norm,
+                                 ggml_tensor *               scale_tensor) {
+    const ggml_tensor * src0 = rms_norm->src[0];
+    GGML_ASSERT(src0 != nullptr);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_tensor->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_tensor->src[0] == rms_norm);
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(scale_tensor));
+    GGML_ASSERT(ggml_get_op_params_f32(scale_tensor, 1) == 0.0f);
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+
+    const float post_scale = ggml_get_op_params_f32(scale_tensor, 0);
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t ne03 = src0->ne[3];
+    if (ne00 <= 0 || ne01 <= 0 || ne02 <= 0 || ne03 <= 0) {
+        return;
+    }
+
+    const size_t ts0 = sizeof(float);
+    GGML_ASSERT(src0->nb[0] == ts0);
+    const int64_t s01 = src0->nb[1] / ts0;
+    const int64_t s02 = src0->nb[2] / ts0;
+    const int64_t s03 = src0->nb[3] / ts0;
+
+    rms_norm_scale_f32_cuda(
+        (const float *) src0->data, (float *) scale_tensor->data,
+        (int) ne00, (int) ne01, (int) ne02, (int) ne03,
+        s01, s02, s03, eps, post_scale, ctx.stream());
 }
 
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

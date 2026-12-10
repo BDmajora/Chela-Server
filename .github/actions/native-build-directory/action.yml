@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Select the native build directory
+description: Retain compatible CMake and Ninja outputs on a dedicated build runner.
+inputs:
+  preset:
+    description: CMake configure preset.
+    required: true
+  toolchain-image:
+    description: Immutable container reference for GPU toolchains.
+    default: ''
+  purpose:
+    description: Separate build outputs for jobs with different CMake options.
+    default: ci
+  configure-flags:
+    description: Explicit CMake configure options that affect cached defaults.
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Select the build directory
+      shell: bash
+      env:
+        PRESET: ${{ inputs.preset }}
+        TOOLCHAIN_IMAGE: ${{ inputs.toolchain-image }}
+        BUILD_PURPOSE: ${{ inputs.purpose }}
+        CONFIGURE_FLAGS: ${{ inputs.configure-flags }}
+        PRESET_INPUTS: ${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', 'engine/CMakeLists.txt', 'engine/**/CMakeLists.txt', 'engine/cmake/**', 'engine/ggml/cmake/**', 'engine/ggml/src/ggml-cpu/cmake/**') }}
+      run: |
+        set -euo pipefail
+        toolchain_identity() {
+            printf '%s\n' "$GITHUB_REPOSITORY" "$PWD" "$PRESET_INPUTS" "$TOOLCHAIN_IMAGE" "$CONFIGURE_FLAGS"
+            cmake --version
+            ninja --version
+            case "$RUNNER_OS" in
+              Windows)
+                vswhere='/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe'
+                "$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json
+                '/c/Program Files/LLVM/bin/clang.exe' --version
+                if [[ "$PRESET" == windows-cuda ]]; then
+                  nvcc="$(cygpath -u "${CUDA_PATH:?}")/bin/nvcc.exe"
+                  printf '%s\n' "$nvcc"
+                  "$nvcc" --version
+                fi
+                if [[ "$BUILD_PURPOSE" == package-vulkan ]]; then
+                  glslc="$(cygpath -u "${VULKAN_SDK:?}")/Bin/glslc.exe"
+                  printf '%s\n' "$glslc"
+                  "$glslc" --version
+                fi
+                ;;
+              macOS) xcodebuild -version; xcrun --show-sdk-path; xcrun --show-sdk-version; clang --version ;;
+              Linux) cc --version; c++ --version ;;
+            esac
+        }
+        build_dir="$PWD/build-$PRESET"
+        if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+          # Checkout cleans the source tree. Keep Ninja state outside it and key it
+          # by source location, preset, and the actual toolchain on this runner.
+          cache_root=${RUNNER_TOOL_CACHE:?}
+          fingerprint=$(toolchain_identity | git hash-object --stdin)
+          build_dir="$cache_root/inferssd-build/$PRESET-$fingerprint"
+          if [[ "$BUILD_PURPOSE" != ci ]]; then
+            build_dir="$cache_root/inferssd-build/$BUILD_PURPOSE/$PRESET-$fingerprint"
+          fi
+          if [[ "$BUILD_PURPOSE" == package-vulkan ]]; then
+            # The shader generator creates a nested CMake try_compile tree.
+            # Keep it within Windows path limits on the dedicated runner.
+            build_dir="$cache_root/iv-${fingerprint:0:16}"
+            prune_parent="$cache_root"
+            prune_glob="iv-*"
+          else
+            prune_parent=$(dirname "$build_dir")
+            prune_glob="$PRESET-*"
+          fi
+          mkdir -p "$build_dir"
+          touch "$build_dir"
+          # Reclaim stale build directories from older CMakeLists.txt keys without touching active slots.
+          while IFS= read -r stale; do
+            [[ -n "$stale" && "$stale" != "$build_dir" ]] && rm -rf "$stale" 2>/dev/null || true
+          done < <(find "$prune_parent" -maxdepth 1 -mindepth 1 -type d -name "$prune_glob" -mtime +7 2>/dev/null || true)
+        fi
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          build_dir=$(cygpath -m "$build_dir")
+        fi
+        printf 'INFERSSD_BUILD_DIR=%s\n' "$build_dir" >> "$GITHUB_ENV"
+        echo "Build directory: $build_dir"

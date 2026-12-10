@@ -6,12 +6,17 @@
 #include "llama-adapter.h"
 #include "llama-kimi-compat.h"
 
+#define LLAMA_ATTN_SPILL_TYPES_ONLY
+#include "llama-attn-spill.h"
+#undef LLAMA_ATTN_SPILL_TYPES_ONLY
+
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
 #include <memory>
 #include <set>
 #include <functional>
+#include <limits>
 #include <map>
 
 struct ggml_cgraph;
@@ -20,13 +25,17 @@ struct ggml_tensor;
 
 struct llama_cparams;
 struct llama_layer;
-struct llama_kimi_cpu_sink_node;
-struct llama_kimi_cpu_sink_runtime;
+struct llama_ssd_cpu_sink_node;
+struct llama_ssd_executor_group;
+class llama_expert_homes;
+
+namespace ssd { class ple_reader; }
 
 struct llama_memory_context_i;
 
 class llama_kv_cache_context;
 class llama_kv_cache_iswa_context;
+class llama_kv_cache_dsa_context;
 class llama_memory_recurrent_context;
 class llama_memory_hybrid_context;
 class llama_memory_hybrid_iswa_context;
@@ -38,6 +47,8 @@ enum llm_graph_type {
     LLM_GRAPH_TYPE_DEFAULT,
     LLM_GRAPH_TYPE_ENCODER,
     LLM_GRAPH_TYPE_DECODER,
+    // a draft step of the model's MTP head: its NextN block alone, over the hidden states the step is given
+    LLM_GRAPH_TYPE_DECODER_MTP,
 };
 
 enum llm_ffn_op_type {
@@ -62,6 +73,17 @@ enum llm_norm_type {
     LLM_NORM_RMS,
     LLM_NORM_GROUP,
 };
+
+// The selected expert scores can be much smaller than the F16 floor in
+// DeepSeek-V4.1. Preserve its Gate.forward denominator without changing the
+// historical zero guard used by other architectures.
+inline ggml_tensor * llm_moe_weights_denominator(
+        ggml_context * ctx, ggml_tensor * weights_sum, llm_arch arch) {
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        return ggml_scale_bias(ctx, weights_sum, 1.0f, 1e-20f);
+    }
+    return ggml_clamp(ctx, weights_sum, 6.103515625e-5f, std::numeric_limits<float>::infinity());
+}
 
 // TODO: tmp - need something better to pass the data from the encoder to the decoder
 struct llama_cross {
@@ -97,6 +119,10 @@ public:
 
     virtual void set_input(const llama_ubatch * ubatch) = 0;
 
+    // Before the graph takes its memory: the reads of the rows this input will gather for the ubatch are issued
+    // (llama_prefetch_rows), so that they overlap the reservation and what runs before the rows are used.
+    virtual void prefetch(const llama_ubatch * ubatch) { GGML_UNUSED(ubatch); }
+
     // return true if the resulting input tensors using the provided graph parameters would be
     //   the same as the previous input tensors that we have currently stored in the object
     virtual bool can_reuse(const llm_graph_params & params) {
@@ -118,13 +144,36 @@ public:
     virtual ~llm_graph_input_embd() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
+    void prefetch(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
 
+    // the token embedding where it is host memory: a batch's rows are prefetched (llama_prefetch_rows)
+    const ggml_tensor * table = nullptr;
+
+    // optional lazy PLE direct-I/O reader (e.g. Gemma 4 per_layer_tok_embd)
+    ssd::ple_reader * ple_reader     = nullptr;
+    size_t            ple_region_idx = SIZE_MAX;
+
     const int64_t n_embd = 0;
+};
+
+// the hidden states an MTP draft step reads, one row a token in batch order (llama_context::mtp_h)
+class llm_graph_input_mtp_h : public llm_graph_input_i {
+public:
+    llm_graph_input_mtp_h(const std::vector<float> * src) : src(src) {}
+    virtual ~llm_graph_input_mtp_h() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * h = nullptr; // F32 [n_embd_h, n_batch]
+
+    const std::vector<float> * src;
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
@@ -251,6 +300,8 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+    // where the ubatch keeps a requested state (llama_memory_recurrent_context::get_keep), -1 for none
+    int64_t keep = -1;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
@@ -280,9 +331,9 @@ public:
     ggml_tensor * get_kq_mask_swa() const { return self_kq_mask_swa_cnv; }
 
     // n_tokens == n_batch
-    ggml_tensor * self_kq_mask         = nullptr; // F32 [n_tokens, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask         = nullptr; // F32/F16 [n_tokens, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv     = nullptr; //     [n_tokens, n_batch/n_stream, 1, n_stream]
-    ggml_tensor * self_kq_mask_swa     = nullptr; // F32 [n_tokens, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask_swa     = nullptr; // F32/F16 [n_tokens, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_swa_cnv = nullptr; //     [n_tokens, n_batch/n_stream, 1, n_stream]
 
     const llama_hparams hparams;
@@ -313,8 +364,10 @@ public:
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
-    ggml_tensor * self_kq_mask     = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
-    ggml_tensor * self_kq_mask_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
+    int64_t       self_n_kv        = 0;
+    uint32_t      self_generation  = 0;
 
     // note: assumes v_rot^2 == I
     ggml_tensor * self_k_rot = nullptr;
@@ -353,13 +406,51 @@ public:
 
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
 
-    ggml_tensor * self_kq_mask     = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
-    ggml_tensor * self_kq_mask_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
+    int64_t       self_n_kv        = 0;
+    uint32_t      self_generation  = 0;
 
     const llama_hparams hparams;
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
+};
+
+class llm_graph_input_attn_k_dsa : public llm_graph_input_i {
+public:
+    llm_graph_input_attn_k_dsa(
+            const llama_hparams & hparams,
+            const llama_cparams & cparams,
+            const llama_kv_cache_dsa_context * mctx) :
+        hparams(hparams),
+        cparams(cparams),
+        mctx(mctx) {
+    }
+    ~llm_graph_input_attn_k_dsa() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+    bool can_reuse_impl(const llm_graph_params & params);
+
+    ggml_tensor * get_k_idxs_mla() const { return self_k_idxs_mla; }
+    ggml_tensor * get_k_idxs_lid() const { return self_k_idxs_lid; }
+
+    ggml_tensor * self_k_idxs_mla     = nullptr; // I64 [n_batch]
+    ggml_tensor * self_k_idxs_lid     = nullptr; // I64 [n_batch]
+
+    ggml_tensor * self_kq_mask_mla    = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask_lid    = nullptr; // F16     [n_kv, n_batch/n_stream, 1, n_stream]
+    int64_t       self_n_kv_mla       = 0;
+    int64_t       self_n_kv_lid       = 0;
+    uint32_t      self_generation_mla = 0;
+    uint32_t      self_generation_lid = 0;
+
+    const llama_hparams hparams;
+    const llama_cparams cparams;
+
+    const llama_kv_cache_dsa_context * mctx;
 };
 
 class llm_graph_input_attn_kv_iswa : public llm_graph_input_i {
@@ -391,10 +482,14 @@ public:
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs_swa = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
-    ggml_tensor * self_kq_mask         = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
-    ggml_tensor * self_kq_mask_cnv     = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream]
-    ggml_tensor * self_kq_mask_swa     = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
-    ggml_tensor * self_kq_mask_swa_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask         = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask_cnv     = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask_swa     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask_swa_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream] or I32 [2, n_batch/n_stream, 1, n_stream]
+    int64_t       self_n_kv            = 0;
+    int64_t       self_n_kv_swa        = 0;
+    uint32_t      self_generation      = 0;
+    uint32_t      self_generation_swa  = 0;
 
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_v_rot = nullptr;
@@ -423,12 +518,15 @@ public:
 
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
     ggml_tensor * get_kq_mask() const { return self_kq_mask_cnv; }
+    ggml_tensor * get_kq_raw_idxs() const { return self_kq_raw_idxs; }
 
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
 
     // fork: the mask is filled as F32 (llama_kv_cache::set_input_kq_mask) and cast to F16 for flash attention
-    ggml_tensor * self_kq_mask     = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream] (F16 with flash attention)
+    ggml_tensor * self_kq_raw_idxs = nullptr; // I32 [min(n_kv, n_swa), n_batch/n_stream, 1, n_stream] (sparse_idx)
+    int64_t       self_kq_raw_n_kv = 0;       // n_kv of raw cache when graph was built (embedded as idx_offset)
 
     ggml_tensor * self_k_rot = nullptr;
 
@@ -496,7 +594,7 @@ public:
 
     ggml_tensor * get_kq_mask_cross() const { return cross_kq_mask_cnv; }
 
-    ggml_tensor * cross_kq_mask     = nullptr; // F32 [n_outputs_enc, n_batch, 1, 1]
+    ggml_tensor * cross_kq_mask     = nullptr; // F32/F16 [n_outputs_enc, n_batch, 1, 1]
     ggml_tensor * cross_kq_mask_cnv = nullptr; // F32 [n_outputs_enc, n_batch, 1, 1]
 
     const llama_cross * cross = nullptr;
@@ -652,7 +750,10 @@ struct llm_graph_params {
 
     bool cpu_sink_decode = false;
     bool cpu_sink_prefill = false;
-    llama_kimi_cpu_sink_runtime * cpu_sink_runtime = nullptr;
+    bool cpu_sink_prefill_hint = false; // a sink prefill predicts each next layer's routes (prefill.lookahead)
+    llama_ssd_executor_group * cpu_sink_runtime = nullptr;
+    const llama_expert_homes * expert_homes = nullptr;
+    uint64_t expert_homes_gen = 0;
 
     llm_graph_cb cb;
 
@@ -660,6 +761,17 @@ struct llm_graph_params {
 
     // Maximum context position covered by the current scheduler reserve.
     uint32_t n_ctx_reserve = 0;
+
+    // an MTP draft step's hidden states (LLM_GRAPH_TYPE_DECODER_MTP)
+    const std::vector<float> * mtp_h = nullptr;
+    // compute greedy argmax on the backend instead of transferring MTP logits to the host
+    bool mtp_argmax = false;
+
+    // measured place.costs bandwidth/latency terms for spilled-KV 1-token CPU decode gating
+    llm_spilled_kv_cpu_decode_costs kv_cpu_decode_costs = {};
+
+    // cross-OS parallel direct-I/O cold-row reader for lazily mapped PLE tables (context-owned)
+    ssd::ple_reader * ple_reader = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -719,14 +831,21 @@ struct llm_graph_params {
         return
             cpu_sink_decode == other.cpu_sink_decode &&
             cpu_sink_prefill == other.cpu_sink_prefill &&
+            cpu_sink_prefill_hint == other.cpu_sink_prefill_hint &&
             cpu_sink_runtime == other.cpu_sink_runtime &&
+            expert_homes == other.expert_homes &&
+            expert_homes_gen == other.expert_homes_gen &&
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.embeddings_layer_inp    == other.cparams.embeddings_layer_inp    &&
             cparams.causal_attn == other.cparams.causal_attn &&
+            cparams.warmup      == other.cparams.warmup      &&
             arch  == other.arch  &&
             gtype == other.gtype &&
+            mtp_argmax == other.mtp_argmax &&
+            kv_cpu_decode_costs == other.kv_cpu_decode_costs &&
+            ple_reader == other.ple_reader &&
             n_ctx_reserve == other.n_ctx_reserve &&
             cvec  == other.cvec  &&
             loras == other.loras &&
@@ -742,6 +861,7 @@ public:
 
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
+    ggml_tensor * get_argmax()      const { return t_argmax; }
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
@@ -754,6 +874,7 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+    void prefetch_inputs(const llama_ubatch * ubatch);
     void set_outputs(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it
@@ -771,9 +892,10 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_argmax      = nullptr; // [n_outputs] I32, backend greedy argmax (MTP)
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
-    ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs], hidden state before final norm
+    ggml_tensor * t_h_nextn     = nullptr; // [n_embd_h, n_outputs], hidden state before final norm, an MTP head's input
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -784,16 +906,21 @@ public:
 
     std::vector<llm_graph_input_ptr> inputs;
 
-    std::vector<std::unique_ptr<llama_kimi_cpu_sink_node>> cpu_sink_nodes;
+    std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> cpu_sink_nodes;
 
     ggml_context_ptr ctx_compute;
 
-    // memory buffers used to evaluate the model
-    std::vector<uint8_t> buf_compute_meta;
-
-    ggml_cgraph * gf;
+    ggml_cgraph * gf = nullptr;
 
     int64_t max_nodes;
+    int     n_spilled_fa    = 0;
+    int     n_ssd_stream_fa = 0;
+    int     n_pinned_fa     = 0;
+    int     n_pinned_cpu_fa = 0;
+    size_t  pinned_fa_bytes = 0;
+
+    static int spilled_fa_count(const ggml_cgraph * gf);
+    static int ssd_stream_fa_count(const ggml_cgraph * gf);
 
 private:
     // keep a copy of the previous graph parameters
@@ -862,9 +989,15 @@ struct llm_graph_context {
     const int64_t n_outputs;
     const bool cpu_sink_decode;
     const bool cpu_sink_prefill;
-    llama_kimi_cpu_sink_runtime * const cpu_sink_runtime;
-    // Set by a model around its build_moe_ffn call: the next layer's predicted experts for the CPU sink's
-    // prefetch and its hint statistics (single-token decode only).
+    const bool cpu_sink_prefill_hint;
+    llama_ssd_executor_group * const cpu_sink_runtime;
+    const llama_expert_homes * const expert_homes;
+    const std::vector<float> * const mtp_h;
+    const bool mtp_argmax;
+    const llm_spilled_kv_cpu_decode_costs kv_cpu_decode_costs;
+    ssd::ple_reader * const ple_reader;
+    // Set by a model around its build_moe_ffn call: the next layer's predicted experts for the CPU sink, a decode
+    // token's for its prefetch, every token's of a sink prefill for its read-ahead.
     ggml_tensor * cpu_sink_prefetch_hint = nullptr;
     const int32_t n_ctx_orig; // yarn
 
@@ -906,7 +1039,8 @@ struct llm_graph_context {
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
               ggml_tensor * cur,
-              ggml_tensor * w_s = nullptr) const;
+              ggml_tensor * w_s = nullptr,
+                ggml_prec   prec = GGML_PREC_DEFAULT) const;
 
     // do mat_mul_id, while optionally apply lora
     ggml_tensor * build_lora_mm_id(
@@ -1022,6 +1156,7 @@ struct llm_graph_context {
     //
 
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd) const;
+    ggml_tensor * build_inp_mtp_h() const; // [n_embd_h, n_tokens]: an MTP draft step's hidden states
     ggml_tensor * build_inp_pos() const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
@@ -1047,6 +1182,38 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
                     int   il) const;
+
+    // true when the layer's attention device supports GGML_FLASH_ATTN_MASK_SPARSE_IDX for the given shapes/types
+    static bool can_use_fa_sparse_idx(
+            const llama_hparams & hparams,
+            const llama_cparams & cparams,
+            ggml_backend_dev_t    dev,
+            ggml_backend_t        backend_cpu,
+            int64_t   dk,
+            int64_t   dv,
+            int64_t   n_q,
+            int64_t   n_kv,
+            int64_t   n_h,
+            int64_t   n_h_kv,
+            int64_t   n_stream,
+            int64_t   n_idx,
+            ggml_type type_k,
+            ggml_type type_v,
+            bool      has_sinks);
+
+    bool can_use_fa_sparse_idx(
+            ggml_backend_dev_t dev,
+            int64_t   dk,
+            int64_t   dv,
+            int64_t   n_q,
+            int64_t   n_kv,
+            int64_t   n_h,
+            int64_t   n_h_kv,
+            int64_t   n_stream,
+            int64_t   n_idx,
+            ggml_type type_k,
+            ggml_type type_v,
+            bool      has_sinks) const;
 
     // same as above, plus n_kv_max: when > 0, the flash attention op is told that the mask keeps at most
     // n_kv_max finite entries per query (sparse K/V set, see ggml_flash_attn_ext_set_n_kv_max)
@@ -1107,6 +1274,30 @@ struct llm_graph_context {
             ggml_tensor * kq_b,
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+                  float   kq_scale,
+                    int   il) const;
+
+    llm_graph_input_attn_k_dsa * build_attn_inp_k_dsa() const;
+
+    ggml_tensor * build_top_k_mask(
+            ggml_tensor * kq_mask,
+            ggml_tensor * top_k,
+            ggml_backend_dev_t dev,
+                    int   il) const;
+
+    ggml_tensor * build_attn(
+            llm_graph_input_attn_k_dsa * inp,
+            ggml_tensor * wo,
+            ggml_tensor * wo_b,
+            ggml_tensor * wo_s,
+            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
+            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * kq_b,
+            ggml_tensor * sinks, // [n_head_q]
+            ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+            ggml_tensor * top_k, // [n_indexer_top_k, n_tokens]
+            ggml_backend_dev_t dev,
                   float   kq_scale,
                     int   il) const;
 
@@ -1220,6 +1411,20 @@ struct llm_graph_context {
             ggml_tensor * dense_2_b,
             ggml_tensor * dense_3) const;
 };
+
+// Queries per Qwen4 QSA indexer tile under the fixed per-tile score buffer budget.
+int64_t llama_qwen4exp_qsa_tile_tokens(int64_t n_pool, int64_t n_idx_h, int64_t n_tokens, bool fused);
+
+// Extra ggml_tensor slots required by Qwen4's tiled build_qsa_sel() loops beyond the O(1) fused-GDN baseline.
+uint32_t llama_qwen4exp_qsa_extra_nodes(
+        const llama_model   & model,
+        const llama_cparams & cparams,
+        uint32_t              n_tokens,
+        uint64_t              n_kv,
+        ggml_type             type_k_idx,
+        ggml_type             type_k_attn = GGML_TYPE_F16,
+        ggml_type             type_v_attn = GGML_TYPE_F16,
+        ggml_backend_t        backend_cpu = nullptr);
 
 // TODO: better name
 int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buckets, bool bidirectional);

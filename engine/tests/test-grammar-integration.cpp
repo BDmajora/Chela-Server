@@ -1474,6 +1474,65 @@ static void test_json_schema() {
             // R"""({"productId": 1, "productName": "A green door", "price": 12.50, "tags": ["home", "green", "home"]})""",
         }
     );
+
+    test_schema(
+        "string pattern with shorthand escapes (semver)",
+        R"""({
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d{0,3})\\.(0|[1-9]\\d{0,4})\\.(0|[1-9]\\d{0,5})$"
+        })""",
+        // Passing strings
+        {
+            R"""("0.0.0")""",
+            R"""("1.23.456")""",
+            R"""("9999.99999.999999")""",
+        },
+        // Failing strings
+        {
+            R"""("01.2.3")""",
+            R"""("1.2")""",
+            R"""("1.2.a")""",
+            R"""("10000.0.0")""",
+        }
+    );
+
+    test_schema(
+        "string pattern with shorthand classes inside brackets and escaped punctuation",
+        R"""({
+            "type": "string",
+            "pattern": "^[\\da-f]+\\/[\\w\\-\\.]+\\s+[^\\d]+$"
+        })""",
+        // Passing strings
+        {
+            R"""("dead01/foo-bar.txt abc")""",
+            "\"9a/a_1-2.3\txyz\"",
+        },
+        // Failing strings
+        {
+            R"""("xyz/foo bar")""",
+            R"""("dead01/foo-bar.txt 123")""",
+            R"""("dead01\\foo bar")""",
+        }
+    );
+
+    test_schema(
+        "string pattern with escaped caret in character class and quantified escaped literal",
+        R"""({
+            "type": "string",
+            "pattern": "^[\\^a]+ab\\.+c$"
+        })""",
+        // Passing strings
+        {
+            R"""("^ab.c")""",
+            R"""("a^ab...c")""",
+        },
+        // Failing strings
+        {
+            R"""("bab.c")""",
+            R"""("^abc")""",
+            R"""("^abab.c")""",
+        }
+    );
 }
 
 int main() {

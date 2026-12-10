@@ -196,6 +196,21 @@ static bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
     return dev != nullptr && dev->iface.get_name == ggml_backend_meta_device_iface.get_name;
 }
 
+bool ggml_backend_meta_dev_shader_tensor_limit(ggml_backend_dev_t device, size_t * limit) {
+    if (!ggml_backend_dev_is_meta(device)) {
+        return false;
+    }
+    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) device->context;
+    size_t min_limit = SIZE_MAX;
+    for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
+        min_limit = std::min(min_limit, ggml_backend_dev_shader_tensor_limit(simple_dev));
+    }
+    if (limit != nullptr) {
+        *limit = min_limit;
+    }
+    return true;
+}
+
 static size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
     GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;
@@ -753,11 +768,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
     };
 
     auto handle_gated_delta_net = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        // the planes of ggml_gated_delta_net_planes, written in place: each device writes its own copy, mirrored only
+        const bool planes = src_ss[6].axis != GGML_BACKEND_SPLIT_AXIS_NONE;
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
             src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
-            src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+            src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+            (!planes || src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED)) {
             return src_ss[0];
         }
+        GGML_ASSERT(!planes && "ggml_gated_delta_net_planes with split tensors is not supported");
         GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1);
         GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_1);
         GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_1);
@@ -982,7 +1001,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
             } break;
             case GGML_OP_DSV4_HC_COMB:
             case GGML_OP_DSV4_HC_POST:
-            case GGML_OP_TOP_K_MASK: {
+            case GGML_OP_TOP_K_MASK:
+            case GGML_OP_LIGHTNING_INDEXER_SELECT: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
             case GGML_OP_UNARY: {
@@ -1451,6 +1471,7 @@ static const ggml_backend_buffer_i ggml_backend_meta_buffer_iface = {
     /* .cpy_tensor      = */ nullptr,
     /* .clear           = */ ggml_backend_meta_buffer_clear,
     /* .reset           = */ ggml_backend_meta_buffer_reset,
+    /* .set_usage       = */ nullptr,
 };
 
 bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf) {

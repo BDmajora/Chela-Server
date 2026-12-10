@@ -159,6 +159,7 @@ struct clip_ctx {
     ggml_backend_sched_ptr sched;
     clip_flash_attn_type flash_attn_type = CLIP_FLASH_ATTN_TYPE_AUTO;
     bool is_allocated = false;
+    bool alloc_failed = false;
 
     bool debug_output_embeddings = false;
 
@@ -2426,6 +2427,12 @@ struct clip_model_loader {
             // alloc memory and offload data
             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
             ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
+            if (!ctx_clip.buf) {
+                ctx_clip.alloc_failed = true;
+                throw std::runtime_error(string_format(
+                    "%s: failed to allocate %s buffer for model tensors",
+                    __func__, ggml_backend_buft_name(buft)));
+            }
             ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             for (auto & t : tensors_to_load) {
                 ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
@@ -2490,36 +2497,43 @@ struct clip_model_loader {
 
     static void warmup(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
         support_info_graph info;
+        const auto saved_flash_attn_type = ctx_clip.flash_attn_type;
 
-        if (ctx_clip.flash_attn_type == CLIP_FLASH_ATTN_TYPE_AUTO) {
-            // try to enable flash attention to see if it's supported
-            ctx_clip.flash_attn_type = CLIP_FLASH_ATTN_TYPE_ENABLED;
-            info = alloc_compute_meta(ctx_clip, batch);
-            if (!info.fattn && info.fattn_op) {
-                auto op = info.fattn_op;
-                LOG_WRN("%s: *****************************************************************\n", __func__);
-                LOG_WRN("%s: WARNING: flash attention not supported by %s, memory usage will increase\n", __func__, ggml_backend_name(ctx_clip.backend));
-                LOG_WRN("%s: op params: \n", __func__);
-                static auto print_shape = [](const char * fn, const char * name, ggml_tensor * t) {
-                    LOG_WRN("%s:   %s: type = %s, ne = [%d %d %d %d], nb = [%d %d %d %d]\n", fn,
-                            name, ggml_type_name(t->type),
-                            t->ne[0], t->ne[1], t->ne[2], t->ne[3],
-                            t->nb[0], t->nb[1], t->nb[2], t->nb[3]);
-                };
-                print_shape(__func__, " dst", op);
-                print_shape(__func__, "src0", op->src[0]);
-                print_shape(__func__, "src1", op->src[1]);
-                print_shape(__func__, "src2", op->src[2]);
-                LOG_WRN("%s: please report this on github as an issue\n", __func__);
-                LOG_WRN("%s: *****************************************************************\n", __func__);
-                ctx_clip.flash_attn_type = CLIP_FLASH_ATTN_TYPE_DISABLED;
-                alloc_compute_meta(ctx_clip, batch);
+        try {
+            if (ctx_clip.flash_attn_type == CLIP_FLASH_ATTN_TYPE_AUTO) {
+                // try to enable flash attention to see if it's supported
+                ctx_clip.flash_attn_type = CLIP_FLASH_ATTN_TYPE_ENABLED;
+                info = alloc_compute_meta(ctx_clip, batch);
+                if (!info.fattn && info.fattn_op) {
+                    auto op = info.fattn_op;
+                    LOG_WRN("%s: *****************************************************************\n", __func__);
+                    LOG_WRN("%s: WARNING: flash attention not supported by %s, memory usage will increase\n", __func__, ggml_backend_name(ctx_clip.backend));
+                    LOG_WRN("%s: op params: \n", __func__);
+                    static auto print_shape = [](const char * fn, const char * name, ggml_tensor * t) {
+                        LOG_WRN("%s:   %s: type = %s, ne = [%d %d %d %d], nb = [%d %d %d %d]\n", fn,
+                                name, ggml_type_name(t->type),
+                                t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+                                t->nb[0], t->nb[1], t->nb[2], t->nb[3]);
+                    };
+                    print_shape(__func__, " dst", op);
+                    print_shape(__func__, "src0", op->src[0]);
+                    print_shape(__func__, "src1", op->src[1]);
+                    print_shape(__func__, "src2", op->src[2]);
+                    LOG_WRN("%s: please report this on github as an issue\n", __func__);
+                    LOG_WRN("%s: *****************************************************************\n", __func__);
+                    ctx_clip.flash_attn_type = CLIP_FLASH_ATTN_TYPE_DISABLED;
+                    alloc_compute_meta(ctx_clip, batch);
+                }
+            } else {
+                info = alloc_compute_meta(ctx_clip, batch);
+                if (!info.fattn && ctx_clip.flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
+                    LOG_WRN("%s: flash attention is not supported by the current backend; falling back to CPU (performance will be degraded)\n", __func__);
+                }
             }
-        } else {
-            info = alloc_compute_meta(ctx_clip, batch);
-            if (!info.fattn && ctx_clip.flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
-                LOG_WRN("%s: flash attention is not supported by the current backend; falling back to CPU (performance will be degraded)\n", __func__);
-            }
+        } catch (...) {
+            ctx_clip.flash_attn_type = saved_flash_attn_type;
+            ggml_backend_sched_reset(ctx_clip.sched.get());
+            throw;
         }
 
         ctx_clip.is_allocated = true; // mark buffers as allocated
@@ -2559,7 +2573,12 @@ struct clip_model_loader {
         ctx_clip.buf_compute_meta.resize(ctx_clip.max_nodes * ggml_tensor_overhead() + ggml_graph_overhead());
 
         ggml_cgraph * gf = clip_image_build_graph(&ctx_clip, batch);
-        ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
+        if (!ggml_backend_sched_reserve(ctx_clip.sched.get(), gf)) {
+            ctx_clip.alloc_failed = true;
+            throw std::runtime_error(string_format(
+                "%s: failed to reserve compute buffer on %s",
+                __func__, ggml_backend_name(ctx_clip.backend)));
+        }
 
         for (size_t i = 0; i < ctx_clip.backend_ptrs.size(); ++i) {
             ggml_backend_t backend = ctx_clip.backend_ptrs[i];
@@ -3122,6 +3141,8 @@ bool clip_image_encode(struct clip_ctx * ctx, const int n_threads, clip_image_f3
 }
 
 bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_image_f32_batch * imgs_c_ptr, float * vec) {
+    ctx->alloc_failed = false;
+
     const clip_image_f32_batch & imgs = *imgs_c_ptr;
     int batch_size = imgs.entries.size();
 
@@ -3133,13 +3154,23 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
 
     // if buffers are not allocated, we need to do a warmup run to allocate them
     if (!ctx->is_allocated) {
-        clip_model_loader::warmup(*ctx, *imgs_c_ptr);
+        try {
+            clip_model_loader::warmup(*ctx, *imgs_c_ptr);
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: failed to allocate compute buffers: %s\n", __func__, e.what());
+            return false;
+        }
     }
 
     // build the inference graph
     ggml_backend_sched_reset(ctx->sched.get());
     ggml_cgraph * gf = clip_image_build_graph(ctx, imgs);
-    ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
+    if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
+        ctx->alloc_failed = true;
+        ggml_backend_sched_reset(ctx->sched.get());
+        LOG_ERR("%s: failed to allocate compute graph on %s\n", __func__, ggml_backend_name(ctx->backend));
+        return false;
+    }
 
     // set inputs
     const auto & model   = ctx->model;
@@ -3717,6 +3748,9 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
 
     auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
+        if (status == GGML_STATUS_ALLOC_FAILED) {
+            ctx->alloc_failed = true;
+        }
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
     }
@@ -3926,6 +3960,10 @@ void clip_image_f32_batch_add_mel(struct clip_image_f32_batch * batch, int n_mel
 
     batch->entries.push_back(clip_image_f32_ptr(audio));
     batch->is_audio = true;
+}
+
+bool clip_last_alloc_failed(const struct clip_ctx * ctx) {
+    return ctx != nullptr && ctx->alloc_failed;
 }
 
 const clip_hparams * clip_get_hparams(const struct clip_ctx * ctx) {

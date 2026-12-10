@@ -42,7 +42,9 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                            /* the states a sequence can roll back by (llama_memory_recurrent) */
+                 uint32_t   n_rs_seq = 0);
 
     // defined out of line because kpool_layout is incomplete here
     ~llama_memory_hybrid_idx();
@@ -60,6 +62,9 @@ public:
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
+    // the MTP head's block is a layer of the attention cache (and has no indexer rows)
+    llama_memory_i * get_mem_mtp() override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -69,11 +74,34 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const override;
+
+    // the attention cache's cells, and the indexer's with them (idx_follow)
+    void set_commit(const commit_cb & commit) override;
+    bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override;
+    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
+    uint32_t max_context_cells() const override;
+    bool can_spill() const override {
+        return llama_memory_hybrid::can_spill() && (!mem_idx || mem_idx->can_spill());
+    }
+    bool spill_one_device_layer() override {
+        // Evict bulky attention layers before touching the smaller hot indexer cache.
+        return llama_memory_hybrid::spill_one_device_layer() || (mem_idx && mem_idx->spill_one_device_layer());
+    }
+    bool cells_short(uint32_t n_tokens) const override;
+    bool reserve_cells(uint32_t n_tokens) override;
+    bool fit_cells(uint32_t n_tokens) override;
+    bool get_can_grow() const override;
+    uint32_t get_generation() const override;
 
     // state write/load
 
+    void state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const override;
+    void state_admit(const llama_state_rows & rows, llama_seq_id dest) override;
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
+
+    void state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos n_tokens) const override;
 
     //
     // llama_memory_hybrid_idx specific API
@@ -84,6 +112,9 @@ public:
     // the model's indexer pool size
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
+    // whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of consecutive positions (glm5-next)
+    bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+
     // Which cells of a sequence make up which pool: kpool consecutive cells in sequence order.
     // It is kept here because it outlives the batch: a ubatch only ever appends to it.
     // Sequence edits drop it, see mem_idx_stale.
@@ -91,6 +122,9 @@ public:
 
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
+    // Forget the layout, kept allocated: the next kpool_layout_update rebuilds it from the cells. A ubatch undone
+    // after apply leaves a layout that holds cells the caches no longer have.
+    void kpool_layout_drop() noexcept;
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
@@ -108,6 +142,10 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
 private:
+    // the indexer cache's cells set to the attention cache's; false (the attention cache back to the indexer's) when
+    // there is no memory for them
+    bool idx_follow(bool restoring = false);
+
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);
@@ -136,6 +174,7 @@ public:
     class kpool_access {
     public:
         ggml_tensor * gather_keys(ggml_tensor * idxs) const;
+        ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
 
@@ -181,6 +220,10 @@ public:
     bool apply() override;
     llama_memory_status get_status() const override;
 
+    bool save_precompute() override;
+    bool restore_precompute() noexcept override;
+    void discard_precompute() noexcept override;
+
     //
     // llama_memory_hybrid_idx_context specific API
     //
@@ -192,18 +235,24 @@ public:
     uint32_t get_n_stream() const;
 
     // complete pools of kpool cells per sequence, scored as whole pools (qwen4exp QSA)
-    uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
-    uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    uint32_t get_n_kpool          () const; // Padded pool count, where the last pool is always unused.
+    uint32_t get_n_kpool_new      () const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    bool     get_kpool_prefix_mask() const; // True when every token's visible pools form a prefix [0, n_visible).
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     //   pool_cells    I32 [n_pool]         cell caching each pool's pooled key
     //   pool_idxs     I32 [kpool, n_pool]  member cells per pool, the n_kv sentinel for padded pools
-    //   pool_mask     F16 [n_pool, n_tokens]
+    //   pool_mask     F16 [n_pool, n_tokens] full visibility mask when get_kpool_prefix_mask() is false (mutually exclusive with pool_visible)
+    //   pool_visible  I32 [n_tokens]         visible prefix pool count when get_kpool_prefix_mask() is true (mutually exclusive with pool_mask)
     //   tail_idxs     I32 [kpool - 1, n_tokens] the incomplete tail of each token, the n_kv sentinel for missing cells
     //   new_pool_idxs I32 [kpool*n_new]    members of the pools to re-pool this ubatch, kpool per pool
     //   new_pool_rep  I64 [n_new]          cell to write each new pooled key into
     //   new_pool_pos  I32 [4*n_new]        M-RoPE position of each new pool's first member
+    void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * pool_visible,
+                         ggml_tensor * tail_idxs, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                         ggml_tensor * new_pool_pos, const llama_ubatch * ubatch, ggml_tensor * sel_mask = nullptr) const;
+    // glm5-next convenience overload: no M-RoPE pool positions, explicit pool_mask and optional unfused sel_mask
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
-                         ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep, ggml_tensor * new_pool_pos,
+                         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch) const;
 
 private:

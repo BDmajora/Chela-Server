@@ -237,12 +237,12 @@ MTMD_API int32_t mtmd_tokenize_with_input_spans(mtmd_context * ctx,
                                const struct llama_tokenize_input_span * spans,
                                int32_t n_spans);
 
-// returns 0 on success
+// returns 0 on success, 2 on backend allocation failure, other non-zero on error
 // TODO: deprecate
 MTMD_API int32_t mtmd_encode(mtmd_context * ctx,
                              const mtmd_image_tokens * image_tokens);
 
-// returns 0 on success
+// returns 0 on success, 2 on backend allocation failure, other non-zero on error
 MTMD_API int32_t mtmd_encode_chunk(mtmd_context * ctx,
                                    const mtmd_input_chunk * chunk);
 

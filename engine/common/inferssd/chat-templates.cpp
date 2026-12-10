@@ -6,21 +6,10 @@
 #include "../log.h"
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace inferssd { namespace chat {
-void prepare_muse_sources(std::string & default_template_src, std::string & template_tool_use_src) {
-    // Muse defaults effort to none. Guard membership before the older Jinja
-    // evaluator sees it, including capability detection before parser selection.
-    for (auto * source : { &default_template_src, &template_tool_use_src }) {
-        if (source->find("to=commentary") != std::string::npos && source->find("<|eom|>") != std::string::npos) {
-            string_replace_all(*source, "reasoning_effort in reasoning_effort_map",
-                               "(reasoning_effort is not none and reasoning_effort in reasoning_effort_map)");
-        }
-    }
-
-}
-
 void configure_muse_caps(common_chat_template * default_template, common_chat_template * tool_use_template) {
     for (auto * tmpl : { default_template, tool_use_template }) {
         if (tmpl && tmpl->source().find("to=commentary") != std::string::npos &&
@@ -33,6 +22,81 @@ void configure_muse_caps(common_chat_template * default_template, common_chat_te
             caps.supports_system_role = caps.supports_preserve_reasoning = caps.supports_object_arguments = true;
         }
     }
+}
+
+void keep_history_stable(const std::string & source, json & extra_context) {
+    // A template that takes preserve_thinking and is not given it (Qwen3.6) writes the <think> block only of the
+    // assistant messages after the last user message, an empty one included. The next user message then changes how
+    // every earlier assistant message of the turn renders, and the prompt cache, which matches a token prefix,
+    // re-reads the whole turn. Given true, each assistant message renders the same wherever it stands: its own
+    // reasoning_content in the block, an empty block for none. Qwen3.8 templates already default to this.
+    if (source.find("preserve_thinking") != std::string::npos) {
+        extra_context["preserve_thinking"] = true;
+    }
+}
+
+bool normalize_qwen4_reasoning_effort(std::string & source) {
+    // Qwen4's embedded Jinja template emits "Reasoning effort is set to <effort>." at byte 0 of the first system
+    // block, ahead of # Tools and all leading system/developer instructions. Changing effort (e.g. high -> low/off)
+    // invalidates the entire 10k-50k token shared prefix. Moving the directive into its own system block right
+    // before the first non-system message keeps tools and leading system/developer prompts in their original order
+    // and identical across all reasoning_effort levels, while remaining byte-identical when no tools/system precede user.
+    static constexpr std::string_view k_anchor_header =
+        "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}\n"
+        "{%- if tools -%}\n"
+        "    {{- '\\n\\n' -}}\n"
+        "    {{- render_tools(tools) -}}\n"
+        "{%- endif -%}\n"
+        "{{- '<|im_end|>\\n' -}}";
+    static constexpr std::string_view k_replace_header =
+        "{%- if tools -%}\n"
+        "    {{- '<|im_start|>system\\n' -}}\n"
+        "    {{- render_tools(tools) -}}\n"
+        "    {{- '<|im_end|>\\n' -}}\n"
+        "{%- endif -%}";
+
+    static constexpr std::string_view k_anchor_loop =
+        "{%- for message in messages -%}\n"
+        "    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}";
+    static constexpr std::string_view k_replace_loop =
+        "{%- set effort_ns = namespace(emitted=false) -%}\n"
+        "{%- for message in messages -%}\n"
+        "    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}\n"
+        "    {%- if role != 'system' and not effort_ns.emitted -%}\n"
+        "        {{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}\n"
+        "        {%- set effort_ns.emitted = true -%}\n"
+        "    {%- endif -%}";
+
+    static constexpr std::string_view k_anchor_gen =
+        "{%- if add_generation_prompt -%}\n"
+        "    {{- '<|im_start|>assistant\\n' -}}";
+    static constexpr std::string_view k_replace_gen =
+        "{%- if add_generation_prompt -%}\n"
+        "    {%- if not effort_ns.emitted -%}\n"
+        "        {{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}\n"
+        "        {%- set effort_ns.emitted = true -%}\n"
+        "    {%- endif -%}\n"
+        "    {{- '<|im_start|>assistant\\n' -}}";
+
+    const size_t p_header = source.find(k_anchor_header);
+    if (p_header == std::string::npos || source.find(k_anchor_header, p_header + 1) != std::string::npos) {
+        return false;
+    }
+    const size_t p_loop = source.find(k_anchor_loop);
+    if (p_loop == std::string::npos || p_loop <= p_header || source.find(k_anchor_loop, p_loop + 1) != std::string::npos) {
+        return false;
+    }
+    const size_t p_gen = source.find(k_anchor_gen);
+    if (p_gen == std::string::npos || p_gen <= p_loop || source.find(k_anchor_gen, p_gen + 1) != std::string::npos) {
+        return false;
+    }
+
+    // Apply from back to front so earlier offsets remain valid.
+    source.replace(p_gen,    k_anchor_gen.size(),    k_replace_gen);
+    source.replace(p_loop,   k_anchor_loop.size(),   k_replace_loop);
+    source.replace(p_header, k_anchor_header.size(), k_replace_header);
+    LOG_INF("%s: normalized Qwen4 reasoning_effort placement for cross-effort prefix reuse\n", __func__);
+    return true;
 }
 
 // DeepSeek DSML tool calls. V3.2 writes <｜DSML｜function_calls>, <｜DSML｜invoke and <｜DSML｜parameter; V4.1 (v41)
@@ -232,11 +296,8 @@ common_chat_params muse(const common_chat_template &          tmpl,
     const auto foreach_parameter = shared.parameters;
     common_chat_params data;
 
-    json context = json::object();
-    if (!inputs.extra_context.is_object() || !inputs.extra_context.contains("disable_reasoning")) {
-        context["disable_reasoning"] = !inputs.enable_thinking;
-    }
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, context, &data.prompt_input_spans);
+    // Muse always thinks: its template has no switch to turn thinking off, only reasoning_effort.
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt, &data.prompt_input_spans);
     data.generation_prompt = "<|start|>assistant";
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
@@ -253,19 +314,6 @@ common_chat_params muse(const common_chat_template &          tmpl,
     auto has_tools = inputs.tools.is_array() && !inputs.tools.empty();
     // Constrained grammar whenever tools are offered.
     auto include_grammar = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
-
-    const bool disable_reasoning = inputs.extra_context.is_object() && inputs.extra_context.contains("disable_reasoning")
-        ? inputs.extra_context.at("disable_reasoning").get<bool>() : !inputs.enable_thinking;
-    if (disable_reasoning && !include_grammar) {
-        // The template only removes "self" from its recipient instructions.
-        // Prefill the final-answer header so a text-only non-thinking request
-        // cannot spend its entire generation budget choosing the self channel.
-        const std::string final_header = " to=user<|message|>";
-        if (inputs.add_generation_prompt && string_ends_with(data.prompt, data.generation_prompt)) {
-            data.prompt += final_header;
-        }
-        data.generation_prompt += final_header;
-    }
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.literal("<|start|>assistant"));

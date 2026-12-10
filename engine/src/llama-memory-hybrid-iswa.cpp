@@ -54,6 +54,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         offload,
         rs_size,
         n_seq_max,
+        0, // no rollback planes: their graphs do not write them
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recurrent(il); }
             : filter_recr
@@ -182,6 +183,27 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::memory_br
     return mb;
 }
 
+std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::memory_breakdown_dynamic_q8() const {
+    std::map<ggml_backend_buffer_type_t, size_t> mb = mem_attn->memory_breakdown_dynamic_q8();
+    if (mb.empty()) {
+        return {};
+    }
+    for (const auto & buft_size : mem_recr->memory_breakdown()) {
+        mb[buft_size.first] += buft_size.second;
+    }
+    return mb;
+}
+
+void llama_memory_hybrid_iswa::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    mem_attn->state_admit(rows, dest);
+    mem_recr->state_admit(rows, dest);
+}
+
+void llama_memory_hybrid_iswa::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    mem_attn->state_check(io, flags);
+    mem_recr->state_check(io, flags);
+}
+
 void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     mem_attn->state_write(io, seq_id, flags);
     mem_recr->state_write(io, seq_id, flags);
@@ -246,6 +268,24 @@ bool llama_memory_hybrid_iswa_context::next() {
     return true;
 }
 
+// apply() publishes the attention and the recurrent cache together, so the undo covers both
+bool llama_memory_hybrid_iswa_context::save_precompute() {
+    const bool attn = ctx_attn->save_precompute();
+    const bool recr = ctx_recr->save_precompute();
+    return attn && recr;
+}
+
+bool llama_memory_hybrid_iswa_context::restore_precompute() noexcept {
+    const bool recr = ctx_recr->restore_precompute();
+    const bool attn = ctx_attn->restore_precompute();
+    return attn && recr;
+}
+
+void llama_memory_hybrid_iswa_context::discard_precompute() noexcept {
+    ctx_attn->discard_precompute();
+    ctx_recr->discard_precompute();
+}
+
 bool llama_memory_hybrid_iswa_context::apply() {
     assert(!llama_memory_status_is_fail(status));
 
@@ -259,6 +299,10 @@ bool llama_memory_hybrid_iswa_context::apply() {
 
 llama_memory_status llama_memory_hybrid_iswa_context::get_status() const {
     return status;
+}
+
+bool llama_memory_hybrid_iswa_context::is_kv_tensor_host_pinned(const ggml_tensor * t) const {
+    return ctx_attn != nullptr && ctx_attn->is_kv_tensor_host_pinned(t);
 }
 
 const llama_ubatch & llama_memory_hybrid_iswa_context::get_ubatch() const {

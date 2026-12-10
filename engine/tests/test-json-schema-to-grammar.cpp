@@ -1564,6 +1564,46 @@ int main() {
                 space ::= | " " | "\n"{1,2} [ \t]{0,20}
             )""",
         });
+
+        run({
+            SUCCESS,
+            "regexp with semver \\d shorthand escapes",
+            R"""({
+                "type": "string",
+                "pattern": "^(0|[1-9]\\d{0,3})\\.(0|[1-9]\\d{0,4})\\.(0|[1-9]\\d{0,5})$"
+            })""",
+            R"""(
+                root ::= "\"" (("0" | [1-9] root-1{0,3}) "." ("0" | [1-9] root-1{0,4}) "." ("0" | [1-9] root-1{0,5})) "\"" space
+                root-1 ::= [0-9]
+                space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            )""",
+        });
+
+        run({
+            SUCCESS,
+            "regexp with shorthand classes and escaped punctuation",
+            R"""({
+                "type": "string",
+                "pattern": "^[\\da-fA-F]+\\s+\\w+\\/[\\w\\-\\.]+\\D\\W\\S$"
+            })""",
+            R"""(
+                root ::= "\"" ([0-9a-fA-F]+ [ \t\n\r\x0B\x0C]+ [a-zA-Z0-9_]+ "/" [a-zA-Z0-9_\x2D.]+ [^0-9] [^a-zA-Z0-9_] [^ \t\n\r\x0B\x0C]) "\"" space
+                space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            )""",
+        });
+
+        run({
+            SUCCESS,
+            "regexp with quantifier on escaped literal",
+            R"""({
+                "type": "string",
+                "pattern": "^ab\\.+c\\f\\v\\0$"
+            })""",
+            R"""(
+                root ::= "\"" ("ab" "."+ "c\x0C\x0B\x00") "\"" space
+                space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            )""",
+        });
     }
 
     if (getenv("LLAMA_SKIP_TESTS_SLOW_ON_EMULATOR")) {

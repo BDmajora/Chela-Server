@@ -3,6 +3,7 @@
 
 #include "log.h"
 
+#include <algorithm>
 #include <chrono>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -23,7 +24,8 @@ int server_queue::post(server_task && task, bool front) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     GGML_ASSERT(task.id != -1);
     // if this is cancel task make sure to clean up pending tasks
-    if (task.type == SERVER_TASK_TYPE_CANCEL) {
+    const bool is_cancel = task.type == SERVER_TASK_TYPE_CANCEL;
+    if (is_cancel) {
         cleanup_pending_task(task.id_target);
     }
     const int task_id = task.id;
@@ -32,6 +34,10 @@ int server_queue::post(server_task && task, bool front) {
         queue_tasks.push_front(std::move(task));
     } else {
         queue_tasks.push_back(std::move(task));
+    }
+    if (is_cancel) {
+        pending_cancel_count.fetch_add(1, std::memory_order_release);
+        cancel_seq.fetch_add(1, std::memory_order_release);
     }
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -45,7 +51,8 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
             task.id = id++;
         }
         // if this is cancel task make sure to clean up pending tasks
-        if (task.type == SERVER_TASK_TYPE_CANCEL) {
+        const bool is_cancel = task.type == SERVER_TASK_TYPE_CANCEL;
+        if (is_cancel) {
             cleanup_pending_task(task.id_target);
         }
         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
@@ -53,6 +60,10 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
             queue_tasks.push_front(std::move(task));
         } else {
             queue_tasks.push_back(std::move(task));
+        }
+        if (is_cancel) {
+            pending_cancel_count.fetch_add(1, std::memory_order_release);
+            cancel_seq.fetch_add(1, std::memory_order_release);
         }
     }
     time_last_task = ggml_time_ms();
@@ -119,12 +130,18 @@ void server_queue::wait_until_no_sleep() {
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
+    terminating.store(true, std::memory_order_release);
+    cancel_seq.fetch_add(1, std::memory_order_release);
     condition_tasks.notify_all();
 }
 
 void server_queue::start_loop(int64_t idle_sleep_ms) {
-    running = true;
-    time_last_task = ggml_time_ms();
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        running = true;
+        terminating.store(false, std::memory_order_release);
+        time_last_task = ggml_time_ms();
+    }
 
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {
@@ -136,6 +153,16 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         return (now - time_last_task) >= idle_sleep_ms;
     };
 
+    // Caller holds mutex_tasks. Foreground work has deadline zero, including a
+    // turn that arrived while decode ran past a side job's admission deadline.
+    const auto next_task = [&]() {
+        auto first = queue_tasks.begin();
+        if (first == queue_tasks.end() || !first->side_job_ready_ms) return first;
+        return std::min_element(first, queue_tasks.end(), [](const server_task & a, const server_task & b) {
+            return a.side_job_ready_ms < b.side_job_ready_ms;
+        });
+    };
+
     while (true) {
         QUE_DBG("%s", "processing new tasks\n");
 
@@ -145,12 +172,15 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 QUE_DBG("%s", "terminate\n");
                 return;
             }
-            if (queue_tasks.empty()) {
-                lock.unlock();
+            auto next = next_task();
+            if (next == queue_tasks.end() || (next->side_job_ready_ms && next->side_job_ready_ms > ggml_time_ms())) {
                 break;
             }
-            server_task task = std::move(queue_tasks.front());
-            queue_tasks.pop_front();
+            server_task task = std::move(*next);
+            queue_tasks.erase(next);
+            if (task.type == SERVER_TASK_TYPE_CANCEL) {
+                pending_cancel_count.fetch_sub(1, std::memory_order_release);
+            }
             lock.unlock();
 
             QUE_DBG("processing task, id = %d\n", task.id);
@@ -168,10 +198,24 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         }
 
         QUE_DBG("%s", "waiting for new tasks\n");
+        bool idle_notified = false;
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
-            if (!running || !queue_tasks.empty()) {
-                break; // go back to process new tasks or terminate
+            if (!running) break;
+            auto next = next_task();
+            if (next != queue_tasks.end()) {
+                if (!next->side_job_ready_ms) break;
+                const auto remaining = next->side_job_ready_ms - ggml_time_ms();
+                if (remaining <= 0) break;
+                condition_tasks.wait_for(lock, std::chrono::milliseconds(remaining));
+                continue; // a foreground post, cancellation or shutdown can wake us early
+            }
+
+            if (!idle_notified && callback_on_idle) {
+                idle_notified = true;
+                lock.unlock();
+                callback_on_idle();
+                continue; // re-check running and queue_tasks before sleeping or waiting
             }
 
             // no tasks, check for sleeping state
@@ -208,10 +252,43 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     }
 }
 
+bool server_queue::has_pending_foreground_task() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    const auto is_foreground = [](const server_task & task) {
+        return !task.prewarm && !task.side_job_ready_ms && (
+            task.type == SERVER_TASK_TYPE_COMPLETION ||
+            task.type == SERVER_TASK_TYPE_INFILL ||
+            task.type == SERVER_TASK_TYPE_EMBEDDING ||
+            task.type == SERVER_TASK_TYPE_RERANK);
+    };
+    return std::any_of(queue_tasks.begin(), queue_tasks.end(), is_foreground) ||
+           std::any_of(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), is_foreground);
+}
+
+bool server_queue::should_abort_tasks(const std::vector<int> & task_ids) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (terminating.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (task_ids.empty()) {
+        return false;
+    }
+    for (int id_target : task_ids) {
+        const bool cancelled = std::any_of(queue_tasks.begin(), queue_tasks.end(),
+            [id_target](const server_task & task) {
+                return task.type == SERVER_TASK_TYPE_CANCEL && task.id_target == id_target;
+            });
+        if (!cancelled) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void server_queue::cleanup_pending_task(int id_target) {
     // no need lock because this is called exclusively by post()
     auto rm_func = [id_target](const server_task & task) {
-        return task.id == id_target;
+        return task.type != SERVER_TASK_TYPE_CANCEL && task.id == id_target;
     };
     queue_tasks.erase(
         std::remove_if(queue_tasks.begin(),          queue_tasks.end(),          rm_func),
@@ -287,6 +364,7 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
 }
 
 server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
     while (true) {
         std::unique_lock<std::mutex> lock(mutex_results);
 
@@ -298,7 +376,7 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
             }
         }
 
-        std::cv_status cr_res = condition_results.wait_for(lock, std::chrono::seconds(timeout));
+        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
         if (!running) {
             RES_DBG("%s : queue result stop\n", __func__);
             std::terminate(); // we cannot return here since the caller is HTTP code

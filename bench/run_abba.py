@@ -12,6 +12,8 @@ import subprocess
 import time
 import uuid
 
+from stream_chat import decode_json
+
 ORDER = ("A", "B", "B", "A")
 
 
@@ -39,7 +41,7 @@ def load_config(path):
 
 
 def read_result(path, protocol):
-    result = json.loads(path.read_text())
+    result = decode_json(path.read_bytes())
     if not isinstance(result, dict):
         raise ValueError("result must be an object")
     for field in ("input_tokens", "output_tokens"):
@@ -51,7 +53,11 @@ def read_result(path, protocol):
     if not isinstance(metrics, dict) or not metrics:
         raise ValueError("result must contain named numeric metrics")
     for key, value in metrics.items():
-        if not isinstance(key, str) or not key.strip() or type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        try:
+            numeric = type(value) in (int, float) and math.isfinite(value) and value >= 0
+        except OverflowError:
+            numeric = False
+        if not isinstance(key, str) or not key.strip() or not numeric:
             raise ValueError("metrics must have string keys and finite nonnegative values")
     return result
 

@@ -18,6 +18,9 @@ const bool USE_MASK_OPT    = (Flags & 1) != 0;
 const bool MASK_ENABLE     = (Flags & 2) != 0;
 const bool LOGIT_SOFTCAP   = (Flags & 4) != 0;
 const bool OLD_AMD_WINDOWS = (Flags & 8) != 0;
+const bool SPARSE_MASK     = (Flags & 16) != 0;
+const bool RANGE_MASK      = (Flags & 32) != 0;
+const bool SPARSE_IDX_MASK = (Flags & 64) != 0;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
 const uint32_t HSK_pad = (HSK + 15) & ~15;
@@ -68,6 +71,8 @@ layout (push_constant) uniform parameter {
 
 #define SINK_ENABLE_BIT (1<<24)
 #define N_LOG2_MASK 0xFFFF
+
+layout (binding = 3) readonly buffer MR {int32_t data_mr[];};
 
 layout (binding = 4) readonly buffer S {float data_s[];};
 
@@ -288,43 +293,65 @@ ACC_TYPE perElemOpGetSink(const in uint32_t r, const in uint32_t c, const in ACC
 
 uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
          gqa_iq1, iq2, iq3, rk2, rk3, rv2, rv3, ik2, ik3, iv2, iv3,
-         q_stride, k_stride, v_stride, m_stride;
+         q_stride, k_stride, v_stride, m_stride,
+         sp_base, sp_nkv;
 
 void init_indices()
 {
     N = p.N;
     KV = p.KV;
 
+    const bool sp_swap_xy = SPARSE_MASK && (p.gqa_ratio > 1) && (p.neq2 > p.nek2 * p.gqa_ratio);
+    const uint32_t wg_x = sp_swap_xy ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    const uint32_t wg_y = sp_swap_xy ? gl_WorkGroupID.x : gl_WorkGroupID.y;
+
     if (p.k_num > 1) {
         if (p.gqa_ratio > 1) {
             i = 0;
-            // batch and split_k share gl_WorkGroupID.x
-            gqa_iq1 = gl_WorkGroupID.x / p.k_num;
-            split_k_index = gl_WorkGroupID.x % p.k_num;
+            // batch and split_k share wg_x
+            gqa_iq1 = wg_x / p.k_num;
+            split_k_index = wg_x % p.k_num;
         } else {
             gqa_iq1 = 0;
-            split_k_index = gl_WorkGroupID.x % p.k_num;
-            i = gl_WorkGroupID.x / p.k_num;
+            split_k_index = wg_x % p.k_num;
+            i = wg_x / p.k_num;
         }
     } else if (p.gqa_ratio > 1) {
         i = 0;
-        gqa_iq1 = gl_WorkGroupID.x;
+        gqa_iq1 = wg_x;
         split_k_index = 0;
     } else {
-        i = gl_WorkGroupID.x;
+        i = wg_x;
         gqa_iq1 = 0;
         split_k_index = 0;
     }
 
     Tr = CEIL_DIV(N, Br);
 
-    start_j = split_k_index * p.split_kv / Bc;
-    end_j = CEIL_DIV(min(KV, (split_k_index + 1) * p.split_kv), Bc);
-
-    // When not using grouped query attention, all rows share the same iq2, equal to gl_WorkGroupID.y.
+    // When not using grouped query attention, all rows share the same iq2, equal to wg_y.
     // When using grouped query attention, each workgroup does gqa_ratio consecutive values of iq2.
-    iq2 = gl_WorkGroupID.y * p.gqa_ratio;
+    iq2 = wg_y * p.gqa_ratio;
     iq3 = gl_WorkGroupID.z;
+
+    if (SPARSE_MASK) {
+        const uint32_t sp_stride = data_mask_opt[0];
+        const uint32_t sp_q_row  = (p.gqa_ratio > 1) ? gqa_iq1 : i;
+        const uint32_t sp_m2     = (p.nem2 > 1) ? (iq2 % p.nem2) : 0u;
+        const uint32_t sp_m3     = (p.nem3 > 1) ? (iq3 % p.nem3) : 0u;
+        const uint32_t sp_row_id = sp_q_row + (sp_m2 + sp_m3 * p.nem2) * p.ne2;
+        sp_base = 4u + sp_row_id * sp_stride;
+        sp_nkv  = data_mask_opt[sp_base];
+
+        const uint32_t sp_start_kv = split_k_index * p.split_kv;
+        const uint32_t sp_end_kv   = min(sp_nkv, (split_k_index + 1u) * p.split_kv);
+        start_j = sp_start_kv / Bc;
+        end_j   = (sp_end_kv > sp_start_kv) ? CEIL_DIV(sp_end_kv, Bc) : start_j;
+    } else {
+        sp_base = 0u;
+        sp_nkv  = 0u;
+        start_j = split_k_index * p.split_kv / Bc;
+        end_j   = CEIL_DIV(min(KV, (split_k_index + 1u) * p.split_kv), Bc);
+    }
 
     // broadcast factors
     rk2 = p.neq2/p.nek2;

@@ -194,18 +194,14 @@ endif()
 
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
 
-# The CPU sink's expert VRAM tier, from the CUDA sources (last, so that it inherits this directory's definitions).
-if (GGML_CUDA_KIMI_VRAM_TIER)
-    if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        message(FATAL_ERROR "SSD GPU executor requires Linux")
-    endif()
+# The SSD expert VRAM tier, from the CUDA backend's sources as the rest of this backend (after the definitions above,
+# which its directory inherits).
+if (GGML_CUDA_SSD_VRAM_TIER)
     if (CXX_IS_HIPCC)
-        message(FATAL_ERROR "The SSD GPU executor needs the HIP language (CMAKE_HIP_COMPILER), not hipcc as the C++ compiler")
+        message(FATAL_ERROR "GGML_CUDA_SSD_VRAM_TIER on HIP needs CMake's HIP language, not hipcc as the C++ compiler")
     endif()
-    set(GGML_HIP_SSD_SOURCES ../ggml-cuda/ssd/staging.cpp ../ggml-cuda/ssd/group-matmul.cu
-        ../ggml-cuda/ssd/expert-requantize.cu)
-    set_source_files_properties(${GGML_HIP_SSD_SOURCES} PROPERTIES LANGUAGE HIP)
-    target_sources(ggml-hip PRIVATE ${GGML_HIP_SSD_SOURCES})
-    target_link_libraries(ggml-hip PRIVATE ggml-ssd-object-io)
-    add_subdirectory(../ggml-cuda/ssd ggml-cuda-ssd)
+    set(SSD_GPU_BACKEND ggml-hip)
+    set(SSD_GPU_LANGUAGE HIP)
+    set(SSD_GPU_RUNTIME hip::host)
+    add_subdirectory(../ggml-cuda/ssd ssd)
 endif()

@@ -79,6 +79,50 @@ static void check_vocabulary(const char * path) {
         }
         ++checked;
     }
+    const auto reference_tokenize = [&](const std::string & prompt, const std::vector<llama_tokenize_input_span> & spans) {
+        int32_t count = llama_tokenize_with_input_spans(vocab, prompt.data(), int32_t(prompt.size()),
+                nullptr, 0, true, spans.data(), int32_t(spans.size()));
+        require(count != INT32_MIN && count <= 0, "reference size query failed");
+        llama_tokens out(size_t(-count));
+        if (!out.empty()) {
+            count = llama_tokenize_with_input_spans(vocab, prompt.data(), int32_t(prompt.size()),
+                    out.data(), int32_t(out.size()), true, spans.data(), int32_t(spans.size()));
+            require(count == int32_t(out.size()), "reference tokenization failed");
+        }
+        return out;
+    };
+    {
+        // Empty prompt fits inside the initial single-pass estimate.
+        const json empty_data = {{"prompt", ""}, {"chat_input_spans", json::array()}};
+        const auto empty_tokens = tokenize_chat_prompt(vocab, empty_data);
+        require(empty_tokens == reference_tokenize("", {}), "empty prompt tokenization drifted");
+
+        // Dense digits (one token per byte in Qwen2 BPE) exceed the initial text.size()/2 + 8 buffer,
+        // exercising the resize-and-retry path both with and without literal control-token spans.
+        std::string digits;
+        for (int i = 0; i < 30; ++i) { digits += "0123456789"; }
+        const json dense_data = {{"prompt", digits}, {"chat_input_spans", json::array()}};
+        const auto dense_tokens = tokenize_chat_prompt(vocab, dense_data);
+        require(dense_tokens.size() > digits.size() / 2 + 8,
+                "dense prompt fixture did not exercise the resize-and-retry path");
+        require(dense_tokens == reference_tokenize(digits, {}), "dense prompt tokenization drifted");
+
+        const std::string wrapped = control + digits + control + digits + control;
+        const int32_t span_off = int32_t(control.size());
+        const int32_t span_len = int32_t(digits.size() + control.size() + digits.size());
+        const json wrapped_data = {
+            {"prompt", wrapped},
+            {"chat_input_spans", json::array({json::array({span_off, span_len})})},
+        };
+        const auto wrapped_tokens = tokenize_chat_prompt(vocab, wrapped_data);
+        const std::vector<llama_tokenize_input_span> wrapped_spans = {{span_off, span_len}};
+        require(wrapped_tokens.size() > wrapped.size() / 2 + 8,
+                "dense wrapped prompt fixture did not exercise the resize-and-retry path");
+        require(wrapped_tokens == reference_tokenize(wrapped, wrapped_spans),
+                "dense wrapped prompt tokenization drifted");
+        require(std::count(wrapped_tokens.begin(), wrapped_tokens.end(), control_id) == 2,
+                "dense wrapped retry lost control-token span protection");
+    }
     const auto explicit_raw = tokenize_mixed(vocab, json(literal), false, true);
     require(explicit_raw == common_tokenize(vocab, literal, false, true), "raw tokenizer contract changed");
     require(std::count(explicit_raw.begin(), explicit_raw.end(), control_id) == 1,

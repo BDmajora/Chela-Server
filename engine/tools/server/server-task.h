@@ -7,9 +7,14 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <optional>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "inferssd/adaptive-prefill.h"
+#include "inferssd/identifiers.h"
+#include "inferssd/prompt-cache.h"
+#include "inferssd/usage.h"
 
 using json = nlohmann::ordered_json;
 
@@ -46,8 +51,16 @@ enum stop_type {
     STOP_TYPE_LIMIT,
 };
 
+// See SERVER_CODE_MODE.
+struct task_code_mode {
+    std::string                 exec;  // as the prompt would name it, "functions::exec"
+    std::map<std::string, bool> tools; // each tool exec declares, offered in its place: whether it takes a string
+
+    bool has(const std::string & name) const { return tools.count(name) > 0; }
+};
+
 struct task_params {
-    bool stream          = true;
+    bool stream          = false;
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
     bool return_tokens   = false;
@@ -85,6 +98,21 @@ struct task_params {
     common_chat_parser_params chat_parser_params;
     bool tool_call_required = false; // tool_choice=required with declared tools
 
+    // the stand-ins the prompt has in place of the request's identifiers, taken back out of what the model writes
+    // (see inferssd/identifiers.h)
+    server_identifier_map identifiers;
+
+    // the messages of the request, the turn generated for it is recorded under (see server_turn_memory_record)
+    std::string turn_context;
+
+    // the custom tools of a Responses request as the prompt names them (SERVER_CUSTOM_TOOLS): its output calls them
+    // with custom_tool_call items
+    std::vector<std::string> custom_tools;
+
+    // the code-mode exec of a Responses request and the tools it declares (SERVER_CODE_MODE): its output makes each
+    // call of one an exec call
+    task_code_mode code_mode;
+
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
 
@@ -97,7 +125,8 @@ struct task_result_state {
     // tracking diffs for partial tool calls
     std::vector<common_chat_msg_diff> diffs;
     common_chat_parser_params chat_parser_params;
-    common_chat_msg chat_msg;
+    common_chat_msg chat_msg;      // as the model wrote it
+    common_chat_msg chat_msg_sent; // as it goes to the client: with the request's identifiers in place of the stand-ins
     std::string generated_text; // append new chunks of generated text here
     common_chat_output_source output_source;
     std::vector<std::string> generated_tool_call_ids;
@@ -124,11 +153,30 @@ struct task_result_state {
     const std::string oai_resp_message_id;
     std::string oai_resp_fc_id; // function call ID for current args delta
 
-    task_result_state(const common_chat_parser_params & chat_parser_params)
+    // the stand-ins of the request (see task_params::identifiers)
+    const server_identifier_map identifiers;
+
+    // see task_params::turn_context
+    const std::string turn_context;
+
+    // see task_params::custom_tools; the bytes of the input of each tool call to one sent so far, by tool call
+    const std::vector<std::string> custom_tools;
+    std::vector<size_t> custom_input_sent;
+
+    // see task_params::code_mode
+    const task_code_mode code_mode;
+
+    task_result_state(const common_chat_parser_params & chat_parser_params, server_identifier_map identifiers = {},
+                      std::string turn_context = {}, std::vector<std::string> custom_tools = {},
+                      task_code_mode code_mode = {})
         : chat_parser_params(chat_parser_params)
         , oai_resp_id("resp_" + random_string())
         , oai_resp_reasoning_id("rs_" + random_string())
-        , oai_resp_message_id("msg_" + random_string()) {}
+        , oai_resp_message_id("msg_" + random_string())
+        , identifiers(std::move(identifiers))
+        , turn_context(std::move(turn_context))
+        , custom_tools(std::move(custom_tools))
+        , code_mode(std::move(code_mode)) {}
 
     // parse partial tool calls and update the internal state
     common_chat_msg update_chat_msg(
@@ -137,6 +185,15 @@ struct task_result_state {
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls = false,
         const common_chat_output_source * source = nullptr);
+};
+
+// The effective token sequence, cache boundaries and optional reply syntax expressed in its coordinates.
+struct server_task_prompt {
+    server_tokens tokens;
+    server_prompt_points points;
+    int64_t n_conversation_prefix = 0;
+    std::optional<task_params> params;
+    bool trimmed = false;
 };
 
 struct server_task {
@@ -155,13 +212,30 @@ struct server_task {
     // note: accessing to elements is invalid after the task is moved to server_slot
     std::vector<server_task> child_tasks;
 
+    // the usage record of the HTTP request this task belongs to, or nullptr; a slot takes it at launch
+    server_usage_request_ptr usage;
+
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     server_tokens tokens;
 
-    // tokens of the prompt that other conversations with the same setup share: the leading system messages with
-    // the tools (0 if unknown); the server keeps a state there that later conversations start from
-    int64_t n_shared_prefix = 0;
+    // where the server keeps states of the prompt that later conversations start from (server_prompt_points): the
+    // end of the leading system messages with the tools, which other conversations with the same setup share; when
+    // the last leading system message holds the user's context, the end of the app's system message with the tools,
+    // which every user of the app shares, and the end of all of them, which the users with the same context share;
+    // and the places inside them where a prompt of another user or setup is likely to part from this one
+    server_prompt_points points;
+    bool prewarm = false; // idle-only, stops after evaluating the prefix
+    int64_t side_job_ready_ms = 0; // nonzero for a non-evicting background request
+    std::string published_prefix; // SHA-256 digest in the published prefix index
+    server_adaptive_prefill adaptive;
+    std::optional<task_params> adaptive_trimmed_params; // shown-only reply syntax when context tools are dropped
+    std::optional<server_task_prompt> adaptive_prompt; // selected candidate awaiting ordinary admission
+    bool sent_prompt_start = false;
+
+    // tokens of the prompt that every state of its conversation starts with: the shared prefix and the user
+    // messages before the first reply (0 if unknown); the prompt cache keeps one state per conversation by them
+    int64_t n_conversation_prefix = 0;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
@@ -188,6 +262,15 @@ struct server_task {
     server_task() = default;
 
     server_task(server_task_type type) : type(type) {}
+
+    void swap_prompt(server_task_prompt & other) {
+        std::swap(tokens, other.tokens);
+        std::swap(points, other.points);
+        std::swap(n_conversation_prefix, other.n_conversation_prefix);
+        if (other.params) {
+            std::swap(params, *other.params);
+        }
+    }
 
     int32_t n_tokens() const {
         return tokens.size();
@@ -251,6 +334,7 @@ struct server_task {
         copy.type      = type;
         copy.tokens    = tokens.clone();
         copy.id_slot   = -1; // child tasks cannot specify slot
+        copy.usage     = usage;
 
         // use different sampling seed for each child
         // note: https://github.com/ggml-org/llama.cpp/pull/18700#discussion_r2675115723
@@ -264,7 +348,8 @@ struct server_task {
     // the task will be moved into queue, then onto slots
     // however, the state must be kept by caller (e.g., HTTP thread)
     task_result_state create_state() const {
-        return task_result_state(params.chat_parser_params);
+        return task_result_state(params.chat_parser_params, params.identifiers, params.turn_context,
+                                 params.custom_tools, params.code_mode);
     }
 
     bool is_parent() const {
@@ -390,6 +475,8 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
+    std::vector<std::string> oai_resp_custom_tools; // see task_params::custom_tools
+    task_code_mode           oai_resp_code_mode;    // see task_params::code_mode
 
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
@@ -400,11 +487,15 @@ struct server_task_result_cmpl_final : server_task_result {
     virtual void update(task_result_state & state) override {
         is_updated = true;
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs, false, &output_source);
-        server_turn_memory_record(oaicompat_msg);
+        // as the model wrote it: a later request is matched once its identifiers are replaced by the stand-ins
+        server_turn_memory_record(state.chat_msg, state.turn_context);
+        content = state.identifiers.to_identifiers(content, false);
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id = state.oai_resp_message_id;
+        oai_resp_custom_tools = state.custom_tools;
+        oai_resp_code_mode = state.code_mode;
     }
 
     json to_json_non_oaicompat();
@@ -439,6 +530,7 @@ struct server_task_result_cmpl_partial : server_task_result {
 
     bool post_sampling_probs;
     bool is_progress = false;
+    bool is_begin = false; // signal the HTTP headers before streaming any model output
     completion_token_output prob_output;
     result_timings timings;
     result_prompt_progress progress;
@@ -460,6 +552,11 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
     std::string oai_resp_fc_id;
+    // for each of oaicompat_msg_diffs: for a tool call to a custom tool, the part of the tool's input it adds (the
+    // text, not the JSON of the arguments it is written in), and the tool the item calls; nullopt and empty for any
+    // other. A call of a tool a code-mode exec declares is an exec call, whose input comes whole with the final result.
+    std::vector<std::optional<std::string>> oai_resp_custom_inputs;
+    std::vector<std::string>                oai_resp_custom_names;
 
     // for Anthropic API: track if any reasoning content has been generated
     bool anthropic_has_reasoning = false;
@@ -564,6 +661,12 @@ struct server_task_result_slot_save_load : server_task_result {
     virtual json to_json() override;
 };
 
+struct server_task_result_prewarm : server_task_result {
+    int cached = 0;
+    int evaluated = 0;
+    json to_json() override { return {{"cached_tokens", cached}, {"evaluated_tokens", evaluated}}; }
+};
+
 struct server_task_result_slot_erase : server_task_result {
     size_t n_erased;
 
@@ -584,5 +687,3 @@ struct server_task_result_get_lora : server_task_result {
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
 };
-
-#include "inferssd/prompt-cache.h"

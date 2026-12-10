@@ -11,6 +11,8 @@ import time
 import pytest
 
 BENCH = Path(__file__).resolve().parents[1]
+if str(BENCH) not in sys.path:
+    sys.path.insert(0, str(BENCH))
 
 
 def module(name, path):
@@ -44,6 +46,8 @@ if mode != 'missing':
     result = {'input_tokens': 614, 'output_tokens': 96, 'prompt_sha256': 'a' * 64,
               'metrics': {'ttft_s': 1 if os.environ['INFERSSD_ARM'] == 'A' else 2}}
     if mode == 'wrong': result['input_tokens'] = 613
+    if mode == 'bad-metadata': result['metadata'] = {'uncertainty': float('nan')}
+    if mode == 'unrepresentable-metric': result['metrics']['ttft_s'] = 10 ** 400
     pathlib.Path(os.environ['INFERSSD_RESULT_PATH']).write_text(json.dumps(result))
 ''')
     config = {"protocol": {"input_tokens": 614, "output_tokens": 96, "prompt_sha256": "a" * 64},
@@ -121,7 +125,7 @@ def test_active_stop_terminates_owned_arm_and_records_rest(setup):
             process.wait(timeout=8)
 
 
-@pytest.mark.parametrize("mode", ["fail", "missing", "wrong"])
+@pytest.mark.parametrize("mode", ["fail", "missing", "wrong", "bad-metadata", "unrepresentable-metric"])
 def test_bad_second_arm_stops_without_retry_or_filtering(setup, mode):
     root, config = setup
     config["arms"]["B"]["argv"][-1] = mode
@@ -286,3 +290,26 @@ def test_real_ctest_return77_is_skipped_not_passed(tmp_path):
     all_skipped = gate.compare({"resource": actual["resource"]}, {"tests": {
         "resource": {"expect": "skipped", "reason": "missing runtime prerequisite"}}})
     assert not all_skipped["passed"] and {"error": "zero executed tests"} in all_skipped["differences"]
+
+
+def test_device_gate_hashes_both_inputs_and_preserves_an_existing_report(tmp_path):
+    import hashlib
+
+    baseline = tmp_path / "baseline.json"
+    baseline.write_bytes(b'{"tests":{"one":{"expect":"passed"}}}\n')
+    results = tmp_path / "results.json"
+    results.write_bytes(b'{"tests":[{"name":"one","status":"passed"}]}\n')
+    report = tmp_path / "gate.json"
+    args = [sys.executable, str(BENCH / "device/gate.py"), "--baseline", str(baseline),
+            "--results", str(results), "--output", str(report)]
+    first = subprocess.run(args, capture_output=True, text=True, check=True)
+    recorded = report.read_bytes()
+    receipt = json.loads(recorded)
+    assert receipt == json.loads(first.stdout)
+    assert receipt["baseline_sha256"] == hashlib.sha256(baseline.read_bytes()).hexdigest()
+    assert receipt["results_sha256"] == hashlib.sha256(results.read_bytes()).hexdigest()
+
+    results.write_bytes(b'{"tests":[{"name":"one","status":"failed"}]}\n')
+    second = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert second.returncode == 2
+    assert report.read_bytes() == recorded

@@ -1,38 +1,365 @@
 name: Release
 
-# Publish a version tag as a release whose installer builds that tag from source.
+# Releases a commit of main, its head unless revision names an earlier one, as its version,
+# <yymmdd>.<build> (261119.300): the checked macOS and Windows (Vulkan and CUDA) packages of one
+# commit, signed. Each reaches the CDN and the installers' package
+# list, which the desktop app follows, as soon as it is checked, not when the slowest is; then one
+# GitHub release holds them all and tags the commit with the version. Every published package is a
+# release's. The Linux CUDA image of the same commit goes to ghcr.io on its own. See
+# docs/macos-package.md, docs/windows-package.md and docs/docker.md.
 on:
-  push:
-    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      github_release:
+        description: >-
+          Publish the GitHub release, which tags the commit. Off, the same signed packages reach
+          only the CDN and its package lists, which the installers on main and the desktop app read.
+        type: boolean
+        default: true
+      revision:
+        description: >-
+          The commit of main to release, when it is not main's head: a commit merged before later
+          ones that are not to ship yet. Empty releases main's head.
+        type: string
+        default: ''
+      inherit_prefix_caches:
+        description: >-
+          Carry forward compatible published prefix caches and app profiles from the previous
+          registered engine release in prefix-cache.json once packages are published.
+        type: boolean
+        default: true
+      exclude_prefix_cache_models:
+        description: >-
+          Optional comma-separated model glob(s) (e.g. Qwen4-*) to skip during automatic
+          prefix-cache inheritance when a release changes their chat template or KV layout.
+        type: string
+        default: ''
+      platforms:
+        description: >-
+          Platforms to build and publish to the CDN. Publishing a GitHub release requires all.
+        type: choice
+        options:
+          - all
+          - windows
+          - windows-cuda
+          - windows-vulkan
+          - macos
+        default: all
+      fast_check:
+        description: >-
+          Skip the slow macOS machine-profile benchmark during package verification.
+        type: boolean
+        default: false
+      include_docker:
+        description: >-
+          Also build and push the Linux CUDA Docker images to ghcr.io (~65m). On by default so
+          releases keep publishing matching container images (does not block the GitHub release);
+          turn off for a faster engine-only release.
+        type: boolean
+        default: true
 
 permissions:
-  contents: write
+  contents: read
+
+# One release at a time.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  release:
+  validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      revision: ${{ steps.version.outputs.revision }}
+      tag: ${{ steps.version.outputs.tag }}
+      build: ${{ steps.version.outputs.build }}
+      previous: ${{ steps.version.outputs.previous }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Check the tag against the package version
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" framework/pyproject.toml
-      - name: Pin the installer to this tag
-        run: |
-          sed -i "s/^DEFAULT_REF=main$/DEFAULT_REF=${GITHUB_REF_NAME}/" scripts/install.sh
-          grep -qx "DEFAULT_REF=${GITHUB_REF_NAME}" scripts/install.sh
-          sh -n scripts/install.sh
-      - name: Extract the release notes from the changelog
-        run: |
-          awk -v heading="## ${GITHUB_REF_NAME#v} " \
-            'index($0, heading) == 1 { found = 1; next } /^## / { found = 0 } found' \
-            CHANGELOG.md > release-notes.md
-          test -s release-notes.md
-      - name: Publish
+      - name: Name the version
+        id: version
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          REVISION: ${{ inputs.revision }}
+          GITHUB_RELEASE: ${{ inputs.github_release }}
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
-          gh release create "$GITHUB_REF_NAME" scripts/install.sh \
-            --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md
+          set -euo pipefail
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo '::error::A release is made from main.'
+            exit 1
+          fi
+          if [ "$GITHUB_RELEASE" = true ] && [ "${PLATFORMS:-all}" != all ]; then
+            echo '::error::A GitHub release requires platforms=all.'
+            exit 1
+          fi
+          revision=$(git rev-parse --verify "${REVISION:-HEAD}^{commit}")
+          if ! git merge-base --is-ancestor "$revision" HEAD; then
+            echo "::error::$REVISION is not a commit of main."
+            exit 1
+          fi
+          # The commit's day (UTC) and main's commit count, as scripts/engine-resources.py names
+          # every build; the release's tag is the version.
+          tag="$(TZ=UTC git show -s --format=%cd --date=format-local:%y%m%d "$revision").$(git rev-list --count "$revision")"
+          build="${tag##*.}"
+          # The release before it: the nearest tag in the commit's history, of either form.
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --match '[0-9][0-9][0-9][0-9][0-9][0-9].[0-9]*' "$revision")
+          if [ "$(git rev-parse "$previous^{commit}")" = "$revision" ]; then
+            echo "::error::$revision is already released as $previous."
+            exit 1
+          fi
+          # Before any package is published: a version that is already a tag is not released again.
+          if git rev-parse -q --verify "refs/tags/$tag" > /dev/null; then
+            echo "::error::$tag is already a tag; its release and packages will not be replaced."
+            exit 1
+          fi
+          echo "Releasing $revision as $tag (build $build), after $previous."
+          { echo "revision=$revision"; echo "tag=$tag"; echo "build=$build"; echo "previous=$previous"; } >> "$GITHUB_OUTPUT"
+
+  macos:
+    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'macos' }}
+    needs: validate
+    uses: ./.github/workflows/package-macos.yml
+    with:
+      source_ref: ${{ needs.validate.outputs.revision }}
+      release_tag: ${{ needs.validate.outputs.tag }}
+      fast_check: ${{ inputs.fast_check }}
+
+  # The Windows packages in calls of their own, so the Vulkan package is signed, checked and
+  # published while the CUDA one, which takes longest, still builds.
+  windows-vulkan:
+    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'windows' || inputs.platforms == 'windows-vulkan' }}
+    needs: validate
+    uses: ./.github/workflows/package-windows.yml
+    with:
+      source_ref: ${{ needs.validate.outputs.revision }}
+      release_tag: ${{ needs.validate.outputs.tag }}
+      backends: '["vulkan"]'
+    secrets:
+      # The signed-file store, so a later release signs only what changed.
+      APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
+      # The windows-signing environment's eSigner credential. A reusable workflow's job reads an
+      # environment secret only when its caller passes it by name, even though only the called job
+      # names the environment.
+      ES_USERNAME: ${{ secrets.ES_USERNAME }}
+      ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+      ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
+      ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+
+  windows-cuda:
+    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'windows' || inputs.platforms == 'windows-cuda' }}
+    needs: validate
+    uses: ./.github/workflows/package-windows.yml
+    with:
+      source_ref: ${{ needs.validate.outputs.revision }}
+      release_tag: ${{ needs.validate.outputs.tag }}
+      backends: '["cuda"]'
+    secrets:
+      # The signed-file store, so a later release signs only what changed.
+      APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
+      # The windows-signing environment's eSigner credential. A reusable workflow's job reads an
+      # environment secret only when its caller passes it by name, even though only the called job
+      # names the environment.
+      ES_USERNAME: ${{ secrets.ES_USERNAME }}
+      ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+      ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
+      ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+
+  # The Linux CUDA image, pushed to ghcr.io as <version>-cuda and cuda once both architectures are
+  # built. Optional here so engine releases do not wait on the multi-arch container build.
+  docker:
+    if: ${{ inputs.include_docker }}
+    needs: validate
+    uses: ./.github/workflows/docker.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      source_ref: ${{ needs.validate.outputs.revision }}
+      release_tag: ${{ needs.validate.outputs.tag }}
+
+  # Each package reaches the CDN and points its package list at it once its own checks pass.
+  publish-macos:
+    needs: [validate, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.validate.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-macos
+          path: dist/macos
+      - name: Publish the macOS package and its package list
+        env:
+          APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
+        run: |
+          test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required for the package lists.' >&2; exit 1; }
+          python3 scripts/publish-package.py dist/macos
+
+  publish-windows-vulkan:
+    needs: [validate, windows-vulkan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.validate.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-windows-x64-vulkan
+          path: dist/windows-vulkan
+      - name: Publish the Windows Vulkan package and its package list
+        env:
+          APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
+        run: |
+          test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required for the package lists.' >&2; exit 1; }
+          python3 scripts/publish-package.py dist/windows-vulkan
+
+  publish-windows-cuda:
+    needs: [validate, windows-cuda]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.validate.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-windows-x64-cuda
+          path: dist/windows-cuda
+      - name: Publish the Windows CUDA package and its package list
+        env:
+          APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
+        run: |
+          test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required for the package lists.' >&2; exit 1; }
+          python3 scripts/publish-package.py dist/windows-cuda
+
+  # Carry forward compatible published prefix caches and app profiles to the newly published
+  # engine commit without re-uploading blobs, so desktop clients immediately pick them up.
+  register-prefix-caches:
+    if: >-
+      ${{ !cancelled() && inputs.inherit_prefix_caches && needs.validate.result == 'success' &&
+      (needs.publish-macos.result == 'success' || needs.publish-windows-vulkan.result == 'success' ||
+      needs.publish-windows-cuda.result == 'success') }}
+    needs: [validate, publish-macos, publish-windows-vulkan, publish-windows-cuda]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.validate.outputs.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Register release engine in prefix-cache.json
+        shell: bash
+        env:
+          APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
+          RELEASE_REVISION: ${{ needs.validate.outputs.revision }}
+          RELEASE_BUILD: ${{ needs.validate.outputs.build }}
+          EXCLUDE_MODELS: ${{ inputs.exclude_prefix_cache_models }}
+        run: |
+          set -euo pipefail
+          test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required to update prefix-cache.json.' >&2; exit 1; }
+          args=(
+            scripts/publish-prefix-caches.py
+            --register-engine "$RELEASE_REVISION"
+            --from-engine auto
+            --engine-build "$RELEASE_BUILD"
+          )
+          if [ -n "$EXCLUDE_MODELS" ]; then
+            IFS=',' read -ra patterns <<< "$EXCLUDE_MODELS"
+            for pat in "${patterns[@]}"; do
+              pat="${pat#"${pat%%[![:space:]]*}"}"
+              pat="${pat%"${pat##*[![:space:]]}"}"
+              if [ -n "$pat" ]; then
+                args+=(--exclude-model "$pat")
+              fi
+            done
+          fi
+          python3 "${args[@]}"
+
+  # The GitHub release, once every package is published: it holds them all, with the notes and the
+  # tag-pinned installers, and tags the commit. Without it the packages are published all the same.
+  release:
+    if: inputs.github_release && inputs.platforms == 'all'
+    needs: [validate, macos, windows-vulkan, windows-cuda, publish-macos, publish-windows-vulkan, publish-windows-cuda]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      PREVIOUS: ${{ needs.validate.outputs.previous }}
+      RELEASE_REVISION: ${{ needs.validate.outputs.revision }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.validate.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-macos
+          path: dist/macos
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-windows-x64-vulkan
+          path: dist/windows-vulkan
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-windows-x64-cuda
+          path: dist/windows-cuda
+      # The Windows Vulkan call signed the pinned install.ps1 with its package.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: install-windows-signed
+          path: dist/install-windows
+      - name: Prepare both platforms and tag-pinned installers
+        run: |
+          python3 scripts/prepare-release-assets.py --macos-arm64 dist/macos --windows-x64-vulkan dist/windows-vulkan \
+            --windows-x64-cuda dist/windows-cuda \
+            --output release-assets --tag "$TAG" --revision "$RELEASE_REVISION" \
+            --repository "$GITHUB_REPOSITORY" --signed-install-ps1 dist/install-windows/install.ps1
+          sh -n release-assets/install.sh
+      - name: Write the release notes
+        # The changes are the pull requests merged since the last release, by their titles. A
+        # release with highlights of its own has a section in CHANGELOG.md, which comes first.
+        run: |
+          gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" \
+            -f target_commitish="$RELEASE_REVISION" -f previous_tag_name="$PREVIOUS" --jq .body > changes.md
+          python3 scripts/prepare-release-assets.py --release-notes release-notes.md --changes changes.md \
+            --tag "$TAG" --repository "$GITHUB_REPOSITORY"
+      - name: Publish the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1 || gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "$TAG already exists; its release and assets will not be replaced." >&2
+            exit 1
+          fi
+          created=no
+          cleanup() {
+            if [ "$created" = yes ] && [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+              gh release delete "$TAG" --yes
+            fi
+          }
+          trap cleanup EXIT
+          # A draft creates no tag; publishing it tags the commit.
+          gh release create "$TAG" --draft --target "$RELEASE_REVISION" --title "$TAG" --notes-file release-notes.md
+          created=yes
+          gh release upload "$TAG" release-assets/*
+          gh release edit "$TAG" --draft=false --latest
+          created=no
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$RELEASE_REVISION"
+          echo "Released $TAG ($RELEASE_REVISION)."

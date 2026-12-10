@@ -1,15 +1,10 @@
 name: CUDA
 
-# Compile-only validation without a GPU. It runs whenever the engine or the
-# build configuration changes and does not establish GPU runtime correctness.
+# Compile-only validation without a GPU. It runs whenever a pull request changes the
+# engine or the build configuration and does not establish GPU runtime correctness.
+# Pull requests, merges to main with the same changes, and by hand on any branch. A pull request
+# need not be up to date with main to merge; the run on main checks each merge's commit.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "engine/**"
-      - CMakeLists.txt
-      - CMakePresets.json
-      - .github/workflows/cuda.yml
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -17,49 +12,47 @@ on:
       - CMakeLists.txt
       - CMakePresets.json
       - .github/workflows/cuda.yml
+      - .github/workflows/accelerator-build.yml
+      - .github/actions/windows-compiler-cache/**
+      - .github/actions/linux-accelerator-cache/**
+      - .github/actions/native-build-directory/**
+      - scripts/inferssd/ci-toolchain.Dockerfile
+  push:
+    branches: [main]
+    paths:
+      - "engine/**"
+      - CMakeLists.txt
+      - CMakePresets.json
+      - .github/workflows/cuda.yml
+      - .github/workflows/accelerator-build.yml
+      - .github/actions/windows-compiler-cache/**
+      - .github/actions/linux-accelerator-cache/**
+      - .github/actions/native-build-directory/**
+      - scripts/inferssd/ci-toolchain.Dockerfile
   workflow_dispatch:
+    inputs:
+      prewarm-only:
+        description: Preload the pinned container images on the dedicated Linux runner.
+        type: boolean
+        default: false
+      large-windows:
+        description: Use the existing 32-core Windows runner if no dedicated runner is configured.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  packages: read
 
+# A new push to a pull request cancels its older run; every run on main completes.
 concurrency:
-  group: cuda-${{ github.workflow }}-${{ github.ref }}
+  group: cuda-${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
-  cuda-compile:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    container: ${{ matrix.image }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # No source branch separates 120a from 121a, so each toolkit runs once.
-          # CUDA 13.0's CCCL 3.0 skips the newer CCCL branches in the CUB code.
-          - arch: 121a
-            image: nvidia/cuda:13.0.2-devel-ubuntu24.04@sha256:5dc1bca23d05bd37b011be68ec470c03b403a5da07ec3a86e41af9470e9d0cc6
-          - arch: 120a
-            image: nvidia/cuda:13.4.3-devel-ubuntu24.04@sha256:cd530dd9b42a4866c2480b21cad7db0ff7b9c5b48c36455e7284328922963367
-    steps:
-      - run: apt-get update && apt-get install -y cmake ninja-build git liburing-dev libssl-dev
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Prepare the driver stub for link-only validation
-        shell: bash
-        run: |
-          set -eu
-          stub=/usr/local/cuda/lib64/stubs/libcuda.so
-          test -f "$stub"
-          link_dir="$RUNNER_TEMP/cuda-driver-link"
-          mkdir -p "$link_dir"
-          # The toolkit stub has SONAME libcuda.so.1 but ships as libcuda.so.
-          # Resolve that transitive dependency without a GPU driver or runtime RPATH.
-          ln -s "$stub" "$link_dir/libcuda.so.1"
-          printf 'CUDA_DRIVER_LINK_DIR=%s\n' "$link_dir" >> "$GITHUB_ENV"
-      - name: Configure
-        run: cmake --preset linux-cuda -DGGML_NATIVE=OFF -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }} "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,$CUDA_DRIVER_LINK_DIR"
-      - name: Build
-        run: cmake --build build-linux-cuda --parallel 4 --target inferssd-server inferssd-memprobe kimi-vram-tier kimi-mxfp4-parity
+  accelerator:
+    # Allowed in the dedicated runner group on main so fork PRs cannot use persistent builders.
+    uses: wici-ai/inferssd/.github/workflows/accelerator-build.yml@main
+    with:
+      prewarm-only: ${{ inputs.prewarm-only || false }}
+      large-windows: ${{ inputs.large-windows || false }}

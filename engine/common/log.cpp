@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -91,13 +92,20 @@ struct common_log_entry {
 
         if (level != GGML_LOG_LEVEL_NONE && level != GGML_LOG_LEVEL_CONT && prefix) {
             if (timestamp) {
-                // [M.s.ms.us]
-                fprintf(fcur, "%s%d.%02d.%03d.%03d%s ",
+                // [YYYY-MM-DD HH:MM:SS.mmm], the machine's local time: a log read later lines up with
+                // the logs of the programs beside it, which keep the same time.
+                const std::time_t seconds = (std::time_t) (timestamp / 1000000);
+                std::tm local{};
+#ifdef _WIN32
+                localtime_s(&local, &seconds);
+#else
+                localtime_r(&seconds, &local);
+#endif
+                fprintf(fcur, "%s%04d-%02d-%02d %02d:%02d:%02d.%03d%s ",
                         g_col[COMMON_LOG_COL_BLUE],
-                        (int) (timestamp / 1000000 / 60),
-                        (int) (timestamp / 1000000 % 60),
+                        local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+                        local.tm_hour, local.tm_min, local.tm_sec,
                         (int) (timestamp / 1000 % 1000),
-                        (int) (timestamp % 1000),
                         g_col[COMMON_LOG_COL_DEFAULT]);
             }
 
@@ -130,7 +138,6 @@ struct common_log {
         prefix = false;
         timestamps = false;
         running = false;
-        t_start = t_us();
 
         // initial message size - will be expanded if longer messages arrive
         entries.resize(capacity);
@@ -161,8 +168,6 @@ private:
     bool prefix;
     bool timestamps;
     bool running;
-
-    int64_t t_start;
 
     // ring buffer of entries
     std::vector<common_log_entry> entries;
@@ -220,7 +225,7 @@ public:
         entry.prefix = prefix;
         entry.timestamp = 0;
         if (timestamps) {
-            entry.timestamp = t_us() - t_start;
+            entry.timestamp = t_us(); // the wall-clock time, printed as local time
         }
         entry.is_end = false;
 

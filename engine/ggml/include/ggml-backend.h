@@ -40,6 +40,7 @@ extern "C" {
     GGML_API size_t                ggml_backend_buft_get_max_size  (ggml_backend_buffer_type_t buft);
     GGML_API size_t                ggml_backend_buft_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
     GGML_API bool                  ggml_backend_buft_is_host       (ggml_backend_buffer_type_t buft);
+    GGML_API bool                  ggml_backend_buft_is_host_accessible(ggml_backend_buffer_type_t buft);
     GGML_API ggml_backend_dev_t    ggml_backend_buft_get_device    (ggml_backend_buffer_type_t buft);
 
     //
@@ -50,6 +51,7 @@ extern "C" {
         GGML_BACKEND_BUFFER_USAGE_ANY = 0,
         GGML_BACKEND_BUFFER_USAGE_WEIGHTS = 1,
         GGML_BACKEND_BUFFER_USAGE_COMPUTE = 2,
+        GGML_BACKEND_BUFFER_USAGE_SSD_KV = 3, // CPU-mapped KV that accelerators must stage
     };
 
     GGML_API const char *                   ggml_backend_buffer_name          (ggml_backend_buffer_t buffer);
@@ -62,8 +64,10 @@ extern "C" {
     GGML_API size_t                         ggml_backend_buffer_get_alloc_size(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor);
     GGML_API void                           ggml_backend_buffer_clear         (ggml_backend_buffer_t buffer, uint8_t value);
     GGML_API bool                           ggml_backend_buffer_is_host       (ggml_backend_buffer_t buffer);
+    GGML_API bool                           ggml_backend_buffer_is_host_accessible(ggml_backend_buffer_t buffer);
     GGML_API void                           ggml_backend_buffer_set_usage     (ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage);
     GGML_API enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage     (ggml_backend_buffer_t buffer);
+    GGML_API bool                           ggml_backend_tensor_is_ssd_kv     (const struct ggml_tensor * tensor);
     GGML_API ggml_backend_buffer_type_t     ggml_backend_buffer_get_type      (ggml_backend_buffer_t buffer);
     GGML_API void                           ggml_backend_buffer_reset         (ggml_backend_buffer_t buffer);
 
@@ -190,6 +194,8 @@ extern "C" {
     GGML_API bool                          ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op);
     GGML_API bool                          ggml_backend_dev_supports_buft(ggml_backend_dev_t device, ggml_backend_buffer_type_t buft);
     GGML_API bool                          ggml_backend_dev_offload_op(ggml_backend_dev_t device, const struct ggml_tensor * op);
+    // Maximum byte size of a single tensor that a compute shader on this device can bind/address (SIZE_MAX if unbounded)
+    GGML_API size_t                        ggml_backend_dev_shader_tensor_limit(ggml_backend_dev_t device);
 
     //
     // Backend (reg)
@@ -221,6 +227,15 @@ extern "C" {
         const char * value;
     };
     typedef struct ggml_backend_feature * (*ggml_backend_get_features_t)(ggml_backend_reg_t reg);
+    // Optional per-device maximum byte size of a single tensor bound to a shader
+    #define GGML_BACKEND_DEV_SHADER_TENSOR_LIMIT_PROC_NAME "ggml_backend_dev_shader_tensor_limit"
+    typedef size_t (*ggml_backend_dev_shader_tensor_limit_t)(ggml_backend_dev_t device);
+    // Optional monotonic count of device graph capture / instantiate / exec-update events
+    #define GGML_BACKEND_GRAPH_CAPTURES_PROC_NAME "ggml_backend_graph_captures"
+    typedef uint64_t (*ggml_backend_graph_captures_t)(ggml_backend_t backend);
+    // Optional eviction of idle retained executable device graph instances (returns count destroyed)
+    #define GGML_BACKEND_GRAPH_CACHE_TRIM_PROC_NAME "ggml_backend_graph_cache_trim"
+    typedef size_t (*ggml_backend_graph_cache_trim_t)(ggml_backend_t backend);
 
     //
     // Backend registry
@@ -317,7 +332,9 @@ extern "C" {
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
 
-    // Initialize backend buffers from a measure graph
+    // Initialize backend buffers from a measure graph. A graph with a pre-allocated tensor that no backend of its
+    // buffer can run is refused: reserve, prepare_graph and alloc_graph return false (reserve_size and split_graph,
+    // which return nothing, abort)
     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success
 
@@ -328,6 +345,7 @@ extern "C" {
     // Do not mutate or re-split it. Reset/failure invalidates the transaction;
     // discard that graph before starting another one.
     GGML_API bool ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph, size_t * sizes);
+    GGML_API bool ggml_backend_sched_prepared_needs_realloc(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API bool ggml_backend_sched_alloc_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
@@ -358,48 +376,100 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
-    GGML_API void                 ggml_backend_sched_kimi_set_profile_phase(ggml_backend_sched_t sched, int phase);
-    GGML_API void                 ggml_backend_sched_kimi_set_dense_decode(ggml_backend_sched_t sched, bool decode);
-    // The expert copies of this context (counters survive graph rebuilds).
-    // Previously the expert copies of every scheduler of the process so far (GGML_SCHED_MOE_COPY_EXPERT_PACK_SOURCE): expert
-    // slices (one expert of one expert tensor: gate, up, down or a fused gate-up) and bytes read from the expert
-    // source, the time those reads took, and the reads that fell back to a slower path (a failed batched read redone
-    // range by range, a range read left to the mmap'd tensor); and the copies of the weights homed on the drive:
-    // tensors, bytes, the time in the transport's copy (of it, in the copies not read ahead), the time waiting for
-    // the device before it, the copies whose blocks had been read ahead, the copies left to the mapped weight
-    struct ggml_backend_sched_kimi_copy_stats {
-        uint64_t expert_slices;
-        uint64_t bytes;
-        uint64_t read_us;
-        uint64_t fallbacks;
+
+    // Zero-VRAM multi-shape graph plan cache: detach or swap the CPU-side split plan of an
+    // allocated graph while sharing the scheduler's reserved compute buffers.
+    typedef struct ggml_backend_sched_plan * ggml_backend_sched_plan_t;
+    GGML_API ggml_backend_sched_plan_t ggml_backend_sched_plan_detach(ggml_backend_sched_t sched);
+    GGML_API bool                      ggml_backend_sched_plan_swap(ggml_backend_sched_t sched, ggml_backend_sched_plan_t plan);
+    GGML_API void                      ggml_backend_sched_plan_free(ggml_backend_sched_plan_t plan);
+    GGML_API void                 ggml_backend_sched_ssd_set_profile_phase(ggml_backend_sched_t sched, int phase);
+    GGML_API void                 ggml_backend_sched_ssd_set_dense_decode(ggml_backend_sched_t sched, bool decode);
+    // The copies of this context's streamed weights (counters survive graph rebuilds): tensors, bytes, the host time in
+    // the transport's calls that order them before their use, and the copies issued before their use
+    struct ggml_backend_sched_ssd_copy_stats {
         uint64_t dense_tensors;
         uint64_t dense_bytes;
         uint64_t dense_read_us;
-        uint64_t dense_first_us;
-        uint64_t dense_wait_us;
         uint64_t dense_readahead;
-        uint64_t dense_fallbacks;
     };
-    GGML_API void                 ggml_backend_sched_kimi_copy_stats_get(ggml_backend_sched_t sched, struct ggml_backend_sched_kimi_copy_stats * stats);
+    GGML_API void                 ggml_backend_sched_ssd_copy_stats_get(ggml_backend_sched_t sched, struct ggml_backend_sched_ssd_copy_stats * stats);
 
     // Same-build extension: borrowed from the owning context until the scheduler
     // is destroyed. ggml-base has no dependency on any SSD implementation/backend.
+    //
+    // A streamed weight is a weight in host memory whose matrix products a GPU runs at any batch size, its bytes
+    // copied in for each graph. stream_home: whether the weight (a matrix in a host buffer) is one. stream_place: the
+    // input copies of the graph's streamed weights, in the order the splits copy them, placed by the runtime (it
+    // allocates each one in memory of its own, which ggml-alloc then leaves alone); false leaves them to ggml-alloc and
+    // stream_copy is not called for them. stream_copy: the weight's bytes in its copy (item: its index in that order)
+    // before the work the backend queues next. stream_release: the work queued on the backend that reads the item's
+    // copy is all queued.
     struct ggml_backend_sched_ssd_hooks {
         uint32_t version;
         size_t size;
-        bool (*drive_home)(void *, const struct ggml_tensor *);
-        bool (*copy_dense)(void *, ggml_backend_t, const struct ggml_tensor *, struct ggml_tensor *,
-                           const struct ggml_tensor *, uint64_t);
-        // 0: ordinary backend copy, 1: copied, -1: configured transport failed.
-        int (*copy_experts)(void *, ggml_backend_t, const struct ggml_tensor *, struct ggml_tensor *,
-                           int64_t, size_t, const int32_t *);
-        bool (*fence)(void *, ggml_backend_t);
+        bool (*stream_home)(void *, const struct ggml_tensor *);
+        bool (*stream_place)(void *, ggml_backend_t, const struct ggml_tensor * const *, struct ggml_tensor * const *,
+                             int);
+        bool (*stream_copy)(void *, ggml_backend_t, int);
+        void (*stream_release)(void *, ggml_backend_t, int);
         void (*phase)(void *, int);
-        void (*stats)(void *, struct ggml_backend_sched_kimi_copy_stats *);
+        void (*stats)(void *, struct ggml_backend_sched_ssd_copy_stats *);
         void (*reset)(void *);
     };
     GGML_API void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
         const struct ggml_backend_sched_ssd_hooks * hooks, void * userdata);
+
+    // Optional direct-I/O reader hook for SSD-backed spilled KV tensors streamed by the
+    // scheduler's async KV worker thread. Pure C so ggml-base stays decoupled from SSD code.
+    // Callbacks and ctx must remain valid until cleared with NULL or ggml_backend_sched_free().
+    struct ggml_backend_kv_direct_reader {
+        void * ctx;
+        bool (*owns_range)(void * ctx, const void * ptr, size_t nbytes);
+        bool (*read_range)(void * ctx, const void * src, void * dst, size_t nbytes, bool already_flushed);
+        uint64_t (*begin_prefetch)(void * ctx, const void * src, void * dst, size_t nbytes, bool already_flushed);
+        bool (*wait_prefetch)(void * ctx, uint64_t token);
+        // Optional callbacks (may be NULL for minimal callers):
+        bool (*is_direct_io)(void * ctx, const void * ptr, size_t nbytes);
+        bool (*flush_ranges)(void * ctx, const void * const * ptrs, const size_t * sizes, size_t count, bool evict);
+        bool (*flush_all_dirty)(void * ctx, bool force);
+        bool (*is_page_cache_allowed)(void * ctx, const void * ptr, size_t nbytes);
+    };
+    GGML_API void ggml_backend_sched_set_kv_direct_reader(ggml_backend_sched_t sched,
+        const struct ggml_backend_kv_direct_reader * reader);
+
+    // Opaque pool retaining idle direct-I/O host staging buffers across scheduler rebuilds so
+    // pinned allocations (CUDA_Host / ROCm_Host / registered POSIX buffers) are reused instead
+    // of freed and re-locked at every reserve_horizon or cell-growth transition.
+    // Owned by the caller (e.g., llama_context); detach and free before backend teardown.
+    typedef struct ggml_backend_kv_stage_cache * ggml_backend_kv_stage_cache_t;
+    GGML_API ggml_backend_kv_stage_cache_t ggml_backend_kv_stage_cache_new(void);
+    GGML_API void ggml_backend_kv_stage_cache_free(ggml_backend_kv_stage_cache_t cache);
+    GGML_API void ggml_backend_kv_stage_cache_clear(ggml_backend_kv_stage_cache_t cache);
+    GGML_API void ggml_backend_sched_set_kv_stage_cache(
+        ggml_backend_sched_t sched,
+        ggml_backend_kv_stage_cache_t cache);
+
+    // Returns true when tensor resides in an SSD-backed KV range served by an active async
+    // direct-I/O GPU streaming pipeline on sched (distinguishes Tier-3 SSD from Tier-2 Host RAM).
+    GGML_API bool ggml_backend_sched_kv_has_direct_stream(
+        ggml_backend_sched_t sched,
+        const struct ggml_tensor * tensor);
+
+    // Flush and evict only the exact SSD KV dirty pages recorded during completed pass(es) on
+    // sched. Returns true if surgical flush/eviction completely covered all SSD accesses since
+    // the last finish call; returns false when the caller should fall back to full-layer eviction.
+    GGML_API bool ggml_backend_sched_kv_finish_ssd_pass(ggml_backend_sched_t sched);
+
+    // Same as ggml_backend_sched_kv_finish_ssd_pass(), except when max_defer_bytes > 0 and only
+    // exact SET_ROWS dirty spans were written (no CPU SSD reads or unknown writes), flushing may
+    // be deferred and coalesced across consecutive passes until total page-aligned deferred dirty
+    // bytes exceed max_defer_bytes. Subsequent GPU KV stream passes overlay deferred bytes via
+    // patch_h2d; passing max_defer_bytes == 0 (or calling ggml_backend_sched_kv_finish_ssd_pass(),
+    // detaching the reader, freeing sched, or triggering fallback) flushes everything immediately.
+    GGML_API bool ggml_backend_sched_kv_finish_ssd_pass_deferred(
+        ggml_backend_sched_t sched,
+        size_t max_defer_bytes);
 
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
@@ -408,6 +478,20 @@ extern "C" {
 
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+
+    // Set an abort callback checked between scheduler splits without disabling CPU/GPU split overlap
+    GGML_API void                 ggml_backend_sched_set_abort_callback(ggml_backend_sched_t sched, ggml_abort_callback abort_callback, void * user_data);
+
+    // Control whether an independent GPU compute prefix immediately following a CPU split may execute
+    // asynchronously while the CPU split runs. Enabled by default; callers whose CPU ops also dispatch
+    // work onto the same GPU (such as a VRAM residency tier) can disable it to avoid queue contention.
+    GGML_API void                 ggml_backend_sched_set_cpu_gpu_overlap(ggml_backend_sched_t sched, bool enable);
+
+    // Allow GGML_TENSOR_FLAG_INPUT tensors (when n_copies == 1) to be allocated directly in a
+    // host-accessible unified-memory GPU compute buffer instead of staging through a host copy.
+    // Callers enabling this must ensure prior async computes have synchronized before overwriting
+    // graph inputs.
+    GGML_API void                 ggml_backend_sched_set_uma_input_zero_copy(ggml_backend_sched_t sched, bool enable);
 
     //
     // Meta backend

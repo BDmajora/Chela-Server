@@ -57,6 +57,17 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 bool common_sampler_is_budget_forcing(const struct common_sampler * gsmpl);
 void common_sampler_set_log_context(struct common_sampler * gsmpl, int32_t slot, int64_t task);
 
+// Returns true when params guarantee sampling reduces to pure argmax (lowest token ID on ties)
+// with no caller-requested candidate probabilities, grammar, reasoning budget, logit bias,
+// or non-monotonic / logit-modifying samplers active.
+bool        common_sampler_params_is_pure_greedy(const struct common_params_sampling & params);
+bool        common_sampler_is_pure_greedy(const struct common_sampler * gsmpl);
+bool        common_sampler_should_use_backend_greedy(
+        const struct common_params_sampling & params,
+        bool is_speculative,
+        bool output_dev_supports_exact_argmax);
+llama_token common_sampler_argmax(const float * logits, int n_vocab);
+
 // extended sampling implementation:
 //
 // - set logits

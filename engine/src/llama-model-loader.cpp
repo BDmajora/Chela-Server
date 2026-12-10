@@ -1,5 +1,6 @@
 #include "llama-model-loader.h"
 #include "ssd/model-source.h"
+#include "ssd/dense-homes.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -8,19 +9,30 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <fstream>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <regex>
 #include <sstream>
+#include <thread>
 #include <type_traits>
 #include <utility>
+
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -596,6 +608,7 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+        paths.push_back(fname);
         contexts.emplace_back(ctx);
 
         if (use_mmap && use_direct_io) {
@@ -625,85 +638,181 @@ llama_model_loader::llama_model_loader(
             n_bytes    += ggml_nbytes(cur);
             weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
         }
+        // The extra shards (--ple/--shard) and the split relocation are ported from upstream llama.cpp 9581154a.
+        // `paths` (a member) lists the files opened, in the order of `files`; split_paths are the ones given.
+        auto split_paths = splits;
         uint16_t n_split = 0;
+        size_t n_backbone = 1;
+        const std::string kv_split_no = llm_kv(LLM_KV_SPLIT_NO);
         get_key(llm_kv(LLM_KV_SPLIT_COUNT), n_split, false);
 
-        // Load additional GGML contexts
         if (n_split > 1) {
-            // make sure the main file is loaded first
             uint16_t idx = 0;
-            const std::string kv_split_no = llm_kv(LLM_KV_SPLIT_NO);
             get_key(kv_split_no, idx);
             if (idx != 0) {
                 throw std::runtime_error(format("illegal split file idx: %d (file: %s), model must be loaded with the first split", idx, fname.c_str()));
             }
 
-            // generate list of splits if needed
-            if (splits.empty()) {
-                splits = llama_get_list_splits(fname, idx, n_split);
-            }
-
-            // in case user give a custom list of splits, check if it matches the expected number
-            if (n_split != (uint16_t)splits.size()) {
-                throw std::runtime_error(format("invalid split count, given: %zu splits, but expected %d", splits.size(), n_split));
-            }
-
-            if (trace > 0) {
-                LLAMA_LOG_INFO("%s: loading additional %d GGUFs\n", __func__, n_split);
-            }
-
-            // load other splits
-            for (idx = 1; idx < n_split; idx++) {
-                const char * fname_split = splits[idx].c_str();
-
-                struct gguf_init_params split_params = {
-                    /*.no_alloc = */ true,
-                    /*.ctx      = */ &ctx,
+            std::vector<char> prefix(llama_path_max(), 0);
+            if (split_paths.empty() || llama_split_prefix(prefix.data(), prefix.size(), fname.c_str(), idx, n_split)) {
+                auto backbone = llama_get_list_splits(fname, idx, n_split);
+                auto file_name = [](const std::string & path) {
+                    return path.substr(path.find_last_of("/\\") + 1);
                 };
-                gguf_context_ptr ctx_gguf { gguf_init_from_file(fname_split, split_params) };
-                if (!ctx_gguf) {
-                    throw std::runtime_error(format("%s: failed to load GGUF split from %s", __func__, fname_split));
-                }
-
-                // check idx
-                {
-                    const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
-                    if (kid < 0) {
-                        throw std::runtime_error(format("missing key %s in GGUF split %s", kv_split_no.c_str(), fname_split));
-                    }
-                    int idx_gguf = gguf_get_val_u16(ctx_gguf.get(), kid);
-                    if (idx_gguf != idx) {
-                        throw std::runtime_error(format("invalid split file idx: %d (file: %s), expected %d", idx_gguf, fname_split, idx));
+                std::vector<std::string> extras;
+                for (const auto & path : split_paths) {
+                    auto it = std::find_if(backbone.begin(), backbone.end(), [&](const std::string & b) {
+                        return file_name(b) == file_name(path);
+                    });
+                    if (it != backbone.end()) {
+                        *it = path; // given path wins, splits can be in different dirs
+                    } else {
+                        extras.push_back(path);
                     }
                 }
+                split_paths = std::move(backbone);
+                split_paths.insert(split_paths.end(), extras.begin(), extras.end());
+            } else if (split_paths.size() != n_split) {
+                throw std::runtime_error(format("invalid split count, given: %zu splits, but expected %d", split_paths.size(), n_split));
+            }
+            n_backbone = n_split;
+        } else if (split_paths.empty()) {
+            split_paths.push_back(fname);
+        }
 
-                files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
-                contexts.emplace_back(ctx);
+        if (split_paths.size() > UINT16_MAX) {
+            throw std::runtime_error("too many model files");
+        }
+        const bool has_extras = split_paths.size() > n_backbone;
 
-                // Save tensors data offset info of the shard.
-                for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
-                    std::string tensor_name = std::string(cur->name);
-                    // make sure there is no duplicated tensor names
-                    if (weights_map.find(tensor_name) != weights_map.end()) {
+        // special case for PLE-only GGUFs: no need to follow the exact split numbering (allow flexibility)
+        // ref: https://github.com/ggml-org/llama.cpp/pull/31185
+        auto is_ple_only = [](const gguf_context * ctx) {
+            return gguf_get_n_tensors(ctx) == 1 && std::strcmp(gguf_get_tensor_name(ctx, 0), "per_layer_token_embd.weight") == 0;
+        };
+        bool skip_shard_order_validation = false;
+        for (size_t idx = n_backbone; idx < split_paths.size(); idx++) {
+            struct gguf_init_params probe_params = {
+                /*.no_alloc = */ true,
+                /*.ctx      = */ nullptr,
+            };
+            gguf_context_ptr probe { gguf_init_from_file(split_paths[idx].c_str(), probe_params) };
+            skip_shard_order_validation |= probe && is_ple_only(probe.get());
+        }
+
+        size_t n_skipped = 0;
+        size_t n_backbone_files = 1;
+        int n_backbone_tensors = gguf_get_n_tensors(metadata);
+        for (size_t idx = 1; idx < split_paths.size(); idx++) {
+            const char * fname_split = split_paths[idx].c_str();
+            if (skip_shard_order_validation && idx < n_backbone) {
+                FILE * f = ggml_fopen(fname_split, "rb");
+                if (f == nullptr) {
+                    LLAMA_LOG_INFO("%s: GGUF split %s not found, assuming it only holds the per-layer embedding table\n", __func__, fname_split);
+                    n_skipped++;
+                    continue;
+                }
+                fclose(f);
+            }
+            ctx = nullptr; // still owned by contexts, not set by gguf on failure
+            struct gguf_init_params split_params = {
+                /*.no_alloc = */ true,
+                /*.ctx      = */ &ctx,
+            };
+            gguf_context_ptr ctx_gguf { gguf_init_from_file(fname_split, split_params) };
+            ggml_context_ptr ctx_ptr(ctx);
+            if (!ctx_gguf) {
+                throw std::runtime_error(format("%s: failed to load GGUF split from %s", __func__, fname_split));
+            }
+
+            bool allow_override_tensor = false;
+            // A draft head published with the model (an MTP head) may carry the model's embedding and output
+            // matrices too: the model's are kept, the head's copies are not loaded.
+            bool keep_model_tensors = false;
+            if (idx < n_backbone) {
+                const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
+                if (kid < 0) {
+                    throw std::runtime_error(format("missing key %s in GGUF split %s", kv_split_no.c_str(), fname_split));
+                }
+                if (gguf_get_kv_type(ctx_gguf.get(), kid) != GGUF_TYPE_UINT16) {
+                    throw std::runtime_error(format("invalid type for %s in GGUF split %s", kv_split_no.c_str(), fname_split));
+                }
+                const uint16_t idx_gguf = gguf_get_val_u16(ctx_gguf.get(), kid);
+                if (idx_gguf != idx) {
+                    throw std::runtime_error(format("invalid split file idx: %d (file: %s), expected %zu", idx_gguf, fname_split, idx));
+                }
+                if (skip_shard_order_validation && is_ple_only(ctx_gguf.get())) {
+                    LLAMA_LOG_INFO("%s: skipping GGUF split %s, per-layer embedding table given separately\n", __func__, fname_split);
+                    n_skipped++;
+                    continue;
+                }
+                n_backbone_tensors += gguf_get_n_tensors(ctx_gguf.get());
+            } else {
+                // an external PLE table replaces the one in the model, if any
+                allow_override_tensor = is_ple_only(ctx_gguf.get());
+                for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
+                    keep_model_tensors |= std::strstr(gguf_get_tensor_name(ctx_gguf.get(), i), ".nextn.") != nullptr;
+                }
+                const bool numbered = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str()) >= 0 ||
+                    gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_COUNT).c_str()) >= 0 ||
+                    gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str()) >= 0;
+                LLAMA_LOG_INFO("%s: appended extra GGUF shard %s%s\n", __func__, fname_split,
+                    numbered ? " (declared split numbering ignored)" : "");
+            }
+
+            files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
+            paths.push_back(fname_split);
+            contexts.emplace_back(std::move(ctx_ptr));
+            if (idx < n_backbone) {
+                n_backbone_files = files.size();
+            }
+
+            // skipped splits are not in files, so idx != file index
+            const uint16_t file_idx = files.size() - 1;
+            for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+                const std::string tensor_name = cur->name;
+                auto it = weights_map.find(tensor_name);
+                if (it != weights_map.end()) {
+                    if (keep_model_tensors && it->second.idx < n_backbone_files) {
+                        LLAMA_LOG_INFO("%s: tensor '%s' of %s is the model's own, using the model's\n", __func__,
+                            tensor_name.c_str(), fname_split);
+                        continue;
+                    }
+                    // only override tensors of the model, not of another extra shard
+                    if (!allow_override_tensor || it->second.idx >= n_backbone_files) {
                         throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
                     }
-                    n_elements += ggml_nelements(cur);
-                    n_bytes    += ggml_nbytes(cur);
-                    weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), idx, ctx_gguf.get(), cur));
+                    LLAMA_LOG_INFO("%s: tensor '%s' overridden by %s\n", __func__, tensor_name.c_str(), fname_split);
+                    n_elements -= ggml_nelements(it->second.tensor);
+                    n_bytes    -= ggml_nbytes(it->second.tensor);
+                    weights_map.erase(it);
                 }
+                n_elements += ggml_nelements(cur);
+                n_bytes    += ggml_nbytes(cur);
+                weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), file_idx, ctx_gguf.get(), cur));
             }
+        }
 
-            get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), n_tensors);
-
-            // sanity check
-            {
-                const int n_tensors_loaded = (int) weights_map.size();
-                if (n_tensors != n_tensors_loaded) {
-                    throw std::runtime_error(format("corrupted model: %d tensors expected but %d found", n_tensors, n_tensors_loaded));
+        if (n_skipped > 0) {
+            // the external table can only replace one tensor of the numbered set
+            int declared_tensors = 0;
+            get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors);
+            if (n_skipped != 1 || n_backbone_tensors + 1 != declared_tensors) {
+                throw std::runtime_error(format("incomplete model: %zu split(s) skipped, %d of %d tensors found in the split files", n_skipped, n_backbone_tensors, declared_tensors));
+            }
+        }
+        if (n_split > 1 || has_extras) {
+            int declared_tensors = gguf_get_n_tensors(metadata);
+            get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors, n_split > 1 && !has_extras);
+            if (declared_tensors != (int) weights_map.size()) {
+                if (n_split > 1 && !has_extras) {
+                    throw std::runtime_error(format("corrupted model: %d tensors expected but %zu found", declared_tensors, weights_map.size()));
                 }
+                LLAMA_LOG_INFO("%s: using %zu registered tensors instead of %d declared tensors\n", __func__, weights_map.size(), declared_tensors);
             }
-
-            LLAMA_LOG_INFO("%s: additional %d GGUFs metadata loaded.\n",  __func__, n_split - 1);
+        }
+        if (files.size() > 1) {
+            LLAMA_LOG_INFO("%s: additional %zu GGUFs metadata loaded.\n", __func__, files.size() - 1);
         }
     } else if (file != nullptr) {
         struct ggml_context * ctx = NULL;
@@ -969,6 +1078,12 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 512);
                 op_tensor = ggml_get_rows(ctx, w, b);
             } break;
+        case GGML_OP_SET_ROWS:
+            {
+                ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, w->ne[0]);
+                ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, w->ne[0]);
+                op_tensor = ggml_set_rows(ctx, a, b, w);
+            } break;
         case GGML_OP_MUL_MAT:
             {
                 ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], 512, w->ne[2], w->ne[3]);
@@ -1099,6 +1214,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     ggml_op weight_op = GGML_OP_NONE;   // the op the tensor table gives the weight (buft_for_tensor)
+    bool homed = false;                 // a layer's matrix homed in host memory (home_layer_matrices)
+    bool deferred_expert_tensor = false;
+    ggml_backend_buffer_type_t expert_preferred_buft = nullptr;
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
@@ -1193,7 +1311,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list;
         switch (info.layer) {
             case LLM_TENSOR_LAYER_INPUT:
-                buft_list = buft_list_input;
+                // Per-layer token embedding tables (Gemma 3n/4, DeepSeek-V4.1, Qwen4exp) are large row-gather
+                // tables meant to stay host/mmap-backed even when token_embd is offloaded to GPU.
+                buft_list = (tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) ? buft_list_cpu : buft_list_input;
                 break;
             case LLM_TENSOR_LAYER_OUTPUT:
                 buft_list = buft_list_output;
@@ -1212,9 +1332,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // PLE and the deferred routed experts must remain ordinary CPU mmaps, including when other weights are
         // overridden: never a repacked, host or device copy.
         uint32_t expert_layer = 0;
+        const bool deferred_expert = map_deferred_experts && llama_is_expert_tensor_name(tn.str(), expert_layer);
         const bool plain_mmap = (get_arch() == LLM_ARCH_QWEN4EXP && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) ||
-            (map_deferred_experts && llama_is_expert_tensor_name(tn.str(), expert_layer));
+            deferred_expert;
         if (plain_mmap) {
+            if (deferred_expert && info.layer == LLM_TENSOR_LAYER_REPEATING && tn.bid >= 0) {
+                expert_preferred_buft = select_weight_buft(hparams, t_meta, op, buft_list);
+                deferred_expert_tensor = true;
+            }
             buft = ggml_backend_cpu_buffer_type();
         }
         if (!plain_mmap && tensor_buft_overrides) {
@@ -1251,6 +1376,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             buft = select_weight_buft(hparams, t_meta, op, buft_list);
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
+            }
+            // a layer's matrix that a discrete GPU whose backend streams would hold: its home is host memory, the
+            // SSD context moves it into the GPU while the GPU's memory holds it (llama_dense_homes)
+            ggml_backend_dev_t layer_dev = ggml_backend_buft_get_device(buft);
+            if (home_layer_matrices && info.layer == LLM_TENSOR_LAYER_REPEATING && op == GGML_OP_MUL_MAT &&
+                    ggml_n_dims(t_meta) <= 2 && !ggml_backend_buft_is_host(buft) && llama_ssd_device_streams(layer_dev)) {
+                buft = ggml_backend_cpu_buffer_type();
+                homed = true;
             }
         }
 
@@ -1312,6 +1445,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         ggml_context * ctx = ctx_for_buft(buft);
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
+        if (homed) {
+            homed_matrices.emplace_back(tn.bid, ret);
+        }
+        if (deferred_expert_tensor) {
+            homed_expert_tensors.push_back({ tn.bid, expert_preferred_buft, ret });
+        }
         return ret;
     }
 
@@ -1331,6 +1470,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
             return t;
         }
+    } else if (tn.tensor == LLM_TENSOR_TOKEN_EMBD) {
+        // Some models create tied `output` with TENSOR_DUPLICATED before `tok_embd`. When both resolve to the
+        // same buffer type context, reuse that allocation and move creation/size accounting to the primary tensor.
+        ggml_tensor * t = ggml_get_tensor(ctx, tn.str().c_str());
+        if (t) {
+            const size_t nbytes = ggml_nbytes(t);
+            if (size_data >= nbytes) {
+                size_data -= nbytes;
+            }
+            n_created++;
+            created_tensor_names.insert(ggml_get_name(t));
+            return t;
+        }
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
@@ -1346,6 +1498,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     ggml_set_name(tensor, ggml_get_name(cur));
     if (weight_op == GGML_OP_MUL_MAT) {
         mul_mat_weights.insert(tensor);
+    }
+    if (homed) {
+        homed_matrices.emplace_back(tn.bid, tensor);
+    }
+    if (deferred_expert_tensor) {
+        homed_expert_tensors.push_back({ tn.bid, expert_preferred_buft, tensor });
     }
 
     if (duplicated) {
@@ -1385,6 +1543,26 @@ struct ggml_tensor * llama_model_loader::create_tensor_as_view(struct ggml_conte
     created_tensor_names.insert(name);
 
     return tensor;
+}
+
+std::pair<size_t, size_t> llama_model_loader::drop_blocks(uint32_t first, uint32_t count) {
+    size_t tensors = 0;
+    size_t bytes   = 0;
+    for (auto it = weights_map.begin(); it != weights_map.end();) {
+        int il = -1;
+        if (sscanf(it->first.c_str(), "blk.%d.", &il) == 1 && il >= 0 &&
+                uint32_t(il) >= first && uint32_t(il) - first < count) {
+            n_elements -= ggml_nelements(it->second.tensor);
+            n_bytes    -= ggml_nbytes(it->second.tensor);
+            bytes      += ggml_nbytes(it->second.tensor);
+            tensors++;
+            it = weights_map.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    n_tensors = (int) weights_map.size();
+    return { tensors, bytes };
 }
 
 void llama_model_loader::done_getting_tensors() const {
@@ -1498,36 +1676,54 @@ bool llama_model_loader::load_all_data(
     }
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
 
-    constexpr bool drop_mmap_tensor_after_upload = false;
-    size_t mmap_upload_advised_bytes = 0;
-    size_t mmap_upload_drop_ranges = 0;
-    size_t mmap_upload_drop_failures = 0;
-
     std::vector<no_init<uint8_t>> read_buf;
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
     const bool drop_gpu_dense_sources = should_defer_expert_mmaps();
     std::vector<std::vector<llama_file_range>> gpu_dense_ranges(
         drop_gpu_dense_sources ? mappings.size() : 0);
 
-    // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
-    // NVMe raid configurations might require more / larger buffers.
-    constexpr size_t n_buffers = 4;
+    // Under mmap, a tensor copied into a device buffer was copied from the mapping, whose pages the copy faulted in
+    // through the page cache's read-ahead: 0.9 GB/s on a virtio drive that reads 10.5 GB/s direct in 64 MiB reads.
+    // Where the files read direct, such tensors take the async uploads below, as without mmap, from handles of their
+    // own; the tensors mapped in place stay mapped.
+    llama_files direct_files;
+    if (use_mmap && !check_tensors) {
+        for (const auto & path : paths) {
+            direct_files.emplace_back(new llama_file(path.c_str(), "rb", true));
+            if (!direct_files.back()->has_direct_io()) {
+                direct_files.clear(); // read through the page cache as the mapping is, they would gain nothing
+                break;
+            }
+        }
+    }
+    const llama_files & read_files = use_mmap ? direct_files : files;
 
     size_t alignment = 1;
-    for (const auto & file : files) {
+    bool all_concurrent_direct = !read_files.empty();
+    for (const auto & file : read_files) {
         alignment = std::max(file->read_alignment(), alignment);
+        if (!file->has_direct_io() || !file->supports_concurrent_read()) {
+            all_concurrent_direct = false;
+        }
     }
 
-    // Buffer size: balance between memory usage and I/O efficiency
-    // 64MB works well for NVMe drives
-    const size_t buffer_size = alignment != 1 ? 64 * 1024 * 1024 + 2 * alignment : 1 * 1024 * 1024;
+    // For parallel direct uploads, 8 x 8 MiB pinned staging slots (64 MiB total) keep up to 4 NVMe
+    // reader threads and 4 async H2D uploads overlapped while using 4x less pinned host RAM than
+    // 4 x 64 MiB. Fallback single-threaded uploads retain the legacy 4-slot sizing.
+    constexpr size_t parallel_upload_chunk_bytes = 8 * 1024 * 1024;
+    const bool use_parallel_upload_sizing = all_concurrent_direct && !check_tensors;
+    const size_t n_buffers = use_parallel_upload_sizing ? 8 : 4;
+    const size_t upload_slot_usable_bytes = parallel_upload_chunk_bytes + 2 * alignment;
+    const size_t buffer_size = use_parallel_upload_sizing
+        ? (upload_slot_usable_bytes + alignment)
+        : (alignment != 1 ? 64 * 1024 * 1024 + 2 * alignment : 1 * 1024 * 1024);
 
     std::vector<ggml_backend_buffer_t> host_buffers;
     std::vector<ggml_backend_event_t> events;
     std::vector<void *> host_ptrs;
     size_t buffer_idx = 0; // buffer to use for async loads
     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        if (use_mmap || check_tensors) {
+        if ((use_mmap && direct_files.empty()) || check_tensors) {
             return nullptr;
         }
         // When not using mmaped io use async uploads from pinned memory to GPU memory.
@@ -1552,6 +1748,17 @@ bool llama_model_loader::load_all_data(
             return nullptr;
         }
 
+        // Host-accessible device memory (e.g., UMA Vulkan or compact Metal) can receive
+        // parallel direct reads straight into mapped tensor storage without pinned staging
+        // buffers or GPU copy submissions.
+        if (use_mmap && !direct_files.empty() && all_concurrent_direct &&
+                !ggml_backend_buffer_is_host(buf) &&
+                ggml_backend_buffer_is_host_accessible(buf)) {
+            LLAMA_LOG_DEBUG("%s: device %s buffer is host-accessible, skipping async upload staging\n",
+                func, ggml_backend_dev_name(dev));
+            return nullptr;
+        }
+
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev, &props);
         if (!props.caps.async || !props.caps.host_buffer || !props.caps.events) {
@@ -1569,16 +1776,16 @@ bool llama_model_loader::load_all_data(
 
         // If the backend is supported, create pinned memory buffers and events for synchronisation.
         for (size_t idx = 0; idx < n_buffers; ++idx) {
-            auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
+            auto * host_buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
 
-            if (!buf) {
+            if (!host_buf) {
                 LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
                     ggml_backend_dev_name(dev));
                 return nullptr;
             }
 
-            host_buffers.emplace_back(buf);
-            host_ptrs.emplace_back(ggml_backend_buffer_get_base(buf));
+            host_buffers.emplace_back(host_buf);
+            host_ptrs.emplace_back(ggml_backend_buffer_get_base(host_buf));
 
             auto * event = ggml_backend_event_new(dev);
             if (!event) {
@@ -1600,12 +1807,118 @@ bool llama_model_loader::load_all_data(
         return backend;
     }(__func__);
 
+    struct upload_resources_guard {
+        std::vector<ggml_backend_event_t> & evs;
+        std::vector<ggml_backend_buffer_t> & bufs;
+        ggml_backend_t & backend;
+        ~upload_resources_guard() {
+            for (auto * event : evs) {
+                ggml_backend_event_synchronize(event);
+                ggml_backend_event_free(event);
+            }
+            evs.clear();
+            for (auto * b : bufs) {
+                ggml_backend_buffer_free(b);
+            }
+            bufs.clear();
+            if (backend) {
+                ggml_backend_free(backend);
+                backend = nullptr;
+            }
+        }
+    } upload_guard{events, host_buffers, upload_backend};
+
+    struct aligned_scratch {
+        void * ptr = nullptr;
+        size_t cap = 0;
+
+        aligned_scratch() = default;
+        aligned_scratch(size_t align, size_t bytes) {
+            if (align <= 1 || bytes == 0) {
+                return;
+            }
+            const size_t aligned_bytes = (bytes + align - 1) & ~(align - 1);
+#if defined(_WIN32)
+            ptr = _aligned_malloc(aligned_bytes, align);
+            if (!ptr) {
+                throw std::runtime_error("failed to allocate aligned direct I/O scratch buffer");
+            }
+#else
+            const int rc = posix_memalign(&ptr, align, aligned_bytes);
+            if (rc != 0) {
+                throw std::runtime_error(format("posix_memalign failed with error %d", rc));
+            }
+#endif
+            cap = aligned_bytes;
+        }
+
+        aligned_scratch(const aligned_scratch &) = delete;
+        aligned_scratch & operator=(const aligned_scratch &) = delete;
+
+        ~aligned_scratch() {
+            if (ptr) {
+#if defined(_WIN32)
+                _aligned_free(ptr);
+#else
+                free(ptr);
+#endif
+            }
+        }
+    };
+
+    bool use_direct_copy = false;
+    if (use_mmap && !upload_backend && !direct_files.empty() && !check_tensors) {
+        auto * first = ggml_get_first_tensor(ctx);
+        auto * buf = bufs.count(0) ? bufs.at(0) : nullptr;
+        if (first && first->data != nullptr && buf) {
+            auto * buft = ggml_backend_buffer_get_type(buf);
+            auto * dev  = ggml_backend_buft_get_device(buft);
+            if (dev && buft == ggml_backend_dev_buffer_type(dev) && !ggml_backend_buft_is_host(buft)) {
+                const auto dev_type = ggml_backend_dev_type(dev);
+                use_direct_copy = dev_type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                                  dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            }
+        }
+    }
+
+    if (upload_backend && use_mmap) {
+        LLAMA_LOG_INFO("%s: device %s tensors read with direct I/O into pinned buffers\n", __func__,
+            ggml_backend_dev_name(ggml_backend_get_device(upload_backend)));
+    } else if (use_direct_copy) {
+        LLAMA_LOG_INFO("%s: device %s tensors read with direct I/O\n", __func__,
+            ggml_backend_dev_name(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(bufs.at(0)))));
+    }
     if (upload_backend) {
         LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
             ggml_backend_dev_name(ggml_backend_get_device(upload_backend)),
             ggml_backend_buft_name(ggml_backend_buffer_get_type(bufs.at(0))),
             ggml_backend_name(upload_backend));
     }
+
+    struct direct_copy_span {
+        uint16_t file_idx;
+        size_t   file_offs;
+        void *   dst;
+        size_t   len;
+    };
+    std::vector<direct_copy_span> direct_copy_spans;
+    size_t direct_copy_bytes = 0;
+    size_t direct_copy_max_alignment = 1;
+    constexpr size_t direct_copy_chunk_bytes_unaligned = 16 * 1024 * 1024;
+    constexpr size_t direct_copy_chunk_bytes_aligned   =  8 * 1024 * 1024;
+    constexpr size_t coalesce_max_gap_bytes            = 64 * 1024;
+
+    struct upload_span {
+        uint16_t      file_idx;
+        size_t        file_offs;
+        ggml_tensor * tensor;
+        size_t        tensor_offs;
+        size_t        len;
+    };
+    std::vector<upload_span> upload_spans;
+    size_t upload_bytes = 0;
+    const bool use_parallel_upload = upload_backend != nullptr && use_parallel_upload_sizing &&
+        host_buffers.size() >= 2 && events.size() == host_buffers.size();
 
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         const auto * weight = get_weight(ggml_get_name(cur));
@@ -1614,15 +1927,11 @@ bool llama_model_loader::load_all_data(
             continue;
         }
 
-        if (progress_callback) {
-            if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
-                return false;
-            }
-        }
+        const size_t n_size = ggml_nbytes(cur);
+        bool deferred_direct_copy = false;
+        bool deferred_upload = false;
 
-        size_t n_size = ggml_nbytes(cur);
-
-        if (use_mmap) {
+        if (use_mmap && !upload_backend) { // an upload backend is a device buffer's, whose tensors are copied
             const auto & mapping = mappings.at(weight->idx);
             ggml_backend_buffer_t buf_mmap = nullptr;
             if (bufs.count(weight->idx)) {
@@ -1638,6 +1947,9 @@ bool llama_model_loader::load_all_data(
 
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
+                if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                    return false;
+                }
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
                 if (lmlocks) {
                     const auto & lmlock = lmlocks->at(weight->idx);
@@ -1648,30 +1960,62 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
-                ggml_backend_tensor_set(cur, data, 0, n_size);
                 ggml_backend_buffer_t target_buffer = cur->view_src ? cur->view_src->buffer : cur->buffer;
+                if (use_direct_copy && target_buffer && !ggml_backend_buffer_is_host(target_buffer)) {
+                    const auto & file = direct_files.at(weight->idx);
+                    if (cur->view_src == nullptr && cur->data != nullptr &&
+                            ggml_backend_buffer_is_host_accessible(target_buffer) &&
+                            file->has_direct_io() &&
+                            file->supports_concurrent_read()) {
+                        const size_t f_align = file->read_alignment();
+                        const size_t chunk_cap = f_align == 1 ? direct_copy_chunk_bytes_unaligned : direct_copy_chunk_bytes_aligned;
+                        direct_copy_max_alignment = std::max(direct_copy_max_alignment, f_align);
+                        for (size_t copied = 0; copied < n_size; copied += chunk_cap) {
+                            const size_t chunk = std::min(n_size - copied, chunk_cap);
+                            direct_copy_spans.push_back({
+                                weight->idx,
+                                weight->offs + copied,
+                                static_cast<uint8_t *>(cur->data) + copied,
+                                chunk,
+                            });
+                        }
+                        direct_copy_bytes += n_size;
+                        deferred_direct_copy = true;
+                    } else {
+                        if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                            return false;
+                        }
+                        constexpr size_t chunk_cap = 64 * 1024 * 1024;
+                        read_buf.resize(std::min(n_size, chunk_cap));
+                        size_t copied = 0;
+                        while (copied < n_size) {
+                            const size_t chunk = std::min(n_size - copied, chunk_cap);
+                            file->seek(weight->offs + copied, SEEK_SET);
+                            file->read_raw(read_buf.data(), chunk);
+                            ggml_backend_tensor_set(cur, read_buf.data(), copied, chunk);
+                            copied += chunk;
+                        }
+                    }
+                } else {
+                    if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                        return false;
+                    }
+                    ggml_backend_tensor_set(cur, data, 0, n_size);
+                }
                 uint32_t expert_layer = 0;
-                if (!drop_mmap_tensor_after_upload && drop_gpu_dense_sources && target_buffer &&
+                if (drop_gpu_dense_sources && target_buffer &&
                         !ggml_backend_buffer_is_host(target_buffer) &&
                         !llama_is_expert_tensor_name(ggml_get_name(cur), expert_layer)) {
                     gpu_dense_ranges.at(weight->idx).push_back({ weight->offs, weight->offs + n_size });
                 }
-                if (drop_mmap_tensor_after_upload) {
-                    size_t dropped = 0;
-                    const bool ok = mapping->dontneed_fragment(
-                            weight->offs, weight->offs + n_size, &dropped);
-                    ++mmap_upload_drop_ranges;
-                    if (ok) {
-                        mmap_upload_advised_bytes += dropped;
-                    } else {
-                        ++mmap_upload_drop_failures;
-                    }
-                }
             }
         } else {
-            const auto & file = files.at(weight->idx);
+            const auto & file = read_files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
+                if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                    return false;
+                }
                 file->seek(weight->offs, SEEK_SET);
                 file->read_raw(cur->data, n_size);
                 if (check_tensors) {
@@ -1682,58 +2026,80 @@ bool llama_model_loader::load_all_data(
             } else {
                 // If upload_backend is valid load the tensor in chunks to pinned memory and upload the buffers asynchronously to the GPU.
                 if (upload_backend) {
-                    size_t offset = weight->offs;
-                    alignment = file->read_alignment();
-                    size_t aligned_offset = offset & ~(alignment - 1);
-                    size_t offset_from_alignment = offset - aligned_offset;
-                    file->seek(aligned_offset, SEEK_SET);
-
-                    // Calculate aligned read boundaries
-                    size_t read_start = aligned_offset;
-                    size_t read_end = (offset + n_size + alignment - 1) & ~(alignment - 1);
-
-                    size_t bytes_read = 0;
-                    size_t data_read = 0;  // Actual tensor data copied (excluding padding)
-
-                    while (bytes_read < read_end - read_start) {
-                        size_t read_size = std::min<size_t>(buffer_size, read_end - read_start - bytes_read);
-
-                        // Align the destination pointer within the pinned buffer
-                        uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
-
-                        // Wait for previous upload to complete before reusing buffer
-                        ggml_backend_event_synchronize(events[buffer_idx]);
-
-                        // Read aligned chunk from file
-                        file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
-
-                        // Calculate actual data portion (excluding alignment padding)
-                        uintptr_t ptr_data = ptr_dest_aligned;
-                        size_t data_to_copy = read_size;
-
-                        // Skip alignment padding at start of first chunk
-                        if (bytes_read == 0) {
-                            ptr_data += offset_from_alignment;
-                            data_to_copy -= offset_from_alignment;
+                    if (use_parallel_upload && file->has_direct_io() && file->supports_concurrent_read()) {
+                        for (size_t copied = 0; copied < n_size; copied += parallel_upload_chunk_bytes) {
+                            const size_t chunk = std::min(n_size - copied, parallel_upload_chunk_bytes);
+                            upload_spans.push_back({
+                                weight->idx,
+                                weight->offs + copied,
+                                cur,
+                                copied,
+                                chunk,
+                            });
                         }
-
-                        // Trim alignment padding at end of last chunk
-                        if (aligned_offset + bytes_read + read_size > offset + n_size) {
-                            data_to_copy -= (read_end - (offset + n_size));
+                        upload_bytes += n_size;
+                        deferred_upload = true;
+                    } else {
+                        if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                            return false;
                         }
+                        size_t offset = weight->offs;
+                        alignment = file->read_alignment();
+                        size_t aligned_offset = offset & ~(alignment - 1);
+                        size_t offset_from_alignment = offset - aligned_offset;
+                        file->seek(aligned_offset, SEEK_SET);
 
-                        // Async upload actual data to GPU
-                        ggml_backend_tensor_set_async(upload_backend, cur,
-                                                      reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
-                        ggml_backend_event_record(events[buffer_idx], upload_backend);
+                        // Calculate aligned read boundaries
+                        size_t read_start = aligned_offset;
+                        size_t read_end = (offset + n_size + alignment - 1) & ~(alignment - 1);
+                        const size_t max_read_chunk = alignment > 1 ? ((buffer_size - alignment) & ~(alignment - 1)) : buffer_size;
 
-                        data_read += data_to_copy;
-                        bytes_read += read_size;
+                        size_t bytes_read = 0;
+                        size_t data_read = 0;  // Actual tensor data copied (excluding padding)
 
-                        ++buffer_idx;
-                        buffer_idx %= n_buffers;
+                        while (bytes_read < read_end - read_start) {
+                            size_t read_size = std::min<size_t>(max_read_chunk, read_end - read_start - bytes_read);
+
+                            // Align the destination pointer within the pinned buffer
+                            uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
+
+                            // Wait for previous upload to complete before reusing buffer
+                            ggml_backend_event_synchronize(events[buffer_idx]);
+
+                            // Read aligned chunk from file
+                            file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
+
+                            // Calculate actual data portion (excluding alignment padding)
+                            uintptr_t ptr_data = ptr_dest_aligned;
+                            size_t data_to_copy = read_size;
+
+                            // Skip alignment padding at start of first chunk
+                            if (bytes_read == 0) {
+                                ptr_data += offset_from_alignment;
+                                data_to_copy -= offset_from_alignment;
+                            }
+
+                            // Trim alignment padding at end of last chunk
+                            if (aligned_offset + bytes_read + read_size > offset + n_size) {
+                                data_to_copy -= (read_end - (offset + n_size));
+                            }
+
+                            // Async upload actual data to GPU
+                            ggml_backend_tensor_set_async(upload_backend, cur,
+                                                          reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
+                            ggml_backend_event_record(events[buffer_idx], upload_backend);
+
+                            data_read += data_to_copy;
+                            bytes_read += read_size;
+
+                            ++buffer_idx;
+                            buffer_idx %= host_buffers.size();
+                        }
                     }
                 } else {
+                    if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                        return false;
+                    }
                     read_buf.resize(n_size);
                     file->seek(weight->offs, SEEK_SET);
                     file->read_raw(read_buf.data(), n_size);
@@ -1745,16 +2111,633 @@ bool llama_model_loader::load_all_data(
             }
         }
 
-        size_done += n_size;
+        if (!deferred_direct_copy && !deferred_upload) {
+            size_done += n_size;
+        }
     }
 
-    if (drop_mmap_tensor_after_upload && mmap_upload_drop_ranges > 0) {
-        LLAMA_LOG_INFO(
-                "%s: immediate mmap upload dontneed advised=%.2f MiB ranges=%zu failures=%zu (not reclaimed bytes)\n",
-                __func__,
-                mmap_upload_advised_bytes / 1024.0 / 1024.0,
-                mmap_upload_drop_ranges,
-                mmap_upload_drop_failures);
+    if (!direct_copy_spans.empty()) {
+        if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+            return false;
+        }
+
+        std::sort(direct_copy_spans.begin(), direct_copy_spans.end(),
+            [](const direct_copy_span & a, const direct_copy_span & b) {
+                if (a.file_idx != b.file_idx) {
+                    return a.file_idx < b.file_idx;
+                }
+                return a.file_offs < b.file_offs;
+            });
+
+        const auto t_start = std::chrono::steady_clock::now();
+        constexpr size_t max_direct_threads = 4;
+        const size_t hw_threads = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+
+        if (direct_copy_max_alignment == 1) {
+            // Unaligned direct I/O (e.g., macOS F_NOCACHE): zero-copy concurrent pread straight into cur->data.
+            const size_t n_workers = std::min({ max_direct_threads, hw_threads, direct_copy_spans.size() });
+
+            if (n_workers <= 1) {
+                for (const auto & span : direct_copy_spans) {
+                    direct_files.at(span.file_idx)->read_raw_at(span.dst, span.file_offs, span.len);
+                    size_done += span.len;
+                    if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                        return false;
+                    }
+                }
+            } else {
+                std::atomic<size_t> next_span{0};
+                std::atomic<bool> stop{false};
+                std::mutex state_mutex;
+                std::condition_variable state_cv;
+                size_t bytes_completed = 0;
+                size_t workers_active = 0;
+                std::exception_ptr first_err;
+                std::vector<std::thread> workers;
+                workers.reserve(n_workers);
+
+                struct worker_guard {
+                    std::atomic<bool> & stop_flag;
+                    std::vector<std::thread> & threads;
+                    ~worker_guard() {
+                        stop_flag.store(true, std::memory_order_relaxed);
+                        for (auto & t : threads) {
+                            if (t.joinable()) {
+                                t.join();
+                            }
+                        }
+                    }
+                } guard{stop, workers};
+
+                auto run_worker = [&](bool notify_progress) {
+                    while (!stop.load(std::memory_order_relaxed)) {
+                        const size_t idx = next_span.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= direct_copy_spans.size()) {
+                            break;
+                        }
+                        const auto & span = direct_copy_spans[idx];
+                        try {
+                            direct_files.at(span.file_idx)->read_raw_at(span.dst, span.file_offs, span.len);
+                        } catch (...) {
+                            {
+                                std::lock_guard<std::mutex> lock(state_mutex);
+                                if (!first_err) {
+                                    first_err = std::current_exception();
+                                }
+                                stop.store(true, std::memory_order_relaxed);
+                            }
+                            if (notify_progress) {
+                                state_cv.notify_one();
+                            }
+                            break;
+                        }
+                        if (notify_progress) {
+                            {
+                                std::lock_guard<std::mutex> lock(state_mutex);
+                                bytes_completed += span.len;
+                            }
+                            state_cv.notify_one();
+                        }
+                    }
+                    if (notify_progress) {
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex);
+                            --workers_active;
+                        }
+                        state_cv.notify_one();
+                    }
+                };
+
+                bool cancelled = false;
+                if (progress_callback) {
+                    workers_active = n_workers;
+                    for (size_t i = 0; i < n_workers; ++i) {
+                        workers.emplace_back(run_worker, true);
+                    }
+
+                    size_t reported_bytes = 0;
+                    while (true) {
+                        size_t done_now = 0;
+                        bool all_done = false;
+                        bool has_err = false;
+                        {
+                            std::unique_lock<std::mutex> lock(state_mutex);
+                            state_cv.wait(lock, [&] {
+                                return bytes_completed > reported_bytes || workers_active == 0 || first_err != nullptr;
+                            });
+                            done_now = bytes_completed;
+                            all_done = (workers_active == 0);
+                            has_err  = (first_err != nullptr);
+                        }
+                        if (has_err) {
+                            break;
+                        }
+                        if (done_now > reported_bytes) {
+                            size_done += done_now - reported_bytes;
+                            reported_bytes = done_now;
+                            if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                                cancelled = true;
+                                stop.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                        if (all_done) {
+                            break;
+                        }
+                    }
+                } else {
+                    for (size_t i = 1; i < n_workers; ++i) {
+                        workers.emplace_back(run_worker, false);
+                    }
+                    run_worker(false);
+                }
+
+                for (auto & t : workers) {
+                    if (t.joinable()) {
+                        t.join();
+                    }
+                }
+
+                if (first_err) {
+                    std::rethrow_exception(first_err);
+                }
+                if (cancelled) {
+                    return false;
+                }
+                if (!progress_callback) {
+                    size_done += direct_copy_bytes;
+                }
+            }
+
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_start).count();
+            const double gb_per_s = elapsed_ms > 0.0 ? (direct_copy_bytes / 1e9) / (elapsed_ms / 1e3) : 0.0;
+            LLAMA_LOG_INFO("%s: direct zero-copy read %.2f MiB in %.1f ms (%.2f GB/s, %zu threads)\n",
+                __func__, direct_copy_bytes / 1024.0 / 1024.0, elapsed_ms, gb_per_s, n_workers);
+        } else {
+            // Aligned direct I/O into host-accessible GPU memory (e.g., Windows FILE_FLAG_NO_BUFFERING
+            // or Linux O_DIRECT UMA): coalesce nearby spans into <=8 MiB aligned batches per worker.
+            struct direct_copy_batch {
+                uint16_t file_idx;
+                size_t   aligned_start;
+                size_t   valid_end;
+                size_t   span_begin;
+                size_t   span_end;
+                size_t   tensor_bytes;
+            };
+            const size_t batch_scratch_cap = direct_copy_chunk_bytes_aligned + 2 * direct_copy_max_alignment;
+            std::vector<direct_copy_batch> batches;
+            for (size_t i = 0; i < direct_copy_spans.size(); ) {
+                const uint16_t f_idx = direct_copy_spans[i].file_idx;
+                const auto & file = direct_files.at(f_idx);
+                const size_t f_align = file->read_alignment();
+                const size_t mask = f_align - 1;
+                const size_t f_size = file->size();
+
+                const size_t batch_start = direct_copy_spans[i].file_offs & ~mask;
+                size_t raw_end = direct_copy_spans[i].file_offs + direct_copy_spans[i].len;
+                size_t aligned_end = (raw_end + mask) & ~mask;
+                size_t tensor_bytes = direct_copy_spans[i].len;
+                size_t j = i + 1;
+                while (j < direct_copy_spans.size() && direct_copy_spans[j].file_idx == f_idx) {
+                    const auto & next = direct_copy_spans[j];
+                    if (next.file_offs > raw_end && next.file_offs - raw_end > coalesce_max_gap_bytes) {
+                        break;
+                    }
+                    const size_t cand_raw_end = std::max(raw_end, next.file_offs + next.len);
+                    const size_t cand_aligned_end = (cand_raw_end + mask) & ~mask;
+                    if (cand_aligned_end - batch_start > batch_scratch_cap) {
+                        break;
+                    }
+                    raw_end = cand_raw_end;
+                    aligned_end = cand_aligned_end;
+                    tensor_bytes += next.len;
+                    ++j;
+                }
+                batches.push_back({
+                    f_idx,
+                    batch_start,
+                    std::min(aligned_end, f_size),
+                    i,
+                    j,
+                    tensor_bytes,
+                });
+                i = j;
+            }
+
+            const size_t n_workers = std::min({ max_direct_threads, hw_threads, batches.size() });
+
+            auto exec_batch = [&](const direct_copy_batch & batch, aligned_scratch & scratch) {
+                const auto & file = direct_files.at(batch.file_idx);
+                const size_t read_len = batch.valid_end - batch.aligned_start;
+                file->read_raw_at(scratch.ptr, batch.aligned_start, read_len);
+                const auto * base = static_cast<const uint8_t *>(scratch.ptr);
+                for (size_t s = batch.span_begin; s < batch.span_end; ++s) {
+                    const auto & span = direct_copy_spans[s];
+                    std::memcpy(span.dst, base + (span.file_offs - batch.aligned_start), span.len);
+                }
+            };
+
+            if (n_workers <= 1) {
+                aligned_scratch scratch(direct_copy_max_alignment, batch_scratch_cap);
+                for (const auto & batch : batches) {
+                    exec_batch(batch, scratch);
+                    size_done += batch.tensor_bytes;
+                    if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                        return false;
+                    }
+                }
+            } else {
+                std::atomic<size_t> next_batch{0};
+                std::atomic<bool> stop{false};
+                std::mutex state_mutex;
+                std::condition_variable state_cv;
+                size_t bytes_completed = 0;
+                size_t workers_active = 0;
+                std::exception_ptr first_err;
+                std::vector<std::thread> workers;
+                workers.reserve(n_workers);
+
+                struct worker_guard {
+                    std::atomic<bool> & stop_flag;
+                    std::vector<std::thread> & threads;
+                    ~worker_guard() {
+                        stop_flag.store(true, std::memory_order_relaxed);
+                        for (auto & t : threads) {
+                            if (t.joinable()) {
+                                t.join();
+                            }
+                        }
+                    }
+                } guard{stop, workers};
+
+                auto run_worker = [&](bool notify_progress) {
+                    try {
+                        aligned_scratch scratch(direct_copy_max_alignment, batch_scratch_cap);
+                        while (!stop.load(std::memory_order_relaxed)) {
+                            const size_t idx = next_batch.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= batches.size()) {
+                                break;
+                            }
+                            const auto & batch = batches[idx];
+                            exec_batch(batch, scratch);
+                            if (notify_progress) {
+                                {
+                                    std::lock_guard<std::mutex> lock(state_mutex);
+                                    bytes_completed += batch.tensor_bytes;
+                                }
+                                state_cv.notify_one();
+                            }
+                        }
+                    } catch (...) {
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex);
+                            if (!first_err) {
+                                first_err = std::current_exception();
+                            }
+                            stop.store(true, std::memory_order_relaxed);
+                        }
+                        if (notify_progress) {
+                            state_cv.notify_one();
+                        }
+                    }
+                    if (notify_progress) {
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex);
+                            --workers_active;
+                        }
+                        state_cv.notify_one();
+                    }
+                };
+
+                bool cancelled = false;
+                if (progress_callback) {
+                    workers_active = n_workers;
+                    for (size_t i = 0; i < n_workers; ++i) {
+                        workers.emplace_back(run_worker, true);
+                    }
+
+                    size_t reported_bytes = 0;
+                    while (true) {
+                        size_t done_now = 0;
+                        bool all_done = false;
+                        bool has_err = false;
+                        {
+                            std::unique_lock<std::mutex> lock(state_mutex);
+                            state_cv.wait(lock, [&] {
+                                return bytes_completed > reported_bytes || workers_active == 0 || first_err != nullptr;
+                            });
+                            done_now = bytes_completed;
+                            all_done = (workers_active == 0);
+                            has_err  = (first_err != nullptr);
+                        }
+                        if (has_err) {
+                            break;
+                        }
+                        if (done_now > reported_bytes) {
+                            size_done += done_now - reported_bytes;
+                            reported_bytes = done_now;
+                            if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                                cancelled = true;
+                                stop.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                        if (all_done) {
+                            break;
+                        }
+                    }
+                } else {
+                    for (size_t i = 1; i < n_workers; ++i) {
+                        workers.emplace_back(run_worker, false);
+                    }
+                    run_worker(false);
+                }
+
+                for (auto & t : workers) {
+                    if (t.joinable()) {
+                        t.join();
+                    }
+                }
+
+                if (first_err) {
+                    std::rethrow_exception(first_err);
+                }
+                if (cancelled) {
+                    return false;
+                }
+                if (!progress_callback) {
+                    size_done += direct_copy_bytes;
+                }
+            }
+
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_start).count();
+            const double gb_per_s = elapsed_ms > 0.0 ? (direct_copy_bytes / 1e9) / (elapsed_ms / 1e3) : 0.0;
+            LLAMA_LOG_INFO("%s: parallel direct read %.2f MiB in %.1f ms (%.2f GB/s, %zu threads, %zu batches)\n",
+                __func__, direct_copy_bytes / 1024.0 / 1024.0, elapsed_ms, gb_per_s, n_workers, batches.size());
+        }
+    }
+
+    if (!upload_spans.empty()) {
+        if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+            return false;
+        }
+
+        std::sort(upload_spans.begin(), upload_spans.end(),
+            [](const upload_span & a, const upload_span & b) {
+                if (a.file_idx != b.file_idx) {
+                    return a.file_idx < b.file_idx;
+                }
+                if (a.file_offs != b.file_offs) {
+                    return a.file_offs < b.file_offs;
+                }
+                return a.tensor_offs < b.tensor_offs;
+            });
+
+        struct upload_batch {
+            uint16_t file_idx;
+            size_t   aligned_start;
+            size_t   valid_end;
+            size_t   span_begin;
+            size_t   span_end;
+            size_t   tensor_bytes;
+        };
+        std::vector<upload_batch> batches;
+        for (size_t i = 0; i < upload_spans.size(); ) {
+            const uint16_t f_idx = upload_spans[i].file_idx;
+            const auto & file = read_files.at(f_idx);
+            const size_t f_align = file->read_alignment();
+            const size_t mask = f_align - 1;
+            const size_t f_size = file->size();
+
+            const size_t batch_start = upload_spans[i].file_offs & ~mask;
+            size_t raw_end = upload_spans[i].file_offs + upload_spans[i].len;
+            size_t aligned_end = (raw_end + mask) & ~mask;
+            size_t tensor_bytes = upload_spans[i].len;
+            size_t j = i + 1;
+            while (j < upload_spans.size() && upload_spans[j].file_idx == f_idx) {
+                const auto & next = upload_spans[j];
+                if (next.file_offs > raw_end && next.file_offs - raw_end > coalesce_max_gap_bytes) {
+                    break;
+                }
+                const size_t cand_raw_end = std::max(raw_end, next.file_offs + next.len);
+                const size_t cand_aligned_end = (cand_raw_end + mask) & ~mask;
+                if (cand_aligned_end - batch_start > upload_slot_usable_bytes) {
+                    break;
+                }
+                raw_end = cand_raw_end;
+                aligned_end = cand_aligned_end;
+                tensor_bytes += next.len;
+                ++j;
+            }
+            batches.push_back({
+                f_idx,
+                batch_start,
+                std::min(aligned_end, f_size),
+                i,
+                j,
+                tensor_bytes,
+            });
+            i = j;
+        }
+
+        const auto t_start = std::chrono::steady_clock::now();
+        constexpr size_t max_upload_threads = 4;
+        const size_t hw_threads = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+        const size_t n_slots = host_buffers.size();
+        const size_t n_workers = std::min({ max_upload_threads, hw_threads, batches.size(), n_slots });
+        const size_t max_inflight = n_slots > n_workers ? (n_slots - n_workers) : std::max<size_t>(1, n_slots - 1);
+
+        struct filled_slot {
+            size_t slot_idx;
+            size_t batch_idx;
+        };
+
+        std::mutex pipe_mutex;
+        std::condition_variable free_cv;
+        std::condition_variable ready_cv;
+        std::deque<size_t> free_slots;
+        for (size_t s = 0; s < n_slots; ++s) {
+            free_slots.push_back(s);
+        }
+        std::deque<filled_slot> ready_slots;
+        size_t next_batch = 0;
+        size_t active_workers = n_workers;
+        bool stop = false;
+        std::exception_ptr first_err;
+        std::vector<std::thread> workers;
+        workers.reserve(n_workers);
+
+        struct upload_worker_guard {
+            std::mutex & mu;
+            std::condition_variable & cv;
+            bool & stop_flag;
+            std::vector<std::thread> & threads;
+            ~upload_worker_guard() {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    stop_flag = true;
+                }
+                cv.notify_all();
+                for (auto & t : threads) {
+                    if (t.joinable()) {
+                        t.join();
+                    }
+                }
+            }
+        } worker_guard{pipe_mutex, free_cv, stop, workers};
+
+        auto upload_worker = [&]() {
+            try {
+                // Demand-paged aligned scratch per worker: untouched (0 physical RSS) when
+                // direct I/O into pinned host_ptrs succeeds, and avoids repeated alloc/free
+                // churn when a driver mapping (e.g., Linux Vulkan VM_PFNMAP) requires bouncing.
+                aligned_scratch scratch(alignment, upload_slot_usable_bytes);
+                while (true) {
+                    size_t slot_idx = 0;
+                    size_t batch_idx = 0;
+                    {
+                        std::unique_lock<std::mutex> lock(pipe_mutex);
+                        free_cv.wait(lock, [&] {
+                            return stop || next_batch >= batches.size() || !free_slots.empty();
+                        });
+                        if (stop || next_batch >= batches.size()) {
+                            break;
+                        }
+                        slot_idx = free_slots.front();
+                        free_slots.pop_front();
+                        batch_idx = next_batch++;
+                    }
+
+                    const auto & batch = batches[batch_idx];
+                    const auto & file = read_files.at(batch.file_idx);
+                    const size_t f_align = file->read_alignment();
+                    const uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[slot_idx]) + f_align - 1) & ~(f_align - 1);
+                    const size_t read_len = batch.valid_end - batch.aligned_start;
+
+                    file->read_raw_at(reinterpret_cast<void *>(ptr_dest_aligned), batch.aligned_start, read_len, scratch.ptr, scratch.cap);
+
+                    {
+                        std::lock_guard<std::mutex> lock(pipe_mutex);
+                        ready_slots.push_back({ slot_idx, batch_idx });
+                    }
+                    ready_cv.notify_one();
+                }
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(pipe_mutex);
+                    if (!first_err) {
+                        first_err = std::current_exception();
+                    }
+                    stop = true;
+                }
+                free_cv.notify_all();
+                ready_cv.notify_one();
+            }
+            {
+                std::lock_guard<std::mutex> lock(pipe_mutex);
+                --active_workers;
+            }
+            ready_cv.notify_one();
+        };
+
+        for (size_t i = 0; i < n_workers; ++i) {
+            workers.emplace_back(upload_worker);
+        }
+
+        std::deque<size_t> inflight_slots;
+        bool cancelled = false;
+        while (true) {
+            filled_slot item{};
+            bool got_item = false;
+            bool has_err = false;
+            {
+                std::unique_lock<std::mutex> lock(pipe_mutex);
+                ready_cv.wait(lock, [&] {
+                    return !ready_slots.empty() || active_workers == 0 || first_err != nullptr;
+                });
+                if (first_err != nullptr) {
+                    has_err = true;
+                } else if (!ready_slots.empty()) {
+                    item = ready_slots.front();
+                    ready_slots.pop_front();
+                    got_item = true;
+                }
+            }
+            if (has_err) {
+                {
+                    std::lock_guard<std::mutex> lock(pipe_mutex);
+                    stop = true;
+                }
+                free_cv.notify_all();
+                break;
+            }
+            if (!got_item) {
+                break;
+            }
+
+            const auto & batch = batches[item.batch_idx];
+            const size_t f_align = read_files.at(batch.file_idx)->read_alignment();
+            const uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[item.slot_idx]) + f_align - 1) & ~(f_align - 1);
+
+            for (size_t s = batch.span_begin; s < batch.span_end; ++s) {
+                const auto & span = upload_spans[s];
+                const size_t off_in_slot = span.file_offs - batch.aligned_start;
+                ggml_backend_tensor_set_async(
+                    upload_backend,
+                    span.tensor,
+                    reinterpret_cast<const uint8_t *>(ptr_dest_aligned) + off_in_slot,
+                    span.tensor_offs,
+                    span.len);
+            }
+            ggml_backend_event_record(events[item.slot_idx], upload_backend);
+            inflight_slots.push_back(item.slot_idx);
+
+            while (inflight_slots.size() > max_inflight) {
+                const size_t done_slot = inflight_slots.front();
+                inflight_slots.pop_front();
+                ggml_backend_event_synchronize(events[done_slot]);
+                {
+                    std::lock_guard<std::mutex> lock(pipe_mutex);
+                    free_slots.push_back(done_slot);
+                }
+                free_cv.notify_one();
+            }
+
+            size_done += batch.tensor_bytes;
+            if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                cancelled = true;
+                {
+                    std::lock_guard<std::mutex> lock(pipe_mutex);
+                    stop = true;
+                }
+                free_cv.notify_all();
+                break;
+            }
+        }
+
+        for (auto & t : workers) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        for (size_t slot_idx : inflight_slots) {
+            ggml_backend_event_synchronize(events[slot_idx]);
+        }
+
+        if (first_err) {
+            std::rethrow_exception(first_err);
+        }
+        if (cancelled) {
+            return false;
+        }
+
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_start).count();
+        const double gb_per_s = elapsed_ms > 0.0 ? (upload_bytes / 1e9) / (elapsed_ms / 1e3) : 0.0;
+        LLAMA_LOG_INFO("%s: parallel direct upload %.2f MiB in %.1f ms (%.2f GB/s, %zu threads, %zu batches)\n",
+            __func__, upload_bytes / 1024.0 / 1024.0, elapsed_ms, gb_per_s, n_workers, batches.size());
     }
 
     // free temporary resources used for async uploads
@@ -1762,10 +2745,15 @@ bool llama_model_loader::load_all_data(
         ggml_backend_event_synchronize(event);
         ggml_backend_event_free(event);
     }
+    events.clear();
     for (auto * buf : host_buffers) {
         ggml_backend_buffer_free(buf);
     }
-    ggml_backend_free(upload_backend);
+    host_buffers.clear();
+    if (upload_backend) {
+        ggml_backend_free(upload_backend);
+        upload_backend = nullptr;
+    }
 
     // check validation results
     bool validation_failed = false;
@@ -1844,7 +2832,7 @@ void llama_model_loader::print_info() const {
 void llama_model_loader::mark_ple_lazy(const llama_tensor_weight & weight) {
     if (no_alloc || files.empty()) return; // metadata-only or virtual architecture checks
     if (!use_mmap || check_tensors) {
-        throw std::runtime_error("Qwen PLE requires mmap without whole-table tensor validation");
+        throw std::runtime_error("a lazily mapped PLE table requires mmap without whole-table tensor validation");
     }
     const size_t bytes = ggml_nbytes(weight.tensor);
     if (weight.offs > files.at(weight.idx)->size() || bytes > files.at(weight.idx)->size() - weight.offs) {

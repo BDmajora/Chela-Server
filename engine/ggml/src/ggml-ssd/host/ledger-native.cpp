@@ -8,6 +8,11 @@
 #endif
 #include <windows.h>
 #include <psapi.h>
+#include <winternl.h>
+
+#include <algorithm>
+#include <string>
+#include <vector>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/vm_page_size.h>
@@ -20,7 +25,145 @@ namespace ssd { namespace host { namespace native {
 
 #if defined(_WIN32)
 
-bool process_use(uint64_t & bytes) {
+namespace {
+
+template<class F> bool resolve(HMODULE module, const char * name, F & function) {
+    // Through void (*)(), the generic function pointer type, as GetProcAddress results are meant to be cast.
+    function = reinterpret_cast<F>(reinterpret_cast<void (*)()>(GetProcAddress(module, name)));
+    return function != nullptr;
+}
+
+// D3DKMT as gdi32 exports it and the WDK's d3dkmthk.h declares it; DXGI's QueryVideoMemoryInfo calls it.
+using kmt_handle = UINT;
+struct kmt_adapter_info { kmt_handle adapter; LUID luid; ULONG sources; BOOL precise_present_regions; };
+struct kmt_enum_adapters2 { ULONG count; kmt_adapter_info * adapters; };
+struct kmt_close_adapter { kmt_handle adapter; };
+enum kmt_segment_group : int { kmt_local = 0, kmt_non_local = 1 };
+struct kmt_video_memory_info {
+    HANDLE process; // null: this process
+    kmt_handle adapter;
+    kmt_segment_group group;
+    UINT64 budget, current_usage, current_reservation, available_for_reservation;
+    UINT physical_adapter;
+};
+enum : int { kmt_query_adapter_address = 6 };    // KMTQAITYPE_ADAPTERADDRESS
+enum : int { kmt_query_adapter_type = 15 };       // KMTQAITYPE_ADAPTERTYPE
+enum : UINT { kmt_indirect_display = 1u << 6 };   // D3DKMT_ADAPTERTYPE::IndirectDisplayDevice
+struct kmt_query_adapter_info { kmt_handle adapter; int type; void * data; UINT size; };
+struct kmt_adapter_address { UINT bus, device, function; }; // D3DKMT_ADAPTERADDRESS
+
+// The adapters whose local segments are not host memory: those that also have a non-local segment group, the
+// system memory a discrete GPU maps. A unified (integrated) adapter has the local group only, and its segments
+// are host memory. An indirect display adapter (a remote desktop session's, for one) has no memory of its own: it
+// renders on another adapter and reports that adapter's video memory, which would count twice. Opened once and kept
+// open; an adapter added later is not seen. Each with its PCI address (gpu_set), unknown when it cannot be read.
+struct discrete_adapters {
+    static constexpr uint32_t unknown = UINT32_MAX;
+    LONG (APIENTRY * query)(kmt_video_memory_info *) = nullptr;
+    std::vector<kmt_handle> handles;
+    std::vector<uint32_t> addresses;
+    discrete_adapters() {
+        LONG (APIENTRY * enumerate)(kmt_enum_adapters2 *) = nullptr;
+        LONG (APIENTRY * close)(const kmt_close_adapter *) = nullptr;
+        LONG (APIENTRY * describe)(const kmt_query_adapter_info *) = nullptr;
+        const HMODULE gdi = LoadLibraryW(L"gdi32.dll");
+        if (!gdi || !resolve(gdi, "D3DKMTEnumAdapters2", enumerate) || !resolve(gdi, "D3DKMTCloseAdapter", close) ||
+                !resolve(gdi, "D3DKMTQueryVideoMemoryInfo", query) || !resolve(gdi, "D3DKMTQueryAdapterInfo", describe)) {
+            query = nullptr;
+            return;
+        }
+        kmt_enum_adapters2 list{};
+        if (enumerate(&list) != 0) { return; }
+        std::vector<kmt_adapter_info> found(list.count);
+        list.adapters = found.data();
+        if (enumerate(&list) != 0) { return; }
+        found.resize(list.count);
+        for (const kmt_adapter_info & adapter : found) {
+            UINT type = 0;
+            const kmt_query_adapter_info info{adapter.adapter, kmt_query_adapter_type, &type, UINT(sizeof(type))};
+            kmt_video_memory_info non_local{};
+            non_local.adapter = adapter.adapter;
+            non_local.group = kmt_non_local;
+            // an adapter whose type cannot be read is counted, as before the type was asked
+            const bool indirect = describe(&info) == 0 && (type & kmt_indirect_display);
+            if (!indirect && query(&non_local) == 0 && non_local.budget > 0) {
+                kmt_adapter_address at{};
+                const kmt_query_adapter_info where{adapter.adapter, kmt_query_adapter_address, &at, UINT(sizeof(at))};
+                const bool known = describe(&where) == 0 && at.bus <= 0xff && at.device <= 0x1f && at.function <= 7;
+                handles.push_back(adapter.adapter);
+                addresses.push_back(known ? at.bus << 16 | at.device << 8 | at.function : unknown);
+                continue;
+            }
+            const kmt_close_adapter closing{adapter.adapter};
+            (void) close(&closing);
+        }
+    }
+};
+const discrete_adapters & discrete() {
+    static const discrete_adapters adapters;
+    return adapters;
+}
+
+// This process's video memory in the local segments of the discrete adapters among `gpus`: what it holds (`used`) and
+// what it may still allocate on the adapters it uses (`claimable`, the budget less the usage of each adapter it holds
+// memory on). An adapter whose address is unknown counts while any GPU is in use.
+bool discrete_memory(const gpu_set & gpus, uint64_t & used, uint64_t & claimable) {
+    const discrete_adapters & adapters = discrete();
+    used = claimable = 0;
+    if (gpus.empty()) { return true; }
+    for (size_t i = 0; i < adapters.handles.size(); ++i) {
+        if (adapters.addresses[i] != discrete_adapters::unknown && !gpus.has(adapters.addresses[i])) { continue; }
+        kmt_video_memory_info local{};
+        local.adapter = adapters.handles[i];
+        local.group = kmt_local;
+        if (adapters.query(&local) != 0) { return false; }
+        used += local.current_usage;
+        if (local.current_usage && local.budget > local.current_usage) { claimable += local.budget - local.current_usage; }
+    }
+    return true;
+}
+
+// What the paging files may still grow by, each up to its maximum size and its volume's free space: a
+// system-managed paging file starts small, and the commit limit grows with it on demand.
+uint64_t paging_growth() {
+    using query_fn = LONG (NTAPI *)(ULONG, PVOID, ULONG, PULONG);
+    static const query_fn query = [] {
+        query_fn function = nullptr;
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll && resolve(ntdll, "NtQuerySystemInformation", function) ? function : nullptr;
+    }();
+    if (!query) { return 0; }
+    // SYSTEM_PAGEFILE_INFORMATION_EX (class 144): SYSTEM_PAGEFILE_INFORMATION, then the minimum and maximum
+    // sizes. Sizes are in pages.
+    struct entry { ULONG next, total, in_use, peak; UNICODE_STRING name; ULONG minimum, maximum; };
+    alignas(entry) unsigned char buffer[4096];
+    ULONG length = 0;
+    if (query(144, buffer, ULONG(sizeof(buffer)), &length) != 0 || length < sizeof(entry)) { return 0; }
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    uint64_t growth = 0;
+    for (size_t at = 0; at + sizeof(entry) <= length;) {
+        const entry & e = *reinterpret_cast<const entry *>(buffer + at);
+        uint64_t more = e.maximum > e.total ? uint64_t(e.maximum - e.total) * system.dwPageSize : 0;
+        // The name is an NT path such as \??\C:\pagefile.sys; that volume's free space bounds the growth.
+        const std::wstring name(e.name.Buffer ? e.name.Buffer : L"", e.name.Length / sizeof(wchar_t));
+        if (more && name.size() > 6 && name.compare(0, 4, L"\\??\\") == 0 && name[5] == L':') {
+            const std::wstring root = name.substr(4, 2) + L"\\";
+            ULARGE_INTEGER space{};
+            if (GetDiskFreeSpaceExW(root.c_str(), &space, nullptr, nullptr)) {
+                more = std::min<uint64_t>(more, uint64_t(space.QuadPart));
+            }
+        }
+        growth += more;
+        if (!e.next) { break; }
+        at += e.next;
+    }
+    return growth;
+}
+
+} // namespace
+
+bool commit_use(uint64_t & bytes) {
     PROCESS_MEMORY_COUNTERS_EX counters{};
     counters.cb = sizeof(counters);
     if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&counters),
@@ -31,16 +174,66 @@ bool process_use(uint64_t & bytes) {
     return true;
 }
 
-bool available(uint64_t & bytes) {
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    if (!GlobalMemoryStatusEx(&status)) { return false; }
-    // Physical memory alone overstates room when the commit limit binds first.
-    bytes = std::min<uint64_t>(status.ullAvailPhys, status.ullAvailPageFile);
+bool device_commit(uint64_t & bytes, const gpu_set & gpus) {
+    uint64_t claimable = 0;
+    return discrete_memory(gpus, bytes, claimable);
+}
+
+bool device_claimable(uint64_t & bytes, const gpu_set & gpus) {
+    uint64_t used = 0;
+    return discrete_memory(gpus, used, bytes);
+}
+
+bool device_non_local_available(uint64_t & bytes, const gpu_set & gpus) {
+    const discrete_adapters & adapters = discrete();
+    bytes = UINT64_MAX;
+    if (gpus.empty()) { return true; }
+    for (size_t i = 0; i < adapters.handles.size(); ++i) {
+        if (adapters.addresses[i] != discrete_adapters::unknown && !gpus.has(adapters.addresses[i])) { continue; }
+        kmt_video_memory_info non_local{};
+        non_local.adapter = adapters.handles[i];
+        non_local.group = kmt_non_local;
+        if (adapters.query(&non_local) != 0) { return false; }
+        const uint64_t avail = non_local.budget > non_local.current_usage
+            ? non_local.budget - non_local.current_usage
+            : 0;
+        bytes = std::min(bytes, avail);
+    }
     return true;
 }
 
-bool job_limits(envelopes & out) {
+bool process_use(uint64_t & bytes, const gpu_set & gpus) {
+    uint64_t commit = 0, device = 0;
+    if (!commit_use(commit) || !device_commit(device, gpus)) { return false; }
+    bytes = commit > device ? commit - device : 0;
+    return true;
+}
+
+bool available(uint64_t & bytes, const gpu_set & gpus, uint64_t * reclaimable_file) {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) { return false; }
+    uint64_t claimable = 0;
+    if (!device_claimable(claimable, gpus)) { return false; }
+    // Commit is a hard limit, so room is the smaller of the physical memory available and the commit a new host
+    // allocation can still get: what is free under the commit limit now plus what the paging files may grow by, less
+    // the video memory this process may still allocate on its discrete adapters, which WDDM will charge to commit.
+    const uint64_t commit = status.ullAvailPageFile + paging_growth();
+    bytes = std::min<uint64_t>(status.ullAvailPhys, commit > claimable ? commit - claimable : 0);
+    // The standby list (clean cached file pages) is included in ullAvailPhys: conservative full self-accounting.
+    if (reclaimable_file) { *reclaimable_file = UINT64_MAX; }
+    return true;
+}
+
+bool physical(uint64_t & bytes) {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) { return false; }
+    bytes = uint64_t(status.ullTotalPhys);
+    return true;
+}
+
+bool job_limits(envelopes & out, const gpu_set & gpus) {
     BOOL in_job = FALSE;
     if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in_job)) { return false; }
     if (!in_job) { return true; }
@@ -50,10 +243,17 @@ bool job_limits(envelopes & out) {
         return false;
     }
     const DWORD flags = limits.BasicLimitInformation.LimitFlags;
+    // The kernel holds both limits against commit, the device memory WDDM charges included, so the video memory this
+    // process may still allocate on its discrete adapters counts as used too.
+    uint64_t claimable = 0;
+    if ((flags & (JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY)) &&
+            !device_claimable(claimable, gpus)) {
+        return false;
+    }
     if (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) {
         uint64_t used = 0;
-        if (!process_use(used)) { return false; }
-        out.push({"job process", uint64_t(limits.ProcessMemoryLimit), used});
+        if (!commit_use(used)) { return false; }
+        out.push({"job process", uint64_t(limits.ProcessMemoryLimit), add(used, claimable)});
     }
     if (flags & JOB_OBJECT_LIMIT_JOB_MEMORY) {
         // JobMemory is the commit of every process in the job now; the extended limits carry only its peak.
@@ -61,14 +261,14 @@ bool job_limits(envelopes & out) {
         if (!QueryInformationJobObject(nullptr, JobObjectLimitViolationInformation, &job, sizeof(job), nullptr)) {
             return false;
         }
-        out.push({"job", uint64_t(limits.JobMemoryLimit), uint64_t(job.JobMemory)});
+        out.push({"job", uint64_t(limits.JobMemoryLimit), add(uint64_t(job.JobMemory), claimable)});
     }
     return true;
 }
 
 #else // __APPLE__
 
-bool process_use(uint64_t & bytes) {
+bool process_use(uint64_t & bytes, const gpu_set &) {
     task_vm_info_data_t info{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS ||
@@ -99,23 +299,39 @@ struct page_counter {
     }
 };
 
-bool available(uint64_t & bytes) {
-    // Free pages (without the speculative ones, which the file-backed count holds), file-backed, purgeable and
-    // reusable pages (MADV_FREE_REUSABLE: the RAM cache's discarded slots and the allocator's free blocks), which
-    // the kernel frees without compressing. Other inactive anonymous pages are not available: the kernel must
-    // compress or swap them first.
+bool available(uint64_t & bytes, const gpu_set &, uint64_t * reclaimable_file) {
+    // What a new allocation takes before the kernel compresses anyone's memory, by the kernel's own live
+    // thresholds: the free pages above its free target (below it the pageout scan runs); the file-backed pages
+    // (the speculative ones among them) above its file cache minimum, which the scan takes before it compresses
+    // anything and keeps; and the purgeable pages, which it empties without compressing. Reusable pages
+    // (MADV_FREE_REUSABLE: the allocator's free blocks) are not counted: they stay resident while the kernel
+    // compresses other memory, and go only as the page queues age.
     static const page_counter free_pages("vm.page_free_count"), file_pages("vm.page_pageable_external_count"),
-            purgeable_pages("vm.page_purgeable_count"), reusable_pages("vm.page_reusable_count");
-    uint64_t free = 0, file = 0, purgeable = 0, reusable = 0;
+            purgeable_pages("vm.page_purgeable_count"), free_target("vm.vm_page_free_target"),
+            file_minimum("vm.vm_page_filecache_min");
+    uint64_t free = 0, file = 0, purgeable = 0, target = 0, minimum = 0;
     if (!free_pages.read(free) || !file_pages.read(file) || !purgeable_pages.read(purgeable) ||
-            !reusable_pages.read(reusable)) {
+            !free_target.read(target) || !file_minimum.read(minimum)) {
         return false;
     }
-    bytes = (free + file + purgeable + reusable) * uint64_t(vm_kernel_page_size);
+    const uint64_t file_above_min = file > minimum ? file - minimum : 0;
+    if (reclaimable_file) {
+        *reclaimable_file = file_above_min * uint64_t(vm_kernel_page_size);
+    }
+    bytes = ((free > target ? free - target : 0) + file_above_min + purgeable) *
+            uint64_t(vm_kernel_page_size);
     return true;
 }
 
-bool job_limits(envelopes &) { return true; }
+bool physical(uint64_t & bytes) {
+    uint64_t value = 0;
+    size_t size = sizeof(value);
+    if (sysctlbyname("hw.memsize", &value, &size, nullptr, 0) != 0 || size != sizeof(value) || !value) { return false; }
+    bytes = value;
+    return true;
+}
+
+bool job_limits(envelopes &, const gpu_set &) { return true; }
 
 #endif
 

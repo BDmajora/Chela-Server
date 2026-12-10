@@ -5,34 +5,81 @@ set -eu
 
 # The release workflow replaces this with the tag it publishes.
 DEFAULT_REF=main
+# The latest release's prebuilt package for Apple silicon, as .github/workflows/release.yml
+# publishes it (docs/macos-package.md).
+PACKAGES=https://appapi.wici.ai/versioning/inferssd/config/latest-macos.json
 
 die() { printf 'inferssd: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "Install $1 first. See docs/quickstart.md."; }
 
-main() (
-    if [ "${1:-}" = --help ]; then
-        cat <<'EOF'
-Install InferSSD from source for Apple Silicon / Metal or Linux / NVIDIA CUDA.
-Requires Git, Python >=3.9 with venv and a C/C++ compiler.
-macOS requires the Xcode Command Line Tools.
-Linux requires the CUDA toolkit, liburing development headers and systemd/cgroup v2
-at runtime.
-CMake, Ninja and the Python framework are installed in a private environment.
+# The package list into $listing, or false when none is published yet (HTTP 404), as before the
+# first package: the installer then builds from source.
+package_list() {
+    listing=$(mktemp "$install_home/releases/.latest.XXXXXXXX")
+    packages=${INFERSSD_PACKAGES:-$PACKAGES}
+    if status=$(curl -fsSL --retry 3 -o "$listing" -w '%{http_code}' "$packages"); then return 0; fi
+    rm -f "$listing"
+    [ "$status" != 404 ] || return 1
+    die "Cannot read the package list $packages. Set INFERSSD_FROM_SOURCE=1 to build from source."
+}
 
-Environment:
-  INFERSSD_HOME         Installation and model root (default: ~/.local/share/inferssd)
-  INFERSSD_BIN_DIR      Command directory (default: ~/.local/bin)
-  INFERSSD_REF          Branch or tag to build (default: this installer's release)
-  INFERSSD_JOBS         Build parallelism (default: 4)
-  CUDACXX              CUDA compiler, if nvcc is not on PATH
+# Compare numeric components so, for example, 15.10 sorts after 15.2.
+macos_version_at_least() {
+    awk -v installed="$1" -v required="$2" 'BEGIN {
+        if (installed !~ /^[0-9]+(\.[0-9]+)*$/ || required !~ /^[0-9]+(\.[0-9]+)*$/)
+            exit 1
+        a = split(installed, have, ".")
+        b = split(required, want, ".")
+        for (i = 1; i <= a || i <= b; ++i) {
+            if (have[i] + 0 != want[i] + 0)
+                exit !(have[i] + 0 > want[i] + 0)
+        }
+    }'
+}
 
-No sudo is used. A previous installation remains usable if building fails.
-EOF
-        exit 0
-    fi
-    [ "$#" -eq 0 ] || die 'Unknown argument; use --help.'
+# The prebuilt package the package list names, with nothing but what macOS has.
+install_package() {
+    release=$(mktemp -d "$install_home/releases/package.XXXXXXXX")
+    mv "$listing" "$release/latest.json"
+    schema=$(field schema)
+    [ "$schema" = 'inferssd-package 1' ] ||
+        die 'This installer does not read the package list; download the installer again.'
+    platform=$(field platform)
+    [ "$platform" = darwin-arm64 ] || die "The package list is for $platform."
+    name=$(field name)
+    version=$(field version)
+    url=$(field url)
+    sha256=$(field sha256)
+    size=$(field size)
+    minimum=$(field minimum_macos)
+    os_version=$(sw_vers -productVersion)
+    macos_version_at_least "$os_version" "$minimum" ||
+        die "InferSSD $version needs macOS $minimum or later and this Mac has $os_version. Update macOS, or set INFERSSD_FROM_SOURCE=1 to build from source."
+    printf 'Downloading InferSSD %s (%s MB).\n' "$version" "$(((size + 999999) / 1000000))"
+    curl -fL --retry 3 -o "$release/package.tar.gz" "$url"
+    actual=$(shasum -a 256 "$release/package.tar.gz")
+    [ "${actual%% *}" = "$sha256" ] || die 'The download does not match the package list.'
+    printf 'Unpacking InferSSD %s.\n' "$version"
+    tar -xzf "$release/package.tar.gz" -C "$release"
+    rm -f "$release/package.tar.gz" "$release/latest.json"
+    package="$release/$name"
+    "$package/bin/inferssd" cli --help >/dev/null
+    "$package/bin/inferssd" serve --help >/dev/null
+    complete=yes
+    INFERSSD_HOME="$install_home" INFERSSD_BIN_DIR="$bin_dir" "$package/activate" >/dev/null
+    py="$package/python/bin/python3"
+}
+
+# One value from the package list.
+field() {
+    plutil -extract "$1" raw -o - "$release/latest.json" 2>/dev/null ||
+        die "The package list has no $1."
+}
+
+# A build of INFERSSD_REF for this machine's GPUs, in a private Python environment.
+build_source() {
     # Without these tools, git, cc and python3 are macOS stubs that open an install dialog.
-    if [ "$(uname -s)" = Darwin ]; then
+    if [ "$system" = darwin ]; then
         xcode-select -p >/dev/null 2>&1 ||
             die 'Install the Xcode Command Line Tools first: xcode-select --install'
     fi
@@ -41,11 +88,19 @@ EOF
     need cc
     need c++
     python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || die 'Python >=3.9 is required.'
-    case "$(uname -s):$(uname -m)" in
-        Darwin:arm64)
-            preset=macos-metal
-            ;;
-        Linux:x86_64|Linux:aarch64|Linux:arm64)
+    jobs=${INFERSSD_JOBS:-4}
+    case "$jobs" in ''|*[!0-9]*|0) die 'INFERSSD_JOBS must be a positive integer.' ;; esac
+    release=$(mktemp -d "$install_home/releases/source.XXXXXXXX")
+    # Every commit but no file contents, a few megabytes more than one commit: the engine's
+    # build number is the branch's commit count and its day the commit's, read from the clone.
+    git clone --filter=blob:none --single-branch --branch "${INFERSSD_REF:-$DEFAULT_REF}" \
+        https://github.com/wici-ai/inferssd.git "$release/source"
+    # The GPU backend for this machine's GPUs, by the table the launch reads.
+    backend=$(PYTHONPATH="$release/source/framework/src" python3 -m inferssd.machine.backend)
+    vulkan=
+    case "$system:$backend" in
+        darwin:*) preset=macos-metal ;;
+        linux:CUDA)
             preset=linux-cuda
             if [ -z "${CUDACXX:-}" ]; then
                 if command -v nvcc >/dev/null 2>&1; then
@@ -53,30 +108,34 @@ EOF
                 elif [ -x /usr/local/cuda/bin/nvcc ]; then
                     CUDACXX=/usr/local/cuda/bin/nvcc
                 else
-                    die 'Install the CUDA toolkit or set CUDACXX to nvcc.'
+                    die 'An NVIDIA GPU was found: install the CUDA toolkit or set CUDACXX to nvcc.'
                 fi
             fi
             export CUDACXX
-            printf '#include <liburing.h>\n' | cc -E - >/dev/null 2>&1 ||
-                die 'Install liburing development headers (e.g. liburing-dev).'
             ;;
-        *) die 'Supported platforms: Apple Silicon macOS and NVIDIA CUDA Linux x86_64/ARM64.' ;;
+        linux:ROCm)
+            # ggml's HIP backend, for the AMD GPUs amdkfd lists, built for their architectures
+            preset=linux-rocm
+            if [ -z "${HIPCXX:-}" ]; then
+                if command -v hipconfig >/dev/null 2>&1; then
+                    HIPCXX=$(hipconfig -l)/clang++
+                else
+                    die 'An AMD GPU on ROCm was found: install the ROCm HIP SDK or set HIPCXX to its clang++.'
+                fi
+            fi
+            export HIPCXX
+            ;;
+        linux:Vulkan)
+            preset=linux-cpu
+            if command -v glslc >/dev/null 2>&1; then
+                vulkan=-DGGML_VULKAN=ON
+            else
+                printf 'inferssd: an AMD or Intel GPU was found; install the Vulkan SDK (glslc) to use it.\n' >&2
+            fi
+            ;;
+        linux:*) preset=linux-cpu ;;
     esac
-    install_home=${INFERSSD_HOME:-"$HOME/.local/share/inferssd"}
-    bin_dir=${INFERSSD_BIN_DIR:-"$HOME/.local/bin"}
-    case "$install_home" in /*) ;; *) die 'INFERSSD_HOME must be an absolute path.' ;; esac
-    case "$bin_dir" in /*) ;; *) die 'INFERSSD_BIN_DIR must be an absolute path.' ;; esac
-    jobs=${INFERSSD_JOBS:-4}
-    case "$jobs" in ''|*[!0-9]*|0) die 'INFERSSD_JOBS must be a positive integer.' ;; esac
-    mkdir -p "$install_home/releases" "$bin_dir"
-    release=$(mktemp -d "$install_home/releases/source.XXXXXXXX")
-    complete=no
-    trap 'if [ "$complete" != yes ]; then rm -rf -- "$release"; fi' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    printf 'Building InferSSD (%s). This may take several minutes.\n' "$preset"
-    git clone --depth 1 --branch "${INFERSSD_REF:-$DEFAULT_REF}" \
-        https://github.com/wici-ai/inferssd.git "$release/source"
+    printf 'Building InferSSD (%s%s). This may take several minutes.\n' "$preset" "${vulkan:+, Vulkan}"
     python3 -m venv "$release/venv"
     py="$release/venv/bin/python"
     "$py" -m pip install --upgrade pip
@@ -84,8 +143,8 @@ EOF
     PATH="$release/venv/bin:$PATH"
     export PATH
     cd "$release/source"
-    cmake --preset "$preset"
-    if [ "$preset" = linux-cuda ]; then
+    cmake --preset "$preset" $vulkan
+    if [ "$preset" = linux-cuda ] || [ "$preset" = linux-rocm ]; then
         cmake --build "build-$preset" --parallel "$jobs" \
             --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-memprobe
     else
@@ -124,6 +183,83 @@ try:
 finally:
     temporary.unlink(missing_ok=True)
 PY
+}
+
+# Keep the release now installed and the one it replaced; remove the older ones. Paths are
+# compared resolved, since a link may name a release through another path to it.
+prune() {
+    now=$(cd -P "$install_home/current" 2>/dev/null && pwd) || return 0
+    before=
+    if [ -n "$previous" ]; then before=$(cd -P "$previous" 2>/dev/null && pwd) || before=; fi
+    for old in "$install_home"/releases/*; do
+        [ -d "$old" ] || continue
+        real=$(cd -P "$old" && pwd)
+        case "$now/" in "$real"/*) continue ;; esac
+        case "$before/" in "$real"/*) continue ;; esac
+        rm -rf -- "$old"
+    done
+}
+
+main() (
+    if [ "${1:-}" = --help ]; then
+        cat <<'EOF'
+Install InferSSD for Apple silicon macOS or Linux x86_64/ARM64.
+This installer puts its matching prebuilt package, once published, on an Apple silicon Mac
+with macOS 15 or later, which then needs no developer tools. Otherwise it builds from source,
+which requires Git, Python >=3.9 with venv and a C/C++ compiler; on macOS, the Xcode Command
+Line Tools.
+On macOS the engine runs on the Apple GPU. Linux requires systemd and cgroup v2 at runtime.
+A Linux build is made for the machine's GPUs: with an NVIDIA GPU it uses CUDA and needs the
+CUDA toolkit; with an AMD GPU on ROCm (ROCm installed) it uses ROCm and needs its HIP SDK;
+with another AMD or an Intel GPU it uses Vulkan when the Vulkan SDK (glslc) is installed;
+otherwise it runs on the CPU.
+CMake, Ninja and the Python framework are installed in a private environment.
+
+Environment:
+  INFERSSD_HOME         Installation and model root (default: ~/.local/share/inferssd)
+  INFERSSD_BIN_DIR      Command directory (default: ~/.local/bin)
+  INFERSSD_FROM_SOURCE  Build from source on a Mac as well (any value)
+  INFERSSD_PACKAGES     Package list a Mac installs from (default: main's)
+  INFERSSD_REF          Branch or tag to build from source (default: this installer's release)
+  INFERSSD_JOBS         Build parallelism (default: 4)
+  CUDACXX              CUDA compiler, if nvcc is not on PATH
+  HIPCXX               HIP compiler (ROCm's clang++), if hipconfig is not on PATH
+
+No sudo is used. A previous installation remains usable if installing fails; the installer
+keeps the installation it replaces and removes older ones.
+EOF
+        exit 0
+    fi
+    [ "$#" -eq 0 ] || die 'Unknown argument; use --help.'
+    case "$(uname -s):$(uname -m)" in
+        Darwin:arm64) system=darwin ;;
+        Linux:x86_64|Linux:aarch64|Linux:arm64) system=linux ;;
+        *) die 'Supported platforms: Apple Silicon macOS and Linux x86_64/ARM64.' ;;
+    esac
+    install_home=${INFERSSD_HOME:-"$HOME/.local/share/inferssd"}
+    bin_dir=${INFERSSD_BIN_DIR:-"$HOME/.local/bin"}
+    case "$install_home" in /*) ;; *) die 'INFERSSD_HOME must be an absolute path.' ;; esac
+    case "$bin_dir" in /*) ;; *) die 'INFERSSD_BIN_DIR must be an absolute path.' ;; esac
+    mkdir -p "$install_home/releases" "$bin_dir"
+    previous=$(readlink "$install_home/current" 2>/dev/null || true)
+    release=
+    complete=no
+    trap 'if [ "$complete" != yes ] && [ -n "$release" ]; then rm -rf -- "$release"; fi' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    # Release copies pin PACKAGES to their own tag; an explicit source opt-in still wins.
+    if [ "$system" = darwin ] && [ -z "${INFERSSD_REF:-}" ] &&
+        [ -z "${INFERSSD_FROM_SOURCE:-}" ]; then
+        if package_list; then
+            install_package
+        else
+            printf 'inferssd: no package is published yet; building from source.\n' >&2
+            build_source
+        fi
+    else
+        build_source
+    fi
+    prune
     printf '\nInstalled: %s/inferssd\n' "$bin_dir"
     case ":$PATH:" in
         *":$bin_dir:"*) ;;

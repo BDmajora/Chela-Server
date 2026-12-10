@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI toolchain images
+
+on:
+  pull_request:
+    paths:
+      - scripts/inferssd/ci-toolchain.Dockerfile
+      - .github/workflows/ci-toolchains.yml
+  push:
+    branches: [main]
+    paths:
+      - scripts/inferssd/ci-toolchain.Dockerfile
+      - .github/workflows/ci-toolchains.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-toolchains-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  toolchain:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [cuda-13-0, cuda-13-4, rocm-7-2]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Free space for the development toolchain
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Build and check the toolchain image
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-ci-toolchain:$TARGET-${GITHUB_SHA:0:12}"
+          docker build --target "$TARGET" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t "$image" - < scripts/inferssd/ci-toolchain.Dockerfile
+          docker run --rm "$image" sh -ec 'cmake --version; ninja --version; git --version; dpkg-query -W libssl-dev'
+          if [[ "$TARGET" == rocm-* ]]; then
+            docker run --rm "$image" sh -ec 'dpkg-query -W hipblas-dev rocblas-dev; /opt/rocm/llvm/bin/clang++ --version'
+          else
+            docker run --rm "$image" nvcc --version
+          fi
+          echo "TOOLCHAIN_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Publish the checked toolchain image
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$TOOLCHAIN_IMAGE"
+          docker inspect --format '{{join .RepoDigests "\n"}}' "$TOOLCHAIN_IMAGE" >> "$GITHUB_STEP_SUMMARY"

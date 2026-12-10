@@ -28,7 +28,7 @@ bool llama_hparams::is_swa_any() const {
 }
 
 uint32_t llama_hparams::n_head(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_all()) {
         return n_head_arr[il];
     }
 
@@ -36,7 +36,7 @@ uint32_t llama_hparams::n_head(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_head_kv(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_all()) {
         return n_head_kv_arr[il];
     }
 
@@ -44,7 +44,7 @@ uint32_t llama_hparams::n_head_kv(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_ff(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_all()) {
         return n_ff_arr[il];
     }
 
@@ -63,7 +63,7 @@ uint32_t llama_hparams::n_gqa(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_rot(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_all()) {
         return is_swa(il) ? n_rot_swa : n_rot_full;
     }
 
@@ -89,7 +89,7 @@ uint32_t llama_hparams::n_embd_out() const {
 }
 
 uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_all()) {
         return is_swa(il) ? n_embd_head_k_swa : n_embd_head_k_full;
     }
 
@@ -97,7 +97,7 @@ uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_embd_head_v(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_all()) {
         return is_swa(il) ? n_embd_head_v_swa : n_embd_head_v_full;
     }
 
@@ -198,7 +198,7 @@ uint32_t llama_hparams::n_embd_s() const {
 }
 
 bool llama_hparams::is_recurrent(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_all()) {
         return recurrent_layer_arr[il];
     }
 
@@ -210,7 +210,7 @@ uint32_t llama_hparams::n_pos_per_embd() const {
 }
 
 bool llama_hparams::is_swa(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_all()) {
         return swa_layers[il];
     }
 
@@ -224,6 +224,14 @@ bool llama_hparams::is_mla() const {
     return n_embd_head_k_mla_impl != 0 && n_embd_head_v_mla_impl != 0;
 }
 
+bool llama_hparams::is_indexer_full(uint32_t il) const {
+    if (il < n_layer) {
+        return is_indexer_full_impl[il];
+    }
+
+    GGML_ABORT("%s: il (%u) out of bounds (n_layer: %u)\n", __func__, il, n_layer);
+}
+
 uint32_t llama_hparams::n_embd_head_k_mla() const {
     return is_mla() ? n_embd_head_k_mla_impl : n_embd_head_k();
 }
@@ -234,15 +242,30 @@ uint32_t llama_hparams::n_embd_head_v_mla() const {
 
 bool llama_hparams::has_kv(uint32_t il) const {
     if (n_layer_kv_from_start >= 0) {
-        if (il < (uint32_t) n_layer_kv_from_start) {
-            return true;
-        }
-
-        return false;
+        return il < (uint32_t) n_layer_kv_from_start;
     }
 
-    // by default, all layers have kv
-    return true;
+    return kv_source(il) == il;
+}
+
+uint32_t llama_hparams::kv_source(uint32_t il) const {
+    if (il < n_layer_all()) {
+        return kv_source_impl[il];
+    }
+
+    GGML_ABORT("%s: il (%u) out of bounds (n_layer_all: %u)\n", __func__, il, n_layer_all());
+}
+
+bool llama_hparams::has_rope(uint32_t il) const {
+    if (il < n_layer_all()) {
+        return rope_pattern[il] != 0;
+    }
+
+    GGML_ABORT("%s: il (%u) out of bounds (n_layer_all: %u)\n", __func__, il, n_layer_all());
+}
+
+uint32_t llama_hparams::n_block() const {
+    return n_layer + nextn_predict_layers;
 }
 
 uint32_t llama_hparams::n_layer_kv() const {
@@ -271,7 +294,7 @@ uint32_t llama_hparams::ple_conv_state() const {
 }
 
 bool llama_hparams::is_ple(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_all()) {
         return is_ple_impl[il];
     }
 

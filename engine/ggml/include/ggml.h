@@ -430,12 +430,15 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
-        GGML_TYPE_TURBO2_0 = 43, // TurboQuant 2-bit KV cache
+        // 43 is MXFP8 as the DeepSeek-V4.1 GGUFs published by unsloth write their Engram tables (the
+        // deepseek41 llama.cpp pull request 30817); upstream llama.cpp later gave 43 to F8_E4M3.
+        GGML_TYPE_MXFP8   = 43, // MXFP8 (32 E4M3 values, one E8M0 scale), read by GET_ROWS only
         GGML_TYPE_TURBO3_0 = 44, // TurboQuant 3-bit KV cache
         GGML_TYPE_TQ3_1S   = 45, // TurboQuant 3-bit weight type
         GGML_TYPE_TQ4_1S   = 46, // TurboQuant 4-bit weight type
         GGML_TYPE_TURBO4_0 = 47, // TurboQuant 4-bit KV cache
-        GGML_TYPE_COUNT   = 48,
+        GGML_TYPE_TURBO2_0 = 48, // TurboQuant 2-bit KV cache
+        GGML_TYPE_COUNT   = 49,
     };
 
     // precision
@@ -595,6 +598,7 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
         GGML_OP_ROW_MASK,
+        GGML_OP_LIGHTNING_INDEXER_SELECT,
 
         GGML_OP_TURBO_WHT,
         GGML_OP_COUNT,
@@ -2492,7 +2496,8 @@ extern "C" {
     // q:    [n_embd_k, n_batch, n_head,    ne3 ]
     // k:    [n_embd_k, n_kv,    n_head_kv, ne3 ]
     // v:    [n_embd_v, n_kv,    n_head_kv, ne3 ] !! not transposed !!
-    // mask: [n_kv,     n_batch, ne32,      ne33]
+    // mask: [n_kv,     n_batch, ne32,      ne33] (F16 dense mask)
+    //    or [2,        n_batch, 1,         ne33] (I32 range mask: [lo, hi) per query row)
     // res:  [n_embd_v, n_head,  n_batch,   ne3 ] !! permuted !!
     //
     // broadcast:
@@ -2500,6 +2505,12 @@ extern "C" {
     //   n_head % ne32      == 0
     //   ne3    % ne33      == 0
     //
+    enum ggml_flash_attn_mask_mode {
+        GGML_FLASH_ATTN_MASK_DENSE      = 0, // F16 [n_kv,  n_batch_pad, ne32, ne33]
+        GGML_FLASH_ATTN_MASK_RANGE      = 1, // I32 [2,     n_batch_pad, 1,    ne33] storing (lo, hi)
+        GGML_FLASH_ATTN_MASK_SPARSE_IDX = 2, // I32 [n_idx, n_batch_pad, 1,    ne33] storing distinct KV indices in [0, n_kv); out-of-range skipped
+    };
+
     GGML_API struct ggml_tensor * ggml_flash_attn_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2517,9 +2528,16 @@ extern "C" {
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 
+    GGML_API enum ggml_flash_attn_mask_mode ggml_flash_attn_ext_get_mask_mode(
+            const struct ggml_tensor * a);
+
+    GGML_API void ggml_flash_attn_ext_set_mask_mode(
+            struct ggml_tensor           * a,
+            enum ggml_flash_attn_mask_mode mode);
+
     // Use finite mask entries as a sparse K/V set. Set 0 to disable.
     // n_kv_max must bound the number of finite entries in every mask row.
-    // stored in op_params[4]; note: currently informational only, the kernels do not read it
+    // stored in op_params[4]
     GGML_API void ggml_flash_attn_ext_set_n_kv_max(
             struct ggml_tensor * a,
             int32_t              n_kv_max);
@@ -2670,6 +2688,21 @@ extern "C" {
             int                   direction,
             int                   group_size,
             struct ggml_tensor  * scale);
+    // ggml_gated_delta_net that writes the state after each token in place into `planes`, rows of the state in
+    // F32 viewed as (S_v*S_v*H, n_planes, n_seqs), nb[1] the step from a plane to the next, nb[2] from a sequence to
+    // the next (a recurrent cache's rollback planes of the ubatch's cells): the state after token t goes into plane
+    // n_tokens - 1 - t, so plane 0 holds the final state; n_planes >= n_tokens, and the planes after them are not
+    // written. The result holds the attention output only, (S_v*H, n_tokens*n_seqs). `planes` must not overlap the
+    // other sources, and the op must run on a backend whose memory holds it.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_planes(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * planes);
 
     // DSA lightning indexer
     //
@@ -2710,6 +2743,54 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // compact top-k sparse attention indices: emit selected KV indices directly as I32 without materializing a dense mask
+    //
+    // top_k:      [n_top,   ne1, ne2, ne3] i32, picks of each row (src[0])
+    // mask:       [n_kv,    m1,  m2,  m3]  f16 or f32, can be NULL (src[1]): cell c is live iff mask[c, i % m] > -FLT_MAX/2
+    // score:      [n_pick,  ne1, ne2, ne3] f32, can be NULL (src[2]): pick p is live iff score[p, i] > -inf
+    // blocks:     [n_blk,   n_pick]        i32, can be NULL (src[3]): member cells of each pick, else pick is a cell
+    // extra:      [n_extra, ne1, ne2, ne3] i32, can be NULL (src[4]): extra cells copied verbatim without idx_offset
+    // n_kv:       valid range upper bound for picked cells (must equal mask->ne[0] when mask != NULL)
+    // idx_offset: added to valid picked cells (not to extra cells)
+    // res:        [n_top*n_blk + n_extra, ne1, ne2, ne3] i32 (op = GGML_OP_TOP_K_MASK), invalid slots set to -1
+    //
+    // flags for ggml_lightning_indexer_select
+    #define GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE (1 << 0)
+
+    // Internally query-tiled lightning indexer + top-k + compact sparse KV index selection.
+    // q:           [idx_dim, n_head, n_tokens] f32
+    // k:           [idx_dim, 1, n_pool]        (backend-supported K type, e.g. f32/f16/bf16/q8_0)
+    // weights:     [n_head, n_w]               f32, n_w == n_tokens or n_w == min(n_tile, n_tokens) (reused per tile)
+    // mask_or_vis: [n_tokens]                  i32 (prefix visible pool count per query) or [n_pool, n_tokens] f16 mask
+    // blocks:      [n_blk, n_pool]             i32, optional pool-to-KV cell map
+    // extra:       [n_extra, n_tokens]         i32, optional fixed KV indices appended per query
+    // flags:       bit 0 (GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE): filter picks by score instead of mask
+    // n_tile:      maximum query rows materialized per internal scratch tile (> 0)
+    // res:         [n_top*n_blk + n_extra, n_tokens] i32 (op = GGML_OP_LIGHTNING_INDEXER_SELECT)
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_select(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask_or_vis,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int32_t               n_top,
+            int32_t               n_kv,
+            int32_t               idx_offset,
+            int32_t               flags,
+            int32_t               n_tile);
+
+    GGML_API struct ggml_tensor * ggml_top_k_idx(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int32_t               n_kv,
+            int32_t               idx_offset);
 
     // custom operators
 

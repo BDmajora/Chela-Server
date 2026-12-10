@@ -7,6 +7,8 @@ import copy
 import json
 import os
 import plistlib
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,9 +16,18 @@ from test_machine_identity import SMI, FakeHost, darwin_commands, linux_tree, nv
 from test_machine_probes import CPU_REPORT, MEMORY_REPORT, PATHS, FakeRunner, replies
 
 from inferssd.machine.characteristics import validate
-from inferssd.machine.identity import Command
+from inferssd.machine.identity import Command, Drive
 from inferssd.machine.probes import Completed, Probes
-from inferssd.machine.profile import linux_topology, model_files, profile, split_fastest
+from inferssd.machine.profile import (
+    ModelDrive,
+    darwin_topology,
+    linux_topology,
+    model_files,
+    models_drive,
+    probe_threads,
+    profile,
+    split_fastest,
+)
 
 GIB = 1 << 30
 
@@ -82,7 +93,7 @@ def test_linux_profile_end_to_end(tmp_path):
     }
     # The first shard brings its set; the two shards of at least 1 GiB are read, largest first.
     assert runner.calls == [
-        (["/opt/inferssd/bin/inferssd-cpuprobe", "--threads", "1,4"], 1800.0),
+        (["/opt/inferssd/bin/inferssd-cpuprobe", "--threads", "1,2,3,4"], 1800.0),
         (["/opt/inferssd/bin/inferssd-memprobe"], 900.0),
         (["/opt/inferssd/bin/inferssd-ssdprobe", "--file", files[1], "--file", files[0]], 1800.0),
     ]
@@ -185,7 +196,7 @@ def test_missing_probes_record_failed_sections(tmp_path):
     assert "inferssd-cpuprobe not found" in sections["compute"]["detail"]
     assert sections["cpu"]["status"] == "partial" and sections["memory"]["status"] == "partial"
     assert sections["gpus"] == dict(
-        sections["gpus"], status="ok", detail="no NVIDIA GPU found by nvidia-smi"
+        sections["gpus"], status="ok", detail="no GPU on CUDA (nvidia-smi) or ROCm (amdkfd) found"
     )
     storage = sections["storage:" + nvme_key()]
     assert (
@@ -212,16 +223,148 @@ def test_failing_probe_reports_its_reason(tmp_path):
         storage["detail"]
         == "inferssd-ssdprobe exited with status 2: cannot open for direct I/O: /models/x"
     )
-    assert value["sections"]["gpus"]["detail"] == "the probe found no CUDA device"
+    assert host.test_files == [], "only the page-cache case falls back to a test file"
+    assert value["sections"]["gpus"]["detail"] == "the probe found no GPU"
 
 
 def test_missing_model_path_is_an_error(tmp_path):
     host, _ = linux_machine(tmp_path)
     with pytest.raises(FileNotFoundError):
         run(host, [str(tmp_path / "absent.gguf")], FakeRunner(replies()))
-    (tmp_path / "empty" / "sub").mkdir(parents=True)
-    with pytest.raises(ValueError, match="no files under .*empty$"):
-        run(host, [str(tmp_path / "empty")], FakeRunner(replies()))
+
+
+def test_a_directory_without_large_files_is_measured_with_a_test_file(tmp_path):
+    host, files = linux_machine(tmp_path)
+    empty = tmp_path / "models" / "empty"
+    (empty / "sub").mkdir(parents=True)
+    runner = FakeRunner(replies())
+    value, lines = run(host, [str(empty)], runner)
+    ((test_file, size, existed),) = host.test_files
+    assert (os.path.dirname(test_file), size, existed) == (str(empty), 4 * GIB, True)
+    assert not os.path.exists(test_file) and sorted(os.listdir(empty)) == ["sub"]
+    assert runner.calls[-1] == (
+        ["/opt/inferssd/bin/inferssd-ssdprobe", "--file", test_file],
+        1800.0,
+    )
+    section = value["sections"]["storage:" + nvme_key()]
+    assert section["status"] == "ok" and section["method"] == (
+        "inferssd-ssdprobe/1 random extents in a 4294967296-byte test file of random data, "
+        "removed after, io_uring reader"
+    )
+    assert any(line.startswith("SSD probe: random reads in a 4 GiB test file") for line in lines)
+    # Existing files of 1 GiB on the drive are read instead; no test file is written.
+    run(host, [str(tmp_path / "models")], FakeRunner(replies()), reprofile=True)
+    assert len(host.test_files) == 1
+
+
+CACHED = (
+    "no file has an extent of 16777216 bytes outside the page cache, so reads would measure "
+    "memory instead of the drive"
+)
+
+
+class CachedFilesRunner(FakeRunner):
+    """The SSD probe's answer on a Mac whose model was just written: every page of the given
+    files is in the page cache, so it has nothing to read (exit status 2); a test file, written
+    past the cache, measures fine."""
+
+    def __call__(self, argv, timeout_s, env):
+        if argv[0].endswith("inferssd-ssdprobe") and not any(
+            ".inferssd-drive-test-" in argument for argument in argv
+        ):
+            self.calls.append((list(argv), timeout_s))
+            self.environments.append(dict(env))
+            return Completed(2, "", "inferssd-ssdprobe: " + CACHED + "\n")
+        return super().__call__(argv, timeout_s, env)
+
+
+def test_files_in_the_page_cache_are_measured_with_a_test_file_beside_them(tmp_path):
+    host, files = linux_machine(tmp_path)
+    runner = CachedFilesRunner(replies())
+    value, lines = run(host, files, runner)
+    ssd_calls = [argv for argv, _ in runner.calls if argv[0].endswith("inferssd-ssdprobe")]
+    ((test_file, size, existed),) = host.test_files
+    # The model's files were tried first; the test file lives next to the largest of them.
+    assert ssd_calls[0][1:] == ["--file", files[1], "--file", files[0]]
+    assert ssd_calls[1] == ["/opt/inferssd/bin/inferssd-ssdprobe", "--file", test_file]
+    assert (os.path.dirname(test_file), size, existed) == (os.path.dirname(files[1]), 4 * GIB, True)
+    assert not os.path.exists(test_file)
+    section = value["sections"]["storage:" + nvme_key()]
+    assert section["status"] == "ok" and section["method"] == (
+        "inferssd-ssdprobe/1 random extents in a 4294967296-byte test file of random data, "
+        "removed after, since the given files were in the page cache, io_uring reader"
+    )
+    assert "SSD probe: every given file is in the page cache; measuring in a test file" in lines
+    assert value["storage"][0]["drive_key"] == nvme_key()
+
+
+def test_cached_files_without_room_for_the_test_file_fail_the_drive(tmp_path):
+    host, files = linux_machine(tmp_path)
+    host.free = 5 * GIB - 1
+    value, _ = run(host, files, CachedFilesRunner(replies()))
+    section = value["sections"]["storage:" + nvme_key()]
+    assert section["status"] == "failed"
+    assert section["detail"].startswith("every given file is in the page cache, and the ")
+    assert "leave no room for a 4294967296-byte test file" in section["detail"]
+    assert host.test_files == [] and value["storage"] == []
+
+
+def test_a_killed_runs_test_file_beside_cached_files_is_removed(tmp_path):
+    host, files = linux_machine(tmp_path)
+    child = subprocess.Popen([sys.executable, "-c", ""])
+    child.wait()
+    left = os.path.join(os.path.dirname(files[1]), f".inferssd-drive-test-{child.pid}-x")
+    with open(left, "wb") as stream:
+        stream.truncate(4 * GIB)
+    value, _ = run(host, files, CachedFilesRunner(replies()))
+    ((test_file, _, _),) = host.test_files
+    assert test_file != left and not os.path.exists(left)
+    assert value["sections"]["storage:" + nvme_key()]["status"] == "ok"
+
+
+def test_a_killed_runs_test_file_is_neither_read_nor_kept(tmp_path):
+    host, _ = linux_machine(tmp_path)
+    empty = tmp_path / "models" / "empty"
+    empty.mkdir()
+    child = subprocess.Popen(["true"])
+    child.wait()
+    left = empty / f".inferssd-drive-test-{child.pid}-x"
+    with open(left, "wb") as stream:
+        stream.truncate(4 * GIB)
+    runner = FakeRunner(replies())
+    run(host, [str(empty)], runner)
+    ((test_file, _, _),) = host.test_files
+    assert runner.calls[-1][0][-1] == test_file != str(left)
+    assert os.listdir(empty) == []
+
+
+def test_the_models_drive_holds_most_of_the_files_else_the_directory():
+    big, small = (Drive(key, "x", "nvme") for key in ("big", "small"))
+    assert (
+        models_drive(
+            {"small": ModelDrive(small, [("/a", 5)], []), "big": ModelDrive(big, [("/b", 9)], [])}
+        )
+        == "big"
+    )
+    assert (
+        models_drive({"small": ModelDrive(small, [], []), "big": ModelDrive(big, [], ["/m"])})
+        == "big"
+    )
+    assert models_drive({}) is None
+
+
+def test_a_directory_without_room_for_the_test_file_fails_its_drive(tmp_path):
+    host, _ = linux_machine(tmp_path)
+    host.free = 5 * GIB - 1
+    empty = tmp_path / "models" / "empty"
+    empty.mkdir()
+    value, _ = run(host, [str(empty)], FakeRunner(replies()))
+    section = value["sections"]["storage:" + nvme_key()]
+    assert (
+        section["status"] == "failed"
+        and "leave no room for a 4294967296-byte test file" in (section["detail"])
+    )
+    assert host.test_files == [] and value["storage"] == []
 
 
 def test_split_gguf_in_a_directory_with_glob_characters(tmp_path):
@@ -345,7 +488,7 @@ def test_linux_clusters_follow_the_engine_split(tmp_path, capacities, max_khz, f
     ]
 
 
-def test_split_fastest_matches_the_engine_rule():
+def test_split_fastest_cuts_at_the_largest_drop():
     assert split_fastest([(0, 100.0), (1, 95.0), (2, 90.0)]) == ([0, 1, 2], [])
     assert split_fastest([(0, 100.0), (1, 95.0), (2, 85.0)]) == ([0, 1], [2])
     assert split_fastest([(3, 50.0), (0, 100.0), (1, 80.0)]) == ([0, 1], [3])
@@ -362,6 +505,7 @@ def test_smt_siblings_and_cores(tmp_path):
     ]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a fake macOS machine: POSIX paths")
 def test_darwin_profile_end_to_end(tmp_path):
     models = tmp_path / "models"
     files = shards(models, [2 * GIB])
@@ -394,7 +538,7 @@ def test_darwin_profile_end_to_end(tmp_path):
     value, _ = run(host, [str(models)], runner)
     validate(value)
     assert executables(runner) == ["inferssd-cpuprobe", "inferssd-ssdprobe"]
-    assert runner.calls[0][0][1:] == ["--threads", "1,4,10"]
+    assert runner.calls[0][0][1:] == ["--threads", "1,2,4,8,9,10"]
     assert value["cpu"]["affinity_supported"] is False
     assert [(row["kind"], len(row["cpus"])) for row in value["cpu"]["clusters"]] == [
         ("performance", 4),
@@ -406,6 +550,112 @@ def test_darwin_profile_end_to_end(tmp_path):
     (drive,) = value["storage"]
     assert drive["drive_key"].startswith("darwin:apple:APPLE SSD AP0512Z:")
     assert (drive["reader"], drive["qd_cap"], drive["alignment_bytes"]) == ("pool", 8, 16384)
+
+
+@pytest.mark.parametrize(
+    "total,levels,expected,expected_threads",
+    [
+        # M1-M4: Performance + Efficiency
+        (
+            12,
+            [("Performance", 8), ("Efficiency", 4)],
+            [("performance", 8), ("efficiency", 4)],
+            [1, 2, 4, 8, 11, 12],
+        ),
+        # M5 base: Super + Efficiency
+        (
+            10,
+            [("Super", 4), ("Efficiency", 6)],
+            [("performance", 4), ("efficiency", 6)],
+            [1, 2, 4, 8, 9, 10],
+        ),
+        # M5 Pro / Max: Super + Performance (no efficiency cores) -> single uniform cluster
+        (18, [("Super", 6), ("Performance", 12)], [("uniform", 18)], [1, 2, 4, 8, 16, 17, 18]),
+        # Hypothetical 3-level chip: Super + Performance + Efficiency
+        (
+            22,
+            [("Super", 6), ("Performance", 12), ("Efficiency", 4)],
+            [("performance", 18), ("efficiency", 4)],
+            [1, 2, 4, 8, 16, 18, 21, 22],
+        ),
+        # Future renamed fast tier + High Efficiency
+        (
+            16,
+            [("ULTRA", 4), ("super", 8), ("High Efficiency", 4)],
+            [("performance", 12), ("efficiency", 4)],
+            [1, 2, 4, 8, 12, 15, 16],
+        ),
+        # Single performance level
+        (8, [("Performance", 8)], [("uniform", 8)], [1, 2, 4, 7, 8]),
+        # Disabled zero-core efficiency level
+        (6, [("Super", 6), ("Efficiency", 0)], [("uniform", 6)], [1, 2, 4, 5, 6]),
+    ],
+)
+def test_darwin_topology_uses_perflevel_names(tmp_path, total, levels, expected, expected_threads):
+    commands = {
+        ("sysctl", "-n", "hw.logicalcpu"): ok(f"{total}\n"),
+        ("sysctl", "-n", "hw.physicalcpu"): ok(f"{total}\n"),
+        ("sysctl", "-n", "hw.nperflevels"): ok(f"{len(levels)}\n"),
+    }
+    for index, (name, count) in enumerate(levels):
+        commands[("sysctl", "-n", f"hw.perflevel{index}.name")] = ok(f"{name}\n")
+        commands[("sysctl", "-n", f"hw.perflevel{index}.logicalcpu")] = ok(f"{count}\n")
+    cpu = darwin_topology(FakeHost(tmp_path, "darwin", "arm64", commands))
+    assert [(row["kind"], len(row["cpus"])) for row in cpu["clusters"]] == expected
+    if len(expected) == 1:
+        assert all(row["cluster"] == 0 for row in cpu["logical"])
+    else:
+        fast_count = expected[0][1]
+        assert [row["cluster"] for row in cpu["logical"]] == [
+            0 if i < fast_count else 1 for i in range(total)
+        ]
+    assert probe_threads(cpu) == expected_threads
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        # Legacy macOS without hw.nperflevels
+        {},
+        # Missing level name on second level
+        {
+            ("sysctl", "-n", "hw.nperflevels"): ok("2\n"),
+            ("sysctl", "-n", "hw.perflevel0.name"): ok("Super\n"),
+        },
+        # Empty level name
+        {
+            ("sysctl", "-n", "hw.nperflevels"): ok("2\n"),
+            ("sysctl", "-n", "hw.perflevel0.name"): ok("   \n"),
+            ("sysctl", "-n", "hw.perflevel1.name"): ok("Performance\n"),
+        },
+        # Level counts do not sum to hw.logicalcpu
+        {
+            ("sysctl", "-n", "hw.nperflevels"): ok("2\n"),
+            ("sysctl", "-n", "hw.perflevel0.name"): ok("Super\n"),
+            ("sysctl", "-n", "hw.perflevel1.name"): ok("Performance\n"),
+            ("sysctl", "-n", "hw.perflevel1.logicalcpu"): ok("1\n"),
+        },
+        # Malformed all-efficiency names
+        {
+            ("sysctl", "-n", "hw.nperflevels"): ok("2\n"),
+            ("sysctl", "-n", "hw.perflevel0.name"): ok("Efficiency\n"),
+            ("sysctl", "-n", "hw.perflevel1.name"): ok("Efficiency\n"),
+        },
+    ],
+)
+def test_darwin_topology_falls_back_to_perflevel0(tmp_path, extra):
+    commands = {
+        ("sysctl", "-n", "hw.logicalcpu"): ok("10\n"),
+        ("sysctl", "-n", "hw.physicalcpu"): ok("10\n"),
+        ("sysctl", "-n", "hw.perflevel0.logicalcpu"): ok("4\n"),
+        ("sysctl", "-n", "hw.perflevel1.logicalcpu"): ok("6\n"),
+    }
+    commands.update(extra)
+    cpu = darwin_topology(FakeHost(tmp_path, "darwin", "arm64", commands))
+    assert [(row["kind"], len(row["cpus"])) for row in cpu["clusters"]] == [
+        ("performance", 4),
+        ("efficiency", 6),
+    ]
 
 
 class PinnedRunner(FakeRunner):
@@ -429,7 +679,15 @@ class PinnedRunner(FakeRunner):
             "rows": 4096,
             "cols": 4096,
             "weight_bytes": 9437184,
-            "points": [{"tokens": 1, "us": 100.0, "weight_Bps": self.rates[listed]}],
+            "points": [
+                {
+                    "tokens": 1,
+                    "us": 100.0,
+                    "us_q1": 98.0,
+                    "us_q3": 103.0,
+                    "weight_Bps": self.rates[listed],
+                }
+            ],
         }
         return Completed(0, json.dumps(dict(CPU_REPORT, compute=[row], cpus=cpus, skipped=[])))
 
@@ -445,7 +703,7 @@ def test_two_clusters_measure_one_token_pinned_to_each_and_to_every_cpu(tmp_path
     ]
     pinned = [argv[1:] for argv, _ in runner.calls if "--cpus" in argv]
     assert pinned == [
-        ["--cpus", "1,2", "--threads", "2", "--tokens", "1"],
+        ["--cpus", "1,2", "--threads", "1,2", "--tokens", "1"],
         ["--cpus", "0,3", "--threads", "2", "--tokens", "1"],
         ["--cpus", "0,1,2,3", "--threads", "4", "--tokens", "1"],
     ]
@@ -458,7 +716,8 @@ def test_two_clusters_measure_one_token_pinned_to_each_and_to_every_cpu(tmp_path
     ]
     assert value["sections"]["compute"]["status"] == "ok"
     assert value["sections"]["compute"]["method"].endswith(
-        "; one token pinned to each cluster and to every CPU"
+        "; one token pinned to each cluster and to every CPU, to the performance cluster's first "
+        "1, 2, 4, ... CPUs too"
     )
     assert any("pinned to each of CPUs 1,2" in line for line in lines)
 
@@ -471,3 +730,19 @@ def test_a_failed_pinned_run_is_noted_and_left_out(tmp_path):
     detail = value["sections"]["compute"]["detail"]
     assert detail.startswith("skipped MXFP4 (no CPU kernel); pinned to CPUs 0,1,2,3: ")
     assert value["sections"]["compute"]["status"] == "ok"
+
+
+def test_driver_change_reports_cleared_decode_compute(tmp_path):
+    host, files = linux_machine(tmp_path)
+    saved = json.loads(json.dumps(run(host, files, FakeRunner(replies()))[0]))
+    saved["identity"]["soft"]["gpu_driver"] = "570.00.00"
+    saved["gpus"][0]["decode_compute"] = copy.deepcopy(CPU_REPORT["compute"])
+    runner = FakeRunner(replies())
+    value, lines = run(host, files, runner, previous=saved)
+    assert executables(runner) == ["inferssd-memprobe"]
+    assert "decode_compute" not in value["gpus"][0]
+    assert (
+        "cleared saved GPU decode_compute (GPU driver changed); "
+        "run 'inferssd profile --estimate-compute' to measure it again"
+    ) in lines
+    validate(value)

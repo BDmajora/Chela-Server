@@ -62,7 +62,7 @@ constexpr const char * reader_name_fixed = "io_uring";
 #if defined(__linux__) || defined(_WIN32)
 constexpr unsigned reader_cap = 0;  // no cap
 #else
-constexpr unsigned reader_cap = 8;  // pool_ring runs at most 8 reader threads (pool-ring.cpp)
+constexpr unsigned reader_cap = ssd::io::pool_ring::max_readers;
 #endif
 
 struct options {

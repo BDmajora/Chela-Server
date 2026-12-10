@@ -27,6 +27,10 @@ struct llama_file {
 
     void read_raw(void * ptr, size_t len);
     void read_raw_unsafe(void * ptr, size_t len);
+    // Positional read; thread-safe across disjoint spans when supports_concurrent_read() is true.
+    // Optional caller-provided aligned scratch buffer avoids per-call bounce allocations when
+    // read_alignment() > 1 or the destination pointer is not directly DMA-accessible.
+    void read_raw_at(void * ptr, size_t offset, size_t len, void * scratch = nullptr, size_t scratch_size = 0);
     void read_aligned_chunk(void * dest, size_t size);
     uint32_t read_u32();
 
@@ -35,6 +39,7 @@ struct llama_file {
 
     size_t read_alignment() const;
     bool has_direct_io() const;
+    bool supports_concurrent_read() const;
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
@@ -79,3 +84,12 @@ private:
 };
 
 size_t llama_path_max();
+
+// Ask the OS to read ahead the pages that hold ROWS of a table of N_ROWS rows of ROW_BYTES bytes at
+// TABLE, a file mapping: madvise(MADV_WILLNEED) on POSIX, PrefetchVirtualMemory on Windows. Advice
+// only: rows outside the table are skipped, and without it the rows come in through page faults.
+// The pages are worked out here and the advice is given on a background thread, in the order asked,
+// so the call returns at once: the OS queues a page's read before the advice returns, so advice on
+// many pages lasts as long as the drive takes to read them. A mapping is unmapped only once the
+// advice given on it is done. False when the OS has no such advice.
+bool llama_prefetch_rows(const void * table, size_t row_bytes, int64_t n_rows, const int32_t * rows, size_t count);

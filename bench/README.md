@@ -157,6 +157,9 @@ bench/device/gate.sh --results results.xml --baseline reviewed-baseline.json \
   --output gate.json
 ```
 
+Use a new output path for each gate. The report records SHA-256 hashes of
+the baseline and result bytes used to make the decision.
+
 The gate rejects missing, duplicate, unlisted and zero test results, unexpected
 failures or skips, and a selection with no executed test. An expected failure
 that now passes also requires a baseline update in the same change. The report

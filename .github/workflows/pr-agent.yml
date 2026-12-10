@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+# The automated reviewer of pull requests. It runs on a self-hosted runner that holds the
+# reviewer and its device tools (PR_AGENT names its entry point); nothing from the pull request runs here.
+name: pr-agent
+
+on:
+  pull_request_target:
+    # edited: also when the base changes, so a pull request stacked on another one is reviewed once GitHub
+    # retargets it to main after the one below merges. A head already reviewed is not reviewed again.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  # A maintainer starts the reviewer by hand, for example on a pull request from an author without write
+  # access after reading its head commit.
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Pull request number
+        required: true
+      head:
+        description: Head commit you have read (needed when the author has no write access)
+        required: false
+
+permissions:
+  contents: read
+
+# One run per pull request at a time; a newer event waits for the current run instead of killing its device jobs.
+concurrency:
+  group: pr-agent-${{ github.event.pull_request.number || inputs.number }}
+  cancel-in-progress: false
+
+jobs:
+  pr-agent:
+    # For edited events, run only when the base branch changed (a stacked PR retargeted to main).
+    if: (github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft) && (github.event.action != 'edited' || github.event.changes.base != null)
+    runs-on: [self-hosted, pr-agent]
+    timeout-minutes: 330
+    steps:
+      - name: Review, verify and merge
+        env:
+          NUMBER: ${{ github.event.pull_request.number || inputs.number }}
+          HEAD: ${{ github.event.pull_request.head.sha || inputs.head }}
+          STARTED_BY: ${{ github.event_name == 'workflow_dispatch' && github.actor || '' }}
+        run: |
+          set -- "$NUMBER"
+          if [ -n "$HEAD" ]; then set -- "$@" --head "$HEAD"; fi
+          if [ -n "$STARTED_BY" ]; then set -- "$@" --started-by "$STARTED_BY"; fi
+          exec "$PR_AGENT" "$@"

@@ -57,7 +57,8 @@ GGML_API void ggml_gallocr_set_auto_reserve(ggml_gallocr_t galloc, bool enabled)
 // call with a worst-case graph to avoid buffer reallocations
 // not strictly required for single buffer usage: ggml_gallocr_alloc_graph will reallocate the buffers automatically if needed
 // returns false if the buffer allocation failed
-// ggml_gallocr_resrve_n_size writes the buffer sizes per galloc buffer that would be allocated by ggml_gallocr_reserve_n to sizes
+// ggml_gallocr_resrve_n_size writes the buffer sizes per galloc buffer that would be allocated by ggml_gallocr_reserve_n to sizes;
+// a buffer that several buffer ids share (one buffer type) has its size at the first of them and 0 at the others
 GGML_API bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
 GGML_API void ggml_gallocr_reserve_n_size(
     ggml_gallocr_t galloc,
@@ -65,6 +66,18 @@ GGML_API void ggml_gallocr_reserve_n_size(
     const int * node_buffer_ids,
     const int * leaf_buffer_ids,
     size_t * sizes);
+// Plan graph allocations without freeing or allocating buffers; reports per-buffer
+// required sizes (0 for aliased buffers) and optional per-buffer reallocation flags.
+// Follow with ggml_gallocr_alloc_reserved() to commit the planned buffers without
+// repeating the graph allocation pass.
+GGML_API void ggml_gallocr_probe_n_size(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids,
+    size_t * sizes,
+    bool * needs_realloc);
+GGML_API bool ggml_gallocr_alloc_reserved(ggml_gallocr_t galloc);
 GGML_API bool ggml_gallocr_reserve_n(
     ggml_gallocr_t galloc,
     struct ggml_cgraph * graph,
@@ -75,7 +88,9 @@ GGML_API bool ggml_gallocr_reserve_n(
 // returns false if using multiple buffers and a re-allocation is needed (call ggml_gallocr_reserve_n first to set the node buffers)
 GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
 
-GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
+GGML_API size_t   ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
+GGML_API uint64_t ggml_gallocr_get_buffer_epoch(ggml_gallocr_t galloc);
+GGML_API bool     ggml_gallocr_buffers_stateless(ggml_gallocr_t galloc);
 
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context

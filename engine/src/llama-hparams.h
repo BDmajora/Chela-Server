@@ -39,9 +39,27 @@ struct llama_hparams_convnext {
 #define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp
 #define LLAMA_MAX_PLE_HEADS 64 // qwen4exp
 
+// While one is alive, the memory modules this thread builds only size their tensors, as with a model loaded with
+// no_alloc. Per thread, because a model's hparams are shared by every context built from it.
+struct llama_memory_probe {
+    llama_memory_probe()  { ++depth(); }
+    ~llama_memory_probe() { --depth(); }
+    llama_memory_probe(const llama_memory_probe &) = delete;
+    llama_memory_probe & operator=(const llama_memory_probe &) = delete;
+
+    static int & depth() {
+        static thread_local int n = 0;
+        return n;
+    }
+};
+
 struct llama_hparams {
     bool vocab_only;
     bool no_alloc;
+
+    // whether a memory module sizes its tensors without allocating them
+    bool sizes_only() const { return no_alloc || llama_memory_probe::depth() > 0; }
+
     bool rope_finetuned;
     bool use_par_res;
     bool swin_norm;
@@ -49,7 +67,7 @@ struct llama_hparams {
     uint32_t n_ctx_train; // context size the model was trained on
     uint32_t n_embd;
     uint32_t n_embd_inp_enc_impl = 0;
-    uint32_t n_layer;
+    uint32_t n_layer; // the blocks of the model; the file's block_count is n_block()
     int32_t n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache
     uint32_t n_expert = 0;
     uint32_t n_expert_used = 0;
@@ -78,10 +96,30 @@ struct llama_hparams {
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_arr;
+    static constexpr std::array<uint32_t, LLAMA_MAX_LAYERS> default_kv_source() {
+        std::array<uint32_t, LLAMA_MAX_LAYERS> out{};
+        for (uint32_t il = 0; il < LLAMA_MAX_LAYERS; ++il) {
+            out[il] = il;
+        }
+        return out;
+    }
+
+    static constexpr std::array<uint32_t, LLAMA_MAX_LAYERS> default_rope_pattern() {
+        std::array<uint32_t, LLAMA_MAX_LAYERS> out{};
+        for (uint32_t il = 0; il < LLAMA_MAX_LAYERS; ++il) {
+            out[il] = 1;
+        }
+        return out;
+    }
+
+    // layer il reads the KV cache of layer kv_source_impl[il] (own cache if equal to il)
+    std::array<uint32_t, LLAMA_MAX_LAYERS> kv_source_impl = default_kv_source();
+    std::array<uint32_t, LLAMA_MAX_LAYERS> rope_pattern   = default_rope_pattern();
 
     uint32_t n_layer_dense_lead = 0;
     uint32_t n_lora_q           = 0;
     uint32_t n_lora_kv          = 0;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_ergo{};
     uint32_t n_ff_exp           = 0;
     uint32_t n_ff_shexp         = 0;
     uint32_t n_ff_chexp         = 0;
@@ -97,7 +135,8 @@ struct llama_hparams {
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
     uint32_t moe_every_n_layers   = 0;
     uint32_t moe_latent_size      = 0;
-    uint32_t nextn_predict_layers = 0;
+    uint32_t nextn_predict_layers = 0; // NextN blocks after the model's in the file
+    uint32_t n_mtp = 0; // the NextN blocks loaded (layers n_layer .. n_layer + n_mtp - 1), the MTP draft head; 0 without
 
     float f_norm_eps;
     float f_norm_rms_eps;
@@ -159,6 +198,7 @@ struct llama_hparams {
     // Kimi K3
     uint32_t n_expert_latent      = 0;
     uint32_t attn_res_block_size  = 0;
+    bool     kda_safe_gate        = false;
     float    kda_gate_lower_bound = -INFINITY;
     float    situ_beta            = 1.0f;
     float    situ_linear_beta     = 0.0f;
@@ -222,6 +262,12 @@ struct llama_hparams {
     uint32_t indexer_head_size = 0;
     uint32_t indexer_top_k     = 0;
     uint32_t indexer_kpool     = 0; // k-pool size: the indexer keys are pooled per block of this many cells
+    bool     indexer_kpool_select_tail = true;
+    // head-size slots per cached indexer row, the last one holds the pooled key (qwen4exp: 2, glm5-next: 3)
+    uint32_t indexer_kpool_row         = 2;
+    // pools are consecutive cells in sequence order (qwen4exp), not runs of consecutive positions (glm5-next)
+    bool     indexer_kpool_by_order    = true;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl;
 
     // DeepSeek-V4.1 (LLM_ARCH_DEEPSEEK41). Field names follow upstream so the model code ports as is;
     // this fork's own DEEPSEEK4 port does not read them.
@@ -232,6 +278,7 @@ struct llama_hparams {
     uint32_t dsv4_hash_layer_count     = 0;
     float    dsv4_compress_rope_base   = 0.0f;
     float    dsv4_hc_eps               = 0.0f;
+    float    hc_magnitude              = 0.0f;
     std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
 
     // Qwen4Exp low-rank hyper-connections and n-gram PLE.
@@ -277,6 +324,20 @@ struct llama_hparams {
 
     // gemma4 per-layer embedding
     uint32_t n_embd_per_layer = 0;
+
+    // DFlash / DFlash2 / DSpark block-diffusion draft models
+    uint32_t dflash_block_size       = 16;
+    uint32_t dflash_conv_kernel_size = 0;
+    uint32_t dflash_conv_group_size  = 0;
+    uint32_t dflash_selector_rank    = 0;
+    uint32_t dflash_selector_top_k   = 0;
+    uint32_t dflash_ffn_op           = 0; // llm_ffn_op_type (default LLM_FFN_SILU)
+    bool     dflash_softcap_post     = false;
+    bool     dflash_context_mix      = false;
+    bool     dspark_sample_from_anchor = true;
+    bool     dspark_has_confidence   = false;
+    bool     dspark_f_rnn            = false;
+    std::array<bool, LLAMA_MAX_LAYERS> rope_disabled_layers = {};
 
     // needed by encoder-decoder models (e.g. T5, FLAN-T5)
     // ref: https://github.com/ggml-org/llama.cpp/pull/8141
@@ -360,6 +421,15 @@ struct llama_hparams {
     // dimension of the recurrent state embeddings
     uint32_t n_embd_s() const;
 
+    // the blocks of the file, which per-block metadata covers: the model's and its NextN blocks
+    uint32_t n_block() const;
+
+    // the layers loaded: the model's and the MTP head's
+    uint32_t n_layer_all() const { return n_layer + n_mtp; }
+
+    // the hidden state of a token an MTP head reads: the residual before the final norm, all hc streams of qwen4exp
+    uint32_t n_embd_h() const { return n_embd * (dsv4_hc_mult > 1 ? dsv4_hc_mult : 1); }
+
     // whether or not the given layer is recurrent (for hybrid models)
     bool is_recurrent(uint32_t il) const;
 
@@ -374,10 +444,14 @@ struct llama_hparams {
     // note: currently only support if either all or none of the layers are MLA
     bool is_mla() const;
 
+    bool is_indexer_full(uint32_t il) const;
+
     uint32_t n_embd_head_k_mla() const;
     uint32_t n_embd_head_v_mla() const;
 
     bool has_kv(uint32_t il) const;
+    uint32_t kv_source(uint32_t il) const;
+    bool has_rope(uint32_t il) const;
 
     // number of layers for which has_kv() returns true
     uint32_t n_layer_kv() const;

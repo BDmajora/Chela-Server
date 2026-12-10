@@ -2,6 +2,12 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit 
 project("llama.cpp" C CXX)
 include(CheckIncludeFileCXX)
 
+# The sources are C++17: under C++20, std::filesystem::path::u8string() returns std::u8string.
+# cxx_std_17 is only a minimum, so a compiler that defaults to C++20 (GCC 16) gets no -std flag.
+# Set here rather than in the top-level CMakeLists.txt so that building engine/ directly gets it too.
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 #set(CMAKE_WARN_DEPRECATED YES)
 set(CMAKE_WARN_UNUSED_CLI YES)
 
@@ -120,6 +126,7 @@ option(LLAMA_LLGUIDANCE "llama-common: include LLGuidance library for structured
 # Required for relocatable CMake package
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-info.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/common.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/win-app.cmake)
 
 if (NOT DEFINED LLAMA_BUILD_NUMBER)
     set(LLAMA_BUILD_NUMBER        ${BUILD_NUMBER})
@@ -203,12 +210,13 @@ endif()
 
 if (GGML_CUDA)
     # ggml selects architectures in its own directory. The sibling native tools
-    # and tests also compile CUDA, so expose that language/toolkit at their
-    # common engine ancestor without changing the selected architectures.
+    # and tests also use CUDA, so expose the toolkit and those architectures at
+    # their common engine ancestor. The language is enabled only where CUDA is
+    # compiled: on Windows its platform module sets MSVC's link conventions for
+    # every language of the directory.
     if (TARGET ggml-cuda AND NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         get_target_property(CMAKE_CUDA_ARCHITECTURES ggml-cuda CUDA_ARCHITECTURES)
     endif()
-    enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
 endif()
 
@@ -240,6 +248,8 @@ endif()
 if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
     add_subdirectory(tools)
 endif()
+
+llama_apply_app_manifests()
 
 # Automatically add all files from the 'licenses' directory
 file(GLOB EXTRA_LICENSES "${CMAKE_CURRENT_SOURCE_DIR}/licenses/LICENSE-*")

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <locale>
@@ -75,10 +76,10 @@ result<std::vector<uint32_t>> cpu_list(const std::string & text) {
 }
 
 const std::set<std::string> & cost_names() {
-    static const std::set<std::string> names = { "cpu_fixed_us",   "cpu_route_us",      "gpu_fixed_us",
-                                                 "gpu_route_us",   "gpu_host_fixed_us", "gpu_host_route_us",
-                                                 "link_gbps",      "pageable_gbps",     "drive_gbps",
-                                                 "drive_fixed_us", "gpu_token_us" };
+    static const std::set<std::string> names = { "cpu_fixed_us",      "cpu_route_us",  "dram_gbps",
+                                                 "gpu_fixed_us",      "gpu_route_us",  "gpu_host_fixed_us",
+                                                 "gpu_host_route_us", "link_gbps",     "pageable_gbps",
+                                                 "drive_gbps",        "drive_fixed_us", "gpu_token_us" };
     return names;
 }
 
@@ -308,8 +309,8 @@ std::string scope_name(uint32_t scope) {
 
 const std::vector<descriptor> & registry() {
     static const std::vector<descriptor> entries = {
-#define SSD_SETTING(key, type, low, high, literal, unit, producer, scope, description) \
-    { key, kind::type, low##ULL, high##ULL, literal, unit, producer, scope, description },
+#define SSD_SETTING(key, type, low, high, literal, unit, producer, scope, backend, description) \
+    { key, kind::type, low##ULL, high##ULL, literal, unit, producer, scope, backend, description },
 #include "registry.def"
 #undef SSD_SETTING
     };
@@ -327,8 +328,7 @@ const uint64_t * snapshot::integer(const std::string & key) const noexcept {
 }
 
 const std::vector<std::string> * snapshot::sources() const noexcept {
-    const auto * v = find("expert.source");
-    return v ? std::get_if<std::vector<std::string>>(&v->data) : nullptr;
+    return paths("expert.source");
 }
 
 const std::vector<std::string> * snapshot::paths(const std::string & key) const noexcept {
@@ -375,7 +375,15 @@ result<snapshot> parse(const std::string &                 text,
         }
         auto apply = [&](const std::string & key, const std::string & literal, const std::string & origin,
                          const std::string & location, const std::string & receipt) -> result<void> {
-            where          = key + " (" + location + ")";
+            where = key + " (" + location + ")";
+            if (origin == "file" && key == "prefill.cpu_max_tokens") {
+                const auto value = number(literal, 0, UINT32_MAX);
+                if (!value) {
+                    return { value.code, where + ": " + value.error };
+                }
+                std::fprintf(stderr, "%s: ignoring retired setting\n", where.c_str());
+                return {};
+            }
             const auto * d = describe(key);
             if (!d) {
                 return { status::invalid, where + ": unknown key" };
@@ -503,6 +511,7 @@ result<std::string> schema_json() noexcept {
             out += json::quote(d.key) + ":{\"description\":" + json::quote(d.description) +
                    ",\"kind\":" + json::quote(type) + ",\"unit\":" + json::quote(d.unit) +
                    ",\"producer\":" + json::quote(d.producer) + ",\"scope\":" + json::quote(scope_name(d.scope)) +
+                   (*d.backend ? ",\"backend\":" + json::quote(d.backend) : std::string()) +
                    ",\"cli\":" + json::quote(cli_option(d.key)) +
                    ",\"default_literal\":" + json::quote(d.default_literal);
             if (d.type == kind::integer) {

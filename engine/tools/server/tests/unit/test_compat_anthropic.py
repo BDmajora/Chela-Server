@@ -41,6 +41,23 @@ def vision_server():
 
 # Basic message tests
 
+def test_non_evicting_messages_rotate_empty_slots():
+    server.n_slots = 2
+    server.server_slots = True
+    server.start()
+    body = {"model": "test", "messages": [{"role": "user", "content": "Say hello"}], "max_tokens": 2}
+    for _ in range(2):
+        result = server.make_request("POST", "/v1/messages", data=body,
+                                     headers={"X-WiCi-Side-Job": "non-evicting"})
+        assert result.status_code == 200
+    # Each side job leaves its slot empty. LRU must give the second request
+    # the other slot, rather than repeatedly returning the first empty one.
+    slots = server.make_request("GET", "/slots")
+    assert slots.status_code == 200
+    assert len(slots.body) == 2
+    assert all("id_task" in slot for slot in slots.body)
+
+
 def test_anthropic_messages_basic():
     """Test basic Anthropic messages endpoint"""
     server.start()

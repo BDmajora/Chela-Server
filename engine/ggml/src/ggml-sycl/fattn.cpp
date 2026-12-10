@@ -182,7 +182,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_NONE;
     }
 
-    if (mask && mask->ne[2] != 1) {
+    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1)) {
         return BEST_FATTN_KERNEL_NONE;
     }
 

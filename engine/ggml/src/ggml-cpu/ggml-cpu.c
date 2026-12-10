@@ -543,6 +543,7 @@ struct ggml_compute_state {
     ggml_thread_t thrd;
     int  last_graph;
     bool pending;
+    bool left_out; // the last graph ran on fewer threads than this one's index
 #endif
     bool cpumask[GGML_MAX_N_THREADS];
     struct ggml_threadpool * threadpool;
@@ -2116,6 +2117,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
             } break;
+        case GGML_OP_LIGHTNING_INDEXER_SELECT:
+            {
+                ggml_compute_forward_lightning_indexer_select(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2298,6 +2303,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_TURBO_WHT:
         case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_LIGHTNING_INDEXER_SELECT:
             {
                 n_tasks = n_threads;
             } break;
@@ -2384,11 +2390,22 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_GET_ROWS:
+            {
+                // Parallelize large row gathers (prefill embeddings, Engram, PLE) across threads while
+                // keeping tiny decode/router gathers single-threaded to avoid thread-launch overhead.
+                const int64_t nr = ggml_nelements(node->src[1]);
+                const int64_t n_bytes = ggml_nbytes(node);
+                const int64_t min_bytes_per_task = 64 * 1024;
+                if (n_threads > 1 && nr >= 2 && n_bytes >= 2 * min_bytes_per_task) {
+                    const int64_t tasks = MIN(nr, n_bytes / min_bytes_per_task);
+                    n_tasks = (int) MIN((int64_t) n_threads, tasks);
+                } else {
+                    n_tasks = 1;
+                }
+            } break;
         case GGML_OP_SET_ROWS:
             {
-                // FIXME: get_rows can use additional threads, but the cost of launching additional threads
-                // decreases performance with GPU offloading
-                //n_tasks = n_threads;
+                // Duplicate destination row indices in src1 would race across threads.
                 n_tasks = 1;
             } break;
         case GGML_OP_SCALE:
@@ -3002,11 +3019,15 @@ struct ggml_cplan ggml_graph_plan(
                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK)*n_tasks;
 
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
-                        // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
-                        size_t n_chunks = n_tasks;
-                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+                        // Per-thread: cache-line-aligned partials [neq2][2+DV] + Q_q [neq2] + V32 scratch
+                        size_t n_chunks       = n_tasks;
+                        size_t partial_stride = GGML_PAD((size_t)(2 + DV), GGML_FA_DECODE_ALIGN_F32);
+                        size_t q_stride       = GGML_PAD((size_t)DK, GGML_FA_DECODE_ALIGN_F32);
+                        size_t v_stride       = GGML_PAD((size_t)DV, GGML_FA_DECODE_ALIGN_F32);
+                        size_t decode         = sizeof(float)*n_chunks*((size_t)neq2*(partial_stride + q_stride) + v_stride);
+                        size_t legacy         = sizeof(float)*n_tasks*(DK + 2*DV + CACHE_LINE_SIZE/sizeof(float));
 
-                        cur += MAX(prefill, decode);
+                        cur += MAX(prefill, MAX(decode, legacy));
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
@@ -3043,6 +3064,19 @@ struct ggml_cplan ggml_graph_plan(
                         // temp buffer for dequantizing lightning indexer keys
                         const int64_t ne10 = node->src[1]->ne[0];
                         cur += sizeof(float)*ne10*n_tasks;
+                    } break;
+                case GGML_OP_LIGHTNING_INDEXER_SELECT:
+                    {
+                        const int64_t idx_dim   = node->src[0]->ne[0];
+                        const int64_t n_pool    = node->src[1]->ne[2];
+                        const int32_t n_top     = ggml_get_op_params_i32(node, 0);
+                        const bool    need_mask = node->src[3]->type == GGML_TYPE_I32;
+                        const size_t  mask_row  = need_mask ? GGML_PAD(ggml_row_size(GGML_TYPE_F16, n_pool), 64) : 0;
+                        const size_t  score_row = GGML_PAD(ggml_row_size(GGML_TYPE_F32, n_pool), 64);
+                        const size_t  topk_row  = GGML_PAD(ggml_row_size(GGML_TYPE_I32, n_top), 64);
+                        const size_t  elem_max  = (size_t) (idx_dim > n_pool ? idx_dim : n_pool);
+                        const size_t  stage_row = GGML_PAD(elem_max * sizeof(float) + 256, 64);
+                        cur = 256 + (size_t) n_tasks * (mask_row + score_row + topk_row + stage_row);
                     } break;
                 case GGML_OP_COUNT:
                     {
@@ -3143,6 +3177,7 @@ static inline bool ggml_graph_compute_thread_ready(struct ggml_compute_state * s
     int n_threads = n_graph & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_graph != state->last_graph) {
         state->pending    = (state->ith < n_threads);
+        state->left_out   = !state->pending;
         state->last_graph = n_graph;
         return true;
     }
@@ -3179,7 +3214,8 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state * 
 static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state * state) {
     struct ggml_threadpool * threadpool = state->threadpool;
 
-    if (ggml_graph_compute_poll_for_work(state)) {
+    // A thread the last graph left out waits without polling: its CPU goes to whatever else runs meanwhile.
+    if (!state->left_out && ggml_graph_compute_poll_for_work(state)) {
         ggml_graph_compute_thread_sync(state);
         return state->pending;
     }
@@ -3342,6 +3378,12 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
 }
 
 struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp) {
+#if defined(_WIN32)
+    if (ggml_thread_cpumask_is_valid(tpp->cpumask) && GetActiveProcessorGroupCount() > 1) {
+        GGML_LOG_ERROR("Explicit CPU pinning is unsupported on Windows with multiple processor groups. Use an unpinned threadpool.\n");
+        return NULL;
+    }
+#endif
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
@@ -3354,6 +3396,44 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
+
+#ifndef GGML_USE_OPENMP
+    if (threadpool != NULL && n_threads > threadpool->n_threads) {
+        GGML_LOG_WARN("cplan requested more threads (%d) than available (%d)\n", n_threads, threadpool->n_threads);
+        n_threads = threadpool->n_threads;
+    }
+#endif
+
+    if (n_threads == 1) {
+        // Run single-threaded graphs directly on the calling thread without locking or
+        // broadcasting a shared threadpool (avoiding wakeup storms on idle workers) or
+        // allocating a disposable threadpool.
+        struct ggml_threadpool local_tp;
+        memset(&local_tp, 0, sizeof(local_tp));
+
+        struct ggml_compute_state local_state;
+        memset(&local_state, 0, sizeof(local_state));
+        local_state.threadpool = &local_tp;
+        local_state.ith        = 0;
+
+        local_tp.cgraph           = cgraph;
+        local_tp.cplan            = cplan;
+        local_tp.n_graph          = 1;
+        local_tp.n_barrier        = 0;
+        local_tp.n_barrier_passed = 0;
+        local_tp.current_chunk    = 0;
+        local_tp.abort            = -1;
+        local_tp.workers          = &local_state;
+        local_tp.n_threads        = 1;
+        local_tp.ec               = GGML_STATUS_SUCCESS;
+
+        ggml_graph_compute_thread(&local_state);
+
+        // don't leave affinity set on the main thread
+        clear_numa_thread_affinity();
+
+        return local_tp.ec;
+    }
 
     bool disposable_threadpool = false;
 

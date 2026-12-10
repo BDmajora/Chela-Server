@@ -1064,7 +1064,7 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
             ctx->n_threads,
             &chunk->tokens_audio->batch_f32,
             ctx->image_embd_v.data());
-        return ok ? 0 : 1;
+        return ok ? 0 : (clip_last_alloc_failed(ctx->ctx_a) ? 2 : 1);
     }
 
     LOG_ERR("%s: unknown chunk type %d\n", __func__, (int)chunk->type);
@@ -1095,6 +1095,9 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
                 ctx->n_threads,
                 entries[i].get(),
                 ctx->image_embd_v.data() + i*n_mmproj_embd*n_tokens_per_image);
+            if (!ok) {
+                break;
+            }
         }
     } else {
         ok = clip_image_batch_encode(
@@ -1104,7 +1107,7 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
             ctx->image_embd_v.data());
     }
 
-    return ok ? 0 : 1;
+    return ok ? 0 : (clip_last_alloc_failed(ctx_clip) ? 2 : 1);
 }
 
 float * mtmd_get_output_embd(mtmd_context * ctx) {

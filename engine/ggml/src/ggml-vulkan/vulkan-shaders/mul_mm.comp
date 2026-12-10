@@ -97,6 +97,8 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    uint padded_N;
+    uint a_offset;
 #endif
 } p;
 
@@ -240,7 +242,7 @@ void main() {
 #ifdef MUL_MAT_ID
         expert_idx * (p.batch_stride_a / LOAD_VEC_A) +
 #else
-        batch_idx_a * (p.batch_stride_a / LOAD_VEC_A) +
+        p.a_offset / LOAD_VEC_A + batch_idx_a * (p.batch_stride_a / LOAD_VEC_A) +
 #endif
         (ir * BM * p.stride_a + start_k) / LOAD_VEC_A;
 #ifdef MUL_MAT_ID

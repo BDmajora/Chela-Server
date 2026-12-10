@@ -1625,6 +1625,294 @@ static void test_convert_responses_to_chatcmpl() {
         assert_equals(false, result.contains("max_output_tokens"));
         assert_equals(100, result.at("max_tokens").get<int>());
     }
+
+    // An output without a call_id (the ChatGPT app adds its open-Page snapshot to every later turn this way)
+    // answers no call: it goes in as user text, and every chat template in the repository renders it.
+    {
+        json input = json::parse(R"({
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hello."}]},
+                {"type": "function_call_output", "id": "fco_1", "namespace": "agent", "name": "codex_apps_open_page",
+                 "output": "{\"page_id\":null}"},
+                {"type": "function_call_output", "id": "fco_2", "call_id": "", "name": "snapshot",
+                 "output": [{"type": "input_text", "text": "part 1"}, {"type": "input_image", "image_url": "x"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "and now?"}]}
+            ],
+            "model": "test-model"
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+
+        const json & msgs = result.at("messages");
+        assert_equals((size_t)5, msgs.size());
+        assert_equals(std::string("user"), msgs[2].at("role").get<std::string>());
+        assert_equals(std::string("[tool_result without a matching tool_call: agent::codex_apps_open_page]\n{\"page_id\":null}"),
+            msgs[2].at("content")[0].at("text").get<std::string>());
+        assert_equals(std::string("user"), msgs[3].at("role").get<std::string>());
+        assert_equals(std::string("[tool_result without a matching tool_call: snapshot]\npart 1\n[Unsupported input_image]"),
+            msgs[3].at("content")[0].at("text").get<std::string>());
+        assert_equals(std::string("user"), msgs[4].at("role").get<std::string>());
+
+        for (const char * path : {"models/templates/unsloth-Qwen3.6-35B-A3B.jinja", "models/templates/google-gemma-4-31B-it.jinja",
+                                  "models/templates/deepseek-ai-DeepSeek-V4.1.jinja", "models/templates/muse-spark.jinja"}) {
+            auto tmpls = read_templates(path);
+            common_chat_templates_inputs inputs;
+            inputs.messages = common_chat_msgs_parse_oaicompat(msgs);
+            const std::string prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+            assert_equals(true, prompt.find("agent::codex_apps_open_page]") != std::string::npos);
+            assert_equals(true, prompt.find("and now?") != std::string::npos);
+        }
+    }
+
+    // Tools that additional_tools input items declare (Codex sends the tools of its Responses Lite models this
+    // way, again in later turns) join the request's tools once each; the items themselves are no messages. A custom
+    // tool becomes a function of one string argument, "input" (see test-server-responses-custom-tools).
+    {
+        json input = json::parse(R"({
+            "input": [
+                {"type": "additional_tools", "role": "developer", "tools": [
+                    {"type": "namespace", "name": "functions", "description": "", "tools": [
+                        {"type": "function", "name": "exec_command", "description": "Run a command.",
+                         "parameters": {"type": "object", "properties": {}}},
+                        {"type": "custom", "name": "apply_patch", "description": "Edit files."}
+                    ]}
+                ]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "additional_tools", "role": "developer", "tools": [
+                    {"type": "namespace", "name": "functions", "description": "", "tools": [
+                        {"type": "function", "name": "exec_command", "description": "A later copy.",
+                         "parameters": {"type": "object", "properties": {}}}
+                    ]},
+                    {"type": "function", "name": "get_goal", "description": "Read the goal.",
+                     "parameters": {"type": "object", "properties": {}}}
+                ]}
+            ],
+            "model": "test-model",
+            "tool_choice": "auto"
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+
+        assert_equals((size_t)1, result.at("messages").size());
+        const json & tools = result.at("tools");
+        assert_equals((size_t)3, tools.size());
+        assert_equals(std::string("functions::exec_command"), tools[0].at("function").at("name").get<std::string>());
+        assert_equals(std::string("Run a command."), tools[0].at("function").at("description").get<std::string>());
+        assert_equals(std::string("functions::apply_patch"), tools[1].at("function").at("name").get<std::string>());
+        assert_equals(std::string("string"),
+                      tools[1].at("function").at("parameters").at("properties").at("input").at("type").get<std::string>());
+        assert_equals(std::string("get_goal"), tools[2].at("function").at("name").get<std::string>());
+        assert_equals(std::string("auto"), result.at("tool_choice").get<std::string>());
+        assert_equals(json::array({"functions::apply_patch"}).dump(), result.at(SERVER_CUSTOM_TOOLS).dump());
+    }
+}
+
+// Codex sends its instructions and several developer messages at the start, another developer message at the start
+// of a later turn, and now and then one inside a tool-call loop. They are converted as CC Switch's Codex proxy
+// converts them for Chat Completions: the leading ones become one system message (two when some of them hold the
+// user's context, see test_responses_user_context), a later one that a user message follows becomes a user message
+// where it stands, and any other later one joins a second system message, after the app's own.
+static void test_responses_system_messages() {
+    LOG_DBG("%s\n", __func__);
+
+    const auto message = [](const char * role, const char * text) {
+        return json{ { "type", "message" }, { "role", role },
+                     { "content", json::array({ { { "type", role == std::string("assistant") ? "output_text" : "input_text" },
+                                                  { "text", text } } }) } };
+    };
+    json turn1 = json::array({
+        { { "type", "message" }, { "role", "developer" }, { "content", json::array({
+            { { "type", "input_text" }, { "text", "App context." } }, { { "type", "input_text" }, { "text", "Skills." } } }) } },
+        message("developer", "  "),
+        message("user", "<environment_context>cwd</environment_context>"),
+        message("developer", "<time_context>today</time_context>"),
+        message("user", "who are you"),
+    });
+    const auto convert = [](const json & input) {
+        return server_chat_convert_responses_to_chatcmpl(
+                   json{ { "instructions", "Base instructions." }, { "input", input }, { "model", "test-model" } })
+            .at("messages");
+    };
+
+    const json msgs1 = convert(turn1);
+    assert_equals((size_t)4, msgs1.size());
+    assert_equals(std::string("system"), msgs1[0].at("role").get<std::string>());
+    assert_equals(std::string("Base instructions.\n\nApp context.\n\nSkills."), msgs1[0].at("content").get<std::string>());
+    assert_equals(std::string("user"), msgs1[2].at("role").get<std::string>());
+    assert_equals(std::string("<time_context>today</time_context>"), msgs1[2].at("content").get<std::string>());
+
+    // a later turn opened by a developer message: the earlier request stays a prefix
+    json turn2 = turn1;
+    turn2.push_back(message("assistant", "I am Codex."));
+    turn2.push_back(message("developer", "Permissions: read-only"));
+    turn2.push_back(message("user", "list files"));
+    const json msgs2 = convert(turn2);
+    assert_equals((size_t)7, msgs2.size());
+    for (size_t i = 0; i < msgs1.size(); i++) {
+        assert_equals(msgs1[i].dump(), msgs2[i].dump());
+    }
+    assert_equals(std::string("user"), msgs2[5].at("role").get<std::string>());
+    assert_equals(std::string("Permissions: read-only"), msgs2[5].at("content").get<std::string>());
+
+    // a developer notice inside a tool-call loop joins a second system message, so the loop stays one turn and the
+    // app's own system message stays the same
+    json turn3 = turn2;
+    turn3.push_back({ { "type", "function_call" }, { "call_id", "call_1" }, { "name", "shell" }, { "arguments", "{}" } });
+    turn3.push_back({ { "type", "function_call_output" }, { "call_id", "call_1" }, { "output", "a.txt" } });
+    turn3.push_back(message("developer", "<image_resize_notice>resized</image_resize_notice>"));
+    turn3.push_back(message("assistant", "One file."));
+    const json msgs3 = convert(turn3);
+    assert_equals((size_t)11, msgs3.size());
+    assert_equals(std::string("Base instructions.\n\nApp context.\n\nSkills."), msgs3[0].at("content").get<std::string>());
+    assert_equals(std::string("system"), msgs3[1].at("role").get<std::string>());
+    assert_equals(std::string("<image_resize_notice>resized</image_resize_notice>"), msgs3[1].at("content").get<std::string>());
+    assert_equals(std::string("tool"), msgs3[9].at("role").get<std::string>());
+    assert_equals(std::string("assistant"), msgs3[10].at("role").get<std::string>());
+
+    // templates that take one system message at the start render the first turn; Qwen3.6's dropped the third
+    // leading developer message and the later one
+    for (const char * path : { "models/templates/Qwen-Qwen3.8-Flash-Next.jinja", "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
+                               "models/templates/unsloth-Qwen3.8-Flash-Next.jinja", "models/templates/Qwen3.5-4B.jinja",
+                               "models/templates/unsloth-Qwen3.6-35B-A3B.jinja" }) {
+        auto tmpls = read_templates(path);
+        common_chat_templates_inputs inputs;
+        inputs.messages          = common_chat_msgs_parse_oaicompat(msgs1);
+        const std::string prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        const size_t leading  = prompt.find("Base instructions.\n\nApp context.\n\nSkills.<|im_end|>\n");
+        const size_t env      = prompt.find("<|im_start|>user\n<environment_context>cwd</environment_context><|im_end|>\n");
+        const size_t time     = prompt.find("<|im_start|>user\n<time_context>today</time_context><|im_end|>\n");
+        const size_t question = prompt.find("<|im_start|>user\nwho are you<|im_end|>\n");
+        assert_equals((size_t)0, prompt.find("<|im_start|>system\n"));
+        assert_equals(std::string::npos, prompt.find("<|im_start|>system", 1));
+        assert_equals(true, leading != std::string::npos && leading < env && env != std::string::npos && env < time &&
+                                time != std::string::npos && time < question && question != std::string::npos);
+    }
+}
+
+// Codex's leading developer messages become two system messages, cut before the first part that depends on the user
+// (display mode, skills, permissions, chosen mode, deferred tools), and the request says so: the templates put the
+// second after the app's instructions and the tools, so every user of the app shares the prompt up to it. No part
+// moves: a later part of the app's (multi_agent_mode) stays after the ones before it.
+static void test_responses_user_context() {
+    LOG_DBG("%s\n", __func__);
+
+    const auto developer = [](std::vector<const char *> texts) {
+        json content = json::array();
+        for (const char * text : texts) {
+            content.push_back({ { "type", "input_text" }, { "text", text } });
+        }
+        return json{ { "type", "message" }, { "role", "developer" }, { "content", content } };
+    };
+    const auto user = [](const char * text) {
+        return json{ { "type", "message" }, { "role", "user" },
+                     { "content", json::array({ { { "type", "input_text" }, { "text", text } } }) } };
+    };
+    const json tools = json::array({ { { "type", "function" }, { "name", "exec_command" }, { "description", "Run a command." },
+                                       { "parameters", { { "type", "object" }, { "properties", json::object() } } } } });
+    const json input = json::array({
+        developer({ "You are Codex." }),
+        developer({ "<app-context>\nDisplay mode.</app-context>", "<skills_instructions>\nSkills.</skills_instructions>",
+                    "<permissions instructions>\nSandbox.</permissions instructions>",
+                    "<collaboration_mode>Default.</collaboration_mode>", "<tools>\nDeferred.</tools>" }),
+        developer({ "<multi_agent_role>Root.</multi_agent_role>" }),
+        user("<environment_context>cwd</environment_context>"),
+        user("hi"),
+    });
+
+    const json body = server_chat_convert_responses_to_chatcmpl(json{ { "input", input }, { "model", "test-model" }, { "tools", tools } });
+    const json & msgs = body.at("messages");
+    assert_equals((size_t)4, msgs.size());
+    assert_equals(std::string("You are Codex."), msgs[0].at("content").get<std::string>());
+    assert_equals(std::string("system"), msgs[1].at("role").get<std::string>());
+    assert_equals(std::string("<app-context>\nDisplay mode.</app-context>\n\n<skills_instructions>\nSkills.</skills_instructions>\n\n"
+                              "<permissions instructions>\nSandbox.</permissions instructions>\n\n<collaboration_mode>Default.</collaboration_mode>\n\n"
+                              "<tools>\nDeferred.</tools>\n\n<multi_agent_role>Root.</multi_agent_role>"),
+                  msgs[1].at("content").get<std::string>());
+    assert_equals(true, json_value(body, SERVER_USER_CONTEXT_SYSTEM_MESSAGE, false));
+
+    // without such parts the leading messages stay one system message and the request says nothing
+    const json plain = server_chat_convert_responses_to_chatcmpl(
+        json{ { "input", json::array({ developer({ "You are Codex.", "<multi_agent_role>Root.</multi_agent_role>" }), user("hi") }) },
+              { "model", "test-model" } });
+    assert_equals((size_t)2, plain.at("messages").size());
+    assert_equals(false, plain.contains(SERVER_USER_CONTEXT_SYSTEM_MESSAGE));
+
+    // Gemma 4 renders the second message in a system turn after the one with the app's instructions and the tools;
+    // Qwen3.6 puts the tools first and the two system messages after them, in the order sent
+    for (const char * path : { "models/templates/google-gemma-4-31B-it.jinja", "models/templates/unsloth-Qwen3.6-35B-A3B.jinja" }) {
+        auto tmpls = read_templates(path);
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(msgs);
+        inputs.tools    = common_chat_tools_parse_oaicompat(body.at("tools"));
+        const std::string prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        const size_t app     = prompt.find("You are Codex.");
+        const size_t tool    = prompt.find("exec_command");
+        const size_t context = prompt.find("<app-context>");
+        const size_t env     = prompt.find("<environment_context>cwd</environment_context>");
+        assert_equals(true, app != std::string::npos && tool != std::string::npos && context != std::string::npos &&
+                                env != std::string::npos && app < context && tool < context && context < env);
+        const size_t role = prompt.find("<multi_agent_role>Root.</multi_agent_role>");
+        assert_equals(true, role != std::string::npos && context < role && role < env);
+    }
+}
+
+// Claude Code puts system messages in the conversation too, such as its system reminders after the user's message.
+// They are converted as CC Switch converts Claude requests for models that take no system message mid-conversation:
+// the leading one stays, a later one becomes a user message where it stands, and one between an assistant's tool
+// calls and their results moves right after the results.
+static void test_anthropic_system_messages() {
+    LOG_DBG("%s\n", __func__);
+
+    const auto convert = [](const json & messages) {
+        return server_chat_convert_anthropic_to_oai(json{
+                   { "model", "test-model" },
+                   { "max_tokens", 64 },
+                   { "system", json::array({ { { "type", "text" }, { "text", "You are a Claude agent." } } }) },
+                   { "messages", messages } })
+            .at("messages");
+    };
+    json turn1 = json::array({
+        { { "role", "user" }, { "content", json::array({ { { "type", "text" }, { "text", "hi" } } }) } },
+        { { "role", "system" }, { "content", "<system-reminder>env</system-reminder>" } },
+    });
+    const json msgs1 = convert(turn1);
+    assert_equals((size_t)3, msgs1.size());
+    assert_equals(std::string("system"), msgs1[0].at("role").get<std::string>());
+    assert_equals(std::string("user"), msgs1[2].at("role").get<std::string>());
+    assert_equals(std::string("<system-reminder>env</system-reminder>"), msgs1[2].at("content").get<std::string>());
+
+    // tool calls stay next to their results, and an empty system message is dropped
+    json turn2 = turn1;
+    turn2.push_back({ { "role", "assistant" }, { "content", json::array({
+        { { "type", "tool_use" }, { "id", "a" }, { "name", "f" }, { "input", json::object() } },
+        { { "type", "tool_use" }, { "id", "b" }, { "name", "f" }, { "input", json::object() } } }) } });
+    turn2.push_back({ { "role", "system" }, { "content", "between" } });
+    turn2.push_back({ { "role", "user" }, { "content", json::array({
+        { { "type", "tool_result" }, { "tool_use_id", "a" }, { "content", "1" } },
+        { { "type", "tool_result" }, { "tool_use_id", "b" }, { "content", "2" } } }) } });
+    turn2.push_back({ { "role", "system" }, { "content", "" } });
+    turn2.push_back({ { "role", "user" }, { "content", "next" } });
+    const json msgs2 = convert(turn2);
+    assert_equals((size_t)8, msgs2.size());
+    for (size_t i = 0; i < msgs1.size(); i++) {
+        assert_equals(msgs1[i].dump(), msgs2[i].dump());
+    }
+    const std::vector<std::string> roles = { "system", "user", "user", "assistant", "tool", "tool", "user", "user" };
+    for (size_t i = 0; i < roles.size(); i++) {
+        assert_equals(roles[i], msgs2[i].at("role").get<std::string>());
+    }
+    assert_equals(std::string("between"), msgs2[6].at("content").get<std::string>());
+
+    for (const char * path : { "models/templates/Qwen-Qwen3.8-Flash-Next.jinja", "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
+                               "models/templates/unsloth-Qwen3.8-Flash-Next.jinja", "models/templates/unsloth-Qwen3.6-35B-A3B.jinja" }) {
+        auto tmpls = read_templates(path);
+        common_chat_templates_inputs inputs;
+        inputs.messages          = common_chat_msgs_parse_oaicompat(msgs1);
+        const std::string prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals(true, prompt.find("<|im_start|>user\nhi<|im_end|>\n<|im_start|>user\n<system-reminder>env</system-reminder><|im_end|>\n") !=
+                                std::string::npos);
+    }
 }
 
 static void test_muse_spark_peg_parsers(bool detailed_debug) {
@@ -1634,18 +1922,22 @@ static void test_muse_spark_peg_parsers(bool detailed_debug) {
         auto tmpls = read_templates("models/templates/muse-spark.jinja");
         common_chat_templates_inputs inputs;
         inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
-        inputs.enable_thinking = false;
         common_chat_msg system;
         system.role = "system";
         system.content = "Answer concisely.";
         inputs.messages = { system, message_user_parts };
+        // Muse always thinks; reasoning_effort sets how much, xhigh unless the request names another
         auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
         assert_equals(true, prompt.find("Answer concisely.") != std::string::npos);
         assert_equals(true, prompt.find("<|start|>user<|message|>Heythere<|eot|>") != std::string::npos);
-        assert_equals(true, string_ends_with(prompt, "<|start|>assistant to=user<|message|>"));
-        assert_equals(false, prompt.find("private reasoning and tool planning") != std::string::npos);
+        assert_equals(true, string_ends_with(prompt, "<|start|>assistant"));
+        assert_equals(true, prompt.find("private reasoning and tool planning") != std::string::npos);
+        assert_equals(true, prompt.find("Reasoning strength: 512.") != std::string::npos);
+        inputs.chat_template_kwargs["reasoning_effort"] = "\"low\"";
+        prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals(true, prompt.find("Reasoning strength: 8.") != std::string::npos);
+        inputs.chat_template_kwargs.erase("reasoning_effort");
 
-        inputs.enable_thinking = true;
         inputs.tools = { special_function_tool };
         inputs.parallel_tool_calls = true;
         common_chat_msg call;
@@ -1670,6 +1962,49 @@ static void test_muse_spark_peg_parsers(bool detailed_debug) {
             assert_equals(true, prompt.find(expected) != std::string::npos);
         }
     }
+    // K3 GGUFs use XTML control tokens around ordinary text tag names.
+    {
+        const std::string tmpl =
+            R"({% for m in messages %}<|open|>message role="{{ m.role }}"<|sep|>{{ m.content }}<|close|>message<|sep|><|end_of_msg|>{% endfor %})"
+            R"({% if add_generation_prompt %}<|open|>message role="assistant"<|sep|>{% if enable_thinking %}<|open|>think<|sep|>{% else %}<|open|>response<|sep|>{% endif %}{% endif %})";
+        common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, tmpl));
+        test_peg_parser(tmpls.get(), [&](peg_test_case & tc) {
+            tc.params.enable_thinking = false;
+            tc.params.tools = {{"measure", "", R"({"type":"object","properties":{"value":{"type":"number"}}})"}};
+            tc.input = "<|close|>response<|sep|><|open|>tools<|sep|>"
+                       "<|open|>call tool=\"measure\" index=\"1\"<|sep|>"
+                       "<|open|>argument key=\"value\" type=\"number\"<|sep|>-0.125<|close|>argument<|sep|>"
+                       "<|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>";
+            tc.expect = simple_assist_msg("", "", "measure", R"({"value":-0.125})");
+        }, detailed_debug);
+        for (bool thinking : {false, true}) {
+            test_peg_parser(tmpls.get(), [&](peg_test_case & tc) {
+                tc.params.enable_thinking = thinking;
+                tc.params.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+                tc.input = thinking ? "Calculate.<|close|>think<|sep|><|open|>response<|sep|>" : "";
+                tc.input += "5<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>";
+                tc.expect = simple_assist_msg("5", thinking ? "Calculate." : "");
+            }, detailed_debug);
+            for (auto choice : {COMMON_CHAT_TOOL_CHOICE_AUTO, COMMON_CHAT_TOOL_CHOICE_NONE}) {
+                test_peg_parser(tmpls.get(), [&](peg_test_case & tc) {
+                    tc.params.enable_thinking = thinking;
+                    tc.params.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+                    tc.params.tools = { special_function_tool };
+                    tc.params.tool_choice = choice;
+                    tc.input = thinking ? "Calculate.<|close|>think<|sep|><|open|>response<|sep|>" : "";
+                    tc.input += "5<|close|>response<|sep|><|open|>tools<|sep|>"
+                                "<|open|>call tool=\"special_function\" index=\"1\"<|sep|>"
+                                "<|open|>json type=\"object\"<|sep|>{\"arg1\":1}<|close|>json<|sep|>"
+                                "<|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>";
+                    const std::string content = thinking ? "<|open|>think<|sep|>Calculate.<|close|>think<|sep|>5" : "5";
+                    tc.expect = choice == COMMON_CHAT_TOOL_CHOICE_NONE
+                        ? simple_assist_msg(content)
+                        : simple_assist_msg(content, "", "special_function", "{\"arg1\":1}");
+                }, detailed_debug);
+            }
+        }
+    }
+
     // Muse Spark format tests
     {
         auto tst = peg_tester("models/templates/muse-spark.jinja", detailed_debug);
@@ -2878,11 +3213,11 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             inputs.enable_thinking = true;
             assert_equals(std::string("<｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a helpful assistant.<｜User｜>Hello<｜Assistant｜></think>Hi there! How can I help you?<｜end▁of▁sentence｜><｜User｜>What is the capital of France?<｜Assistant｜><think>"), without_bos(common_chat_templates_apply(tmpls.get(), inputs).prompt));
 
-            // Earlier reasoning kept (drop_thinking false), and an OpenAI effort name on the encoder's scale
+            // Earlier reasoning kept (drop_thinking false), and the template's own effort name on its scale
             inputs.chat_template_kwargs["drop_thinking"] = "false";
             assert_equals(std::string("<｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a helpful assistant.<｜User｜>Hello<｜Assistant｜><think>The user said hello, I should greet back.</think>Hi there! How can I help you?<｜end▁of▁sentence｜><｜User｜>What is the capital of France?<｜Assistant｜><think>"), without_bos(common_chat_templates_apply(tmpls.get(), inputs).prompt));
             inputs.chat_template_kwargs.erase("drop_thinking");
-            inputs.chat_template_kwargs["reasoning_effort"] = "\"xhigh\"";
+            inputs.chat_template_kwargs["reasoning_effort"] = "\"max\"";
             assert_equals(std::string("<｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a helpful assistant.<｜User｜>Hello<｜Assistant｜></think>Hi there! How can I help you?<｜end▁of▁sentence｜><｜User｜>What is the capital of France?<｜Assistant｜><think>"), without_bos(common_chat_templates_apply(tmpls.get(), inputs).prompt));
             inputs.chat_template_kwargs.erase("reasoning_effort");
 
@@ -4574,6 +4909,100 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
+// What the chat template inferssd serve runs for each supported model offers for thinking: the models' own templates
+// for DeepSeek and Muse, which replace the GGUF's, and the template in Qwen3.6's GGUF.
+static void test_template_reasoning() {
+    printf("[%s]\n", __func__);
+    struct expected {
+        std::string              path;
+        bool                     can_turn_off;
+        std::vector<std::string> efforts;
+        std::string              default_effort;
+    };
+    const std::vector<expected> cases = {
+        { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja", true,  { "low", "medium", "high", "max" },  "high"  },
+        { "models/templates/muse-spark.jinja",                false, { "low", "medium", "high", "xhigh" }, "xhigh" },
+        { "models/templates/unsloth-Qwen3.6-35B-A3B.jinja",   true,  {},                                  ""      },
+    };
+    for (const auto & c : cases) {
+        auto tmpls     = read_templates(c.path);
+        auto reasoning = common_chat_templates_reasoning(tmpls.get());
+        if (!reasoning) {
+            throw std::runtime_error(c.path + ": expected a thinking template");
+        }
+        assert_equals(c.can_turn_off, reasoning->can_turn_off);
+        assert_equals(string_join(c.efforts, ","), string_join(reasoning->efforts, ","));
+        assert_equals(c.default_effort, reasoning->default_effort);
+    }
+
+    // A value the template compares but whose prompt an earlier value already gave is not offered: 'alias' renders
+    // as 'deep' does, and 'plain2' as 'plain', which renders as no reasoning_effort does and so is the default.
+    {
+        const std::string src =
+            "{%- for m in messages -%}<|{{ m.role }}|>"
+            "{%- if m.reasoning_content -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}"
+            "{{ m.content }}<|end|>{%- endfor -%}"
+            "{%- if add_generation_prompt -%}<|assistant|>"
+            "{%- if reasoning_effort is defined and reasoning_effort in ['deep', 'alias'] -%}Think deeply.{%- endif -%}"
+            "{%- if reasoning_effort is defined and (reasoning_effort == 'plain' or reasoning_effort == 'plain2') -%}{%- endif -%}"
+            "{%- if enable_thinking is defined and not enable_thinking -%}<think></think>{%- else -%}<think>{%- endif -%}"
+            "{%- endif -%}";
+        common_chat_templates_ptr tmpls(common_chat_templates_init(/* model= */ nullptr, src));
+        auto reasoning = common_chat_templates_reasoning(tmpls.get());
+        if (!reasoning) {
+            throw std::runtime_error("inline template: expected a thinking template");
+        }
+        assert_equals(true, reasoning->can_turn_off);
+        assert_equals(std::string("deep,plain"), string_join(reasoning->efforts, ","));
+        assert_equals(std::string("plain"), reasoning->default_effort);
+    }
+
+    // A template that does not think offers nothing
+    auto plain = read_templates("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja");
+    if (common_chat_templates_reasoning(plain.get())) {
+        throw std::runtime_error("Llama 3.1 does not think");
+    }
+}
+
+// Qwen3.6 writes its reasoning "<think>\n...\n</think>\n\n" and the generation prompt opens it with "<think>\n". A model
+// that closes its reasoning in another layout, with the tag right after the generation prompt or no blank line after
+// it, keeps its words out of the reasoning; the template's own layout parses as before.
+static void test_reasoning_end_layouts() {
+    printf("[%s]\n", __func__);
+    auto tmpls = read_templates("models/templates/unsloth-Qwen3.6-35B-A3B.jinja");
+    for (const bool with_tools : { false, true }) {
+        common_chat_templates_inputs inputs;
+        common_chat_msg user;
+        user.role    = "user";
+        user.content = "How many days are left until December 25?";
+        inputs.messages.push_back(user);
+        inputs.use_jinja        = true;
+        inputs.enable_thinking  = true;
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        if (with_tools) {
+            inputs.tools.push_back({ "exec_command", "Run a command.",
+                                     R"({"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]})" });
+        }
+        const auto rendered = common_chat_templates_apply(tmpls.get(), inputs);
+        common_chat_parser_params params(rendered);
+        params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        params.parser.load(rendered.parser);
+        const struct {
+            std::string output, reasoning, content;
+        } cases[] = {
+            { "Nov 30 to Dec 25 is 25 days.\n</think>\n\n25", "Nov 30 to Dec 25 is 25 days.", "25" },
+            { "</think>\n\n25",                                 "",                             "25" },
+            { "Nov 30 to Dec 25 is 25 days.\n</think>25",      "Nov 30 to Dec 25 is 25 days.\n", "25" },
+            { "Nov 30 to Dec 25 is 25 days.</think>\n25",      "Nov 30 to Dec 25 is 25 days.", "25" },
+        };
+        for (const auto & c : cases) {
+            const auto msg = common_chat_parse(c.output, false, params);
+            assert_equals(c.reasoning, msg.reasoning_content);
+            assert_equals(c.content, msg.content);
+        }
+    }
+}
+
 static void test_reka_edge_common_path() {
     auto tmpls = read_templates("models/templates/Reka-Edge.jinja");
 
@@ -4748,6 +5177,151 @@ static void test_msg_diffs_compute() {
     }
 }
 
+static void test_prompt_only() {
+    std::cout << "[chat] Testing prompt_only fast path...\n";
+
+    const auto assert_spans_equal = [](const std::vector<llama_tokenize_input_span> & expected,
+                                       const std::vector<llama_tokenize_input_span> & actual) {
+        assert_equals(expected.size(), actual.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            assert_equals(expected[i].offset, actual[i].offset);
+            assert_equals(expected[i].length, actual[i].length);
+        }
+    };
+
+    const auto verify_case = [&](const common_chat_templates * tmpls,
+                                 const common_chat_templates_inputs & base_inputs,
+                                 bool expect_fast_path) {
+        common_chat_templates_inputs full_inputs = base_inputs;
+        full_inputs.prompt_only = false;
+        const auto full = common_chat_templates_apply(tmpls, full_inputs);
+
+        common_chat_templates_inputs probe_inputs = base_inputs;
+        probe_inputs.prompt_only = true;
+        const auto probe = common_chat_templates_apply(tmpls, probe_inputs);
+
+        assert_equals(full.prompt, probe.prompt);
+        assert_spans_equal(full.prompt_input_spans, probe.prompt_input_spans);
+        if (expect_fast_path) {
+            assert_equals(std::string(), probe.parser);
+            assert_equals(std::string(), probe.grammar);
+        }
+    };
+
+    common_chat_msg sys_msg;
+    sys_msg.role = "system";
+    sys_msg.content = "You are a helpful assistant.";
+
+    common_chat_msg user_msg;
+    user_msg.role = "user";
+    user_msg.content = "Call special_function with arg1=hello.";
+
+    common_chat_msg assistant_tc;
+    assistant_tc.role = "assistant";
+    assistant_tc.reasoning_content = "Need to call the tool.";
+    assistant_tc.tool_calls = { { "special_function", R"({"arg1": "hello"})", "call_1" } };
+
+    common_chat_msg tool_msg;
+    tool_msg.role = "tool";
+    tool_msg.tool_name = "special_function";
+    tool_msg.tool_call_id = "call_1";
+    tool_msg.content = R"({"result": "ok"})";
+
+    const std::vector<std::vector<common_chat_msg>> conversations = {
+        { sys_msg, user_msg },
+        { sys_msg, user_msg, assistant_tc, tool_msg },
+    };
+
+    struct template_case {
+        std::string path;
+        bool        expect_fast_path;
+    };
+    const std::vector<template_case> file_cases = {
+        { "models/templates/google-gemma-4-31B-it.jinja", true },
+        { "models/templates/unsloth-Qwen3.6-35B-A3B.jinja", true },
+        { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja", true },
+        { "models/templates/muse-spark.jinja", true },
+        { "models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja", false },
+        { "models/templates/openai-gpt-oss-120b.jinja", false },
+    };
+
+    for (const auto & tc : file_cases) {
+        auto tmpls = read_templates(tc.path);
+        for (const auto & msgs : conversations) {
+            for (bool with_tools : { false, true }) {
+                for (bool add_gen : { false, true }) {
+                    common_chat_templates_inputs inputs;
+                    inputs.messages = msgs;
+                    inputs.use_jinja = true;
+                    inputs.add_generation_prompt = add_gen;
+                    inputs.enable_thinking = true;
+                    if (with_tools) {
+                        inputs.tools = { special_function_tool };
+                        inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+                    }
+                    verify_case(tmpls.get(), inputs, tc.expect_fast_path);
+                }
+            }
+        }
+    }
+
+    // force_pure_content takes the fast path regardless of template family (including fallback templates).
+    {
+        auto tmpls = read_templates("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja");
+        common_chat_templates_inputs inputs;
+        inputs.messages = { sys_msg, user_msg };
+        inputs.use_jinja = true;
+        inputs.force_pure_content = true;
+        inputs.add_generation_prompt = true;
+        verify_case(tmpls.get(), inputs, true);
+    }
+
+    // Legacy Gemma 4 template (without "{#- OpenAI Chat Completions:") applies convert_tool_responses_gemma4
+    // and appends "<|turn>model\n" after "<turn|>\n" when add_generation_prompt is true.
+    {
+        const std::string legacy_gemma4 =
+            "{%- for m in messages -%}"
+            "<|turn>{{ m['role'] }}\n"
+            "{%- if m['tool_calls'] is defined -%}"
+            "{%- for tc in m['tool_calls'] -%}<|call:{{ tc['function']['name'] }}>{{ tc['function']['arguments'] }}<call|>{%- endfor -%}"
+            "{%- endif -%}"
+            "{%- if m['tool_responses'] is defined -%}"
+            "{%- for tr in m['tool_responses'] -%}<|response:{{ tr['name'] }}>{{ tr['response'] }}<response|>{%- endfor -%}"
+            "{%- endif -%}"
+            "{{ m['content'] or '' }}<turn|>\n"
+            "{%- endfor -%}";
+        common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, legacy_gemma4));
+        for (bool add_gen : { false, true }) {
+            common_chat_templates_inputs inputs;
+            inputs.messages = { user_msg, assistant_tc, tool_msg };
+            inputs.tools = { special_function_tool };
+            inputs.use_jinja = true;
+            inputs.add_generation_prompt = add_gen;
+            verify_case(tmpls.get(), inputs, true);
+        }
+    }
+
+    // Kimi K3 template forwards tool_choice context ("required" / "none") into direct_apply_impl.
+    {
+        const std::string kimi_k3_stub =
+            "{%- if tools -%}<|open|>tools<|sep|>{{ tools | length }}{%- if tool_choice is defined %}:{{ tool_choice }}{% endif -%}<|close|>tools<|sep|>{%- endif -%}"
+            "{%- for m in messages -%}<|open|>{{ m['role'] }}<|sep|>{{ m['content'] }}<|close|>{{ m['role'] }}<|sep|><|end_of_msg|>{%- endfor -%}"
+            "{%- if add_generation_prompt -%}<|open|>think<|sep|>{%- endif -%}";
+        common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, kimi_k3_stub));
+        for (auto choice : { COMMON_CHAT_TOOL_CHOICE_AUTO, COMMON_CHAT_TOOL_CHOICE_REQUIRED, COMMON_CHAT_TOOL_CHOICE_NONE }) {
+            for (bool add_gen : { false, true }) {
+                common_chat_templates_inputs inputs;
+                inputs.messages = { sys_msg, user_msg };
+                inputs.tools = { special_function_tool };
+                inputs.tool_choice = choice;
+                inputs.use_jinja = true;
+                inputs.add_generation_prompt = add_gen;
+                verify_case(tmpls.get(), inputs, true);
+            }
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -4826,7 +5400,13 @@ int main(int argc, char ** argv) {
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();
         test_developer_role_to_system_workaround();
+        test_responses_system_messages();
+        test_responses_user_context();
+        test_anthropic_system_messages();
         test_reka_edge_common_path();
+        test_template_reasoning();
+        test_reasoning_end_layouts();
+        test_prompt_only();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
     }

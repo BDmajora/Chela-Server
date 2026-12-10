@@ -9,9 +9,11 @@ are stored only as SHA-256 digests.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import glob
 import hashlib
+import mmap
 import os
 import platform
 import plistlib
@@ -20,7 +22,9 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+import tempfile
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Protocol
@@ -29,8 +33,13 @@ from xml.parsers.expat import ExpatError
 from inferssd.configuration.settings import cpus
 from inferssd.machine.characteristics import PROBE_SCHEMAS, GPUIdentity, Identity
 from inferssd.platform.captured_command import run_captured
+from inferssd.platform.windows import win32
+from inferssd.platform.windows.system import Disk as WindowsDisk
+from inferssd.platform.windows.system import System as WindowsSystem
+from inferssd.platform.windows.system import Win32
 
 MEMORY_TOLERANCE = 0.01  # MemTotal moves with kernel reservations
+TEST_FILE_PREFIX = ".inferssd-drive-test-"
 
 
 class UnsupportedPlatform(RuntimeError):
@@ -67,8 +76,13 @@ class Host(Protocol):
     def which(self, name: str) -> bool: ...
     def device(self, path: str) -> tuple[int, int]: ...
     def regular_files(self, path: str) -> list[tuple[str, int]]: ...
+    def is_directory(self, path: str) -> bool: ...
+    def free_bytes(self, path: str) -> int: ...
+    def test_file(self, directory: str, size: int) -> AbstractContextManager[str]: ...
+    def clear_test_files(self, directory: str) -> None: ...
     def glob(self, pattern: str) -> list[str]: ...
     def page_bytes(self) -> int: ...
+    def windows(self) -> WindowsSystem: ...
 
 
 class NativeHost:
@@ -108,6 +122,8 @@ class NativeHost:
 
     def device(self, path: str) -> tuple[int, int]:
         value = os.stat(path).st_dev
+        if sys.platform == "win32":
+            return value, 0  # the volume serial number
         return os.major(value), os.minor(value)
 
     def regular_files(self, path: str) -> list[tuple[str, int]]:
@@ -123,11 +139,85 @@ class NativeHost:
             raise FileNotFoundError("not a file or directory: " + path)
         return [(os.path.realpath(path), os.stat(path).st_size)]
 
+    def is_directory(self, path: str) -> bool:
+        return os.path.isdir(path)
+
+    def free_bytes(self, path: str) -> int:
+        return shutil.disk_usage(path).free
+
+    @contextlib.contextmanager
+    def test_file(self, directory: str, size: int) -> Iterator[str]:
+        """A file of SIZE random bytes in DIRECTORY, removed on exit, to measure its drive.
+
+        The bytes are random, so no layer below can compress them, and are written past the
+        page cache where the platform allows (F_NOCACHE on macOS; written back and dropped
+        on Linux), so reading them reaches the drive. Its name carries this process's ID,
+        so another run tells it from one a killed run left behind (see clear_test_files).
+        """
+        handle, path = tempfile.mkstemp(prefix=f"{TEST_FILE_PREFIX}{os.getpid()}-", dir=directory)
+        try:
+            try:
+                if sys.platform == "darwin":
+                    import fcntl
+
+                    fcntl.fcntl(handle, getattr(fcntl, "F_NOCACHE", 48), 1)
+                written = 0
+                while written < size:
+                    block = memoryview(os.urandom(min(64 << 20, size - written)))
+                    while block:
+                        count = os.write(handle, block)
+                        block, written = block[count:], written + count
+                os.fsync(handle)
+                if hasattr(os, "posix_fadvise"):
+                    os.posix_fadvise(handle, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(handle)
+            yield path
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+
+    def clear_test_files(self, directory: str) -> None:
+        """Removes the test files in DIRECTORY whose run has ended; a live run's stay."""
+        for path in glob.glob(os.path.join(glob.escape(directory), TEST_FILE_PREFIX + "*")):
+            owner = owner_of_test_file(path)
+            if owner is not None and _running(owner):
+                continue
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
     def glob(self, pattern: str) -> list[str]:
         return sorted(glob.glob(pattern))
 
     def page_bytes(self) -> int:
+        if sys.platform == "win32":
+            return mmap.PAGESIZE
         return os.sysconf("SC_PAGE_SIZE")
+
+    def windows(self) -> WindowsSystem:
+        return Win32()
+
+
+def is_test_file(path: str) -> bool:
+    return os.path.basename(path).startswith(TEST_FILE_PREFIX)
+
+
+def owner_of_test_file(path: str) -> Optional[int]:
+    """The process ID a test file's name carries, or None for a name without one."""
+    head = os.path.basename(path)[len(TEST_FILE_PREFIX) :].split("-", 1)[0]
+    return int(head) if head.isdigit() else None
+
+
+def _running(pid: int) -> bool:
+    if sys.platform == "win32":
+        return win32.process_running(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # another user's process
+        return True
+    return True
 
 
 def sha256(value: str) -> str:
@@ -170,6 +260,8 @@ def live_identity(host: Host) -> Identity:
         return _linux(host)
     if system == "darwin":
         return _darwin(host)
+    if system == "windows":
+        return _windows(host)
     raise UnsupportedPlatform(f"machine profiling is not supported on {system} yet")
 
 
@@ -244,9 +336,123 @@ def nvidia(host: Host) -> tuple[list[GPUIdentity], Optional[str], Optional[str]]
     return gpus, ",".join(sorted(drivers)) or None, None
 
 
+# The GPU backend for each PCI vendor whose GPUs the engine runs: NVIDIA's on CUDA, as nvidia-smi
+# lists them; AMD's and Intel's on Vulkan, except an AMD GPU that runs on ROCm (amd_compute).
+# Apple's GPU runs on Metal and is found through ioreg.
+PCI_BACKENDS = {"10de": "CUDA", "1002": "Vulkan", "8086": "Vulkan"}
+# The order an engine's build prefers the backends of a machine's GPUs in.
+BUILD_ORDER = ("CUDA", "ROCm", "Metal", "Vulkan")
+# The backends whose engine builds carry the expert VRAM tier: CUDA, and HIP for AMD GPUs (ROCm),
+# which ggml builds from the same sources. A GPU on another backend keeps no experts in its memory.
+TIER_BACKENDS = ("CUDA", "ROCm")
+# The kernel's compute driver for AMD GPUs (amdkfd) lists them here, one node each, after the CPUs.
+KFD_NODES = "/sys/class/kfd/kfd/topology/nodes"
+AMD_VENDOR = 0x1002
+
+
+@dataclass(frozen=True)
+class ComputeGPU:
+    """An AMD GPU that amdkfd lists, in its topology order, the order ROCm numbers them in."""
+
+    address: str  # PCI bus address
+    uuid: (
+        str  # ROCm's spelling (rocminfo, ROCR_VISIBLE_DEVICES, HIP): GPU- and the unique ID in hex
+    )
+    gpu_id: str  # amdkfd's ID of the GPU, which names its entries under /sys/class/kfd/kfd/proc
+
+
+def amd_compute(host: Host) -> list[ComputeGPU]:
+    """The AMD GPUs that run on ROCm: those amdkfd lists, when the ROCm runtime is installed.
+
+    ROCm installs rocminfo with its runtime, as NVIDIA's driver installs nvidia-smi. Without it
+    the GPUs run on Vulkan (linux_adapters).
+    """
+    if not host.which("rocminfo"):
+        return []
+    try:
+        nodes = sorted((node for node in host.listdir(KFD_NODES) if node.isdigit()), key=int)
+    except OSError:
+        return []
+    found = []
+    for node in nodes:
+        values: dict[str, int] = {}
+        for line in (read(host, f"{KFD_NODES}/{node}/properties") or "").splitlines():
+            key, _, value = line.partition(" ")
+            if value.strip().isdigit():
+                values[key] = int(value)
+        # A CPU node has no SIMDs.
+        if not values.get("simd_count") or values.get("vendor_id") != AMD_VENDOR:
+            continue
+        location = values.get("location_id", 0)
+        address = (
+            f"{values.get('domain', 0):04x}:{location >> 8:02x}:{(location >> 3) & 0x1F:02x}"
+            f".{location & 0x7:x}"
+        )
+        unique = values.get("unique_id")
+        found.append(
+            ComputeGPU(
+                address,
+                f"GPU-{unique:016x}" if unique else "pci-" + address,
+                read(host, f"{KFD_NODES}/{node}/gpu_id") or "",
+            )
+        )
+    return found
+
+
+def pci_gpu(host: Host, address: str, backend: str) -> GPUIdentity:
+    """The GPU at PCI ADDRESS as sysfs describes it; only one with its own memory reports it."""
+    base = f"/sys/bus/pci/devices/{address}/"
+    vendor, device = (
+        (read(host, base + name) or "").lower().removeprefix("0x") for name in ("vendor", "device")
+    )
+    vram = read(host, base + "mem_info_vram_total")
+    return {
+        "backend": backend,
+        "uuid": "pci-" + address,
+        "name": f"PCI {vendor}:{device}",
+        "vram_bytes": int(vram) if vram and vram.isdigit() else 0,
+    }
+
+
+def build_backend(gpus: Sequence[GPUIdentity]) -> Optional[str]:
+    """The GPU backend to build the engine with for GPUS, or None to build it for the CPU alone."""
+    present = {gpu["backend"] for gpu in gpus}
+    return next((backend for backend in BUILD_ORDER if backend in present), None)
+
+
+def linux_adapters(host: Host, rocm: Sequence[ComputeGPU] = ()) -> list[GPUIdentity]:
+    """The PCI display controllers a Vulkan build can use (PCI_BACKENDS), by their bus address,
+    but those that run on ROCm."""
+    root = "/sys/bus/pci/devices"
+    try:
+        addresses = host.listdir(root)
+    except OSError:
+        return []
+    taken = {gpu.address for gpu in rocm}
+    found: list[GPUIdentity] = []
+    for address in addresses:
+        kind, vendor = (read(host, f"{root}/{address}/{name}") for name in ("class", "vendor"))
+        vendor = (vendor or "").lower().removeprefix("0x")
+        if not (kind or "").startswith("0x03") or PCI_BACKENDS.get(vendor) != "Vulkan":
+            continue
+        if address not in taken:
+            found.append(pci_gpu(host, address, "Vulkan"))
+    return found
+
+
+def rocm_gpus(host: Host, rocm: Sequence[ComputeGPU]) -> list[GPUIdentity]:
+    """The GPUs that run on ROCm, by ROCm's UUIDs, which the memory probe reports them by."""
+    found = []
+    for gpu in rocm:
+        identity = pci_gpu(host, gpu.address, "ROCm")
+        identity["uuid"] = gpu.uuid
+        found.append(identity)
+    return found
+
+
 def probe_versions(system: str, gpus: Sequence[GPUIdentity]) -> dict[str, str]:
     versions = {"ssd": PROBE_SCHEMAS["ssd"], "cpu": PROBE_SCHEMAS["cpu"]}
-    if system == "linux" and any(gpu["backend"] == "CUDA" for gpu in gpus):
+    if system in ("linux", "windows") and any(gpu["backend"] in TIER_BACKENDS for gpu in gpus):
         versions["memory"] = PROBE_SCHEMAS["memory"]
     return versions
 
@@ -280,6 +486,11 @@ def with_saved_gpus(live: Identity, saved: Identity) -> Identity:
 def _linux(host: Host) -> Identity:
     machine_id = read(host, "/etc/machine-id") or read(host, "/var/lib/dbus/machine-id")
     gpus, driver, failure = nvidia(host)
+    rocm = amd_compute(host)
+    gpus = gpus + rocm_gpus(host, rocm) + linux_adapters(host, rocm)
+    # amdgpu is the kernel's (soft.kernel) unless a DKMS module replaces it, naming its version.
+    amdgpu = read(host, "/sys/module/amdgpu/version") if rocm else None
+    driver = ",".join(filter(None, (driver, amdgpu and "amdgpu " + amdgpu))) or None
     identity: Identity = {
         "hard": {
             "platform": "linux",
@@ -370,6 +581,88 @@ def _darwin(host: Host) -> Identity:
     }
 
 
+CRYPTOGRAPHY = r"SOFTWARE\Microsoft\Cryptography"
+BIOS = r"HARDWARE\DESCRIPTION\System\BIOS"
+PROCESSOR = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+CURRENT_VERSION = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+
+
+def registry_text(system: WindowsSystem, key: str, name: str) -> Optional[str]:
+    """A registry value as one line of text, or None when it is absent or empty."""
+    value = system.registry(key, name)
+    return " ".join(str(value).split()) or None if value is not None else None
+
+
+def windows_release(system: WindowsSystem) -> tuple[Optional[str], str]:
+    """The OS release, such as "Windows 11 Pro 24H2 (build 26100)", and the kernel version.
+
+    The kernel version (major.minor.build.revision, such as 10.0.26100.2894)
+    changes with every cumulative update, as a Linux kernel release does.
+    """
+    build = registry_text(system, CURRENT_VERSION, "CurrentBuild")
+    parts = [
+        system.registry(CURRENT_VERSION, "CurrentMajorVersionNumber"),
+        system.registry(CURRENT_VERSION, "CurrentMinorVersionNumber"),
+        build,
+        system.registry(CURRENT_VERSION, "UBR"),
+    ]
+    kernel = ".".join(str(part) for part in parts) if None not in parts else "unknown"
+    name = registry_text(system, CURRENT_VERSION, "ProductName") or "Windows"
+    # Windows 11 keeps the product name of Windows 10; its builds start at 22000.
+    if build and build.isdigit() and int(build) >= 22000:
+        name = name.replace("Windows 10", "Windows 11")
+    version = registry_text(system, CURRENT_VERSION, "DisplayVersion")
+    release = " ".join(filter(None, (name, version)))
+    return (f"{release} (build {build})" if build else release), kernel
+
+
+def windows_adapters(system: WindowsSystem) -> list[GPUIdentity]:
+    """The PCI display adapters a Vulkan build can use (PCI_BACKENDS), by their device instance."""
+    found: list[GPUIdentity] = []
+    for adapter in system.adapters():
+        vendor = re.match(r"pci\\ven_([0-9a-f]{4})", adapter.device.lower())
+        if vendor is None or PCI_BACKENDS.get(vendor.group(1)) != "Vulkan":
+            continue
+        found.append(
+            {
+                "backend": "Vulkan",
+                "uuid": adapter.device,
+                "name": adapter.name,
+                "vram_bytes": adapter.memory_bytes,
+            }
+        )
+    return found
+
+
+def _windows(host: Host) -> Identity:
+    system = host.windows()
+    guid = registry_text(system, CRYPTOGRAPHY, "MachineGuid")
+    release, kernel = windows_release(system)
+    gpus, driver, failure = nvidia(host)
+    gpus = gpus + windows_adapters(system)
+    identity: Identity = {
+        "hard": {
+            "platform": "windows",
+            "arch": host.machine(),
+            "machine_id_sha256": sha256(guid) if guid else None,
+            "model": registry_text(system, BIOS, "SystemProductName"),
+            "cpu_brand": registry_text(system, PROCESSOR, "ProcessorNameString") or "unknown",
+            "logical_cpus": system.processors().logical,
+            "ram_bytes": system.memory().total_bytes,
+            "gpus": gpus,
+        },
+        "soft": {
+            "os_release": release,
+            "kernel": kernel,
+            "gpu_driver": driver,
+            "probe_versions": probe_versions("windows", gpus),
+        },
+    }
+    if failure:
+        raise GPUQueryFailed(failure, identity)
+    return identity
+
+
 @dataclass(frozen=True)
 class Drive:
     """The physical drive (or, without one, the filesystem) that holds a file."""
@@ -389,6 +682,8 @@ def drive_info(host: Host, path: str) -> Drive:
         return _linux_drive(host, path)
     if system == "darwin":
         return _darwin_drive(host, path)
+    if system == "windows":
+        return _windows_drive(host, path)
     raise UnsupportedPlatform(f"drive identity is not supported on {system} yet")
 
 
@@ -415,6 +710,19 @@ def _mount(host: Host, path: str, device: str) -> Optional[tuple[str, str, str]]
     return best[2] if best else None
 
 
+def _array(system: str, drives: set[Drive]) -> Drive:
+    """One drive, or the array of several that one volume spans."""
+    parts = sorted(drives, key=lambda drive: drive.key)
+    if len(parts) == 1:
+        return parts[0]
+    buses = {drive.bus for drive in parts}
+    return Drive(
+        f"{system}:array:" + "+".join(drive.key for drive in parts),
+        " + ".join(drive.model for drive in parts),
+        buses.pop() if len(buses) == 1 else "unknown",
+    )
+
+
 def _bus(name: str, directory: str) -> str:
     if "/usb" in directory:
         return "usb"
@@ -431,18 +739,8 @@ def _block(host: Host, directory: str, depth: int = 0) -> Drive:
     slaves = directory + "/slaves"
     members = host.listdir(slaves) if host.exists(slaves) else []
     if members and depth < 8:
-        parts = sorted(
-            {_block(host, host.realpath(slaves + "/" + name), depth + 1) for name in members},
-            key=lambda drive: drive.key,
-        )
-        if len(parts) == 1:
-            return parts[0]
-        buses = {drive.bus for drive in parts}
-        return Drive(
-            "linux:array:" + "+".join(drive.key for drive in parts),
-            " + ".join(drive.model for drive in parts),
-            buses.pop() if len(buses) == 1 else "unknown",
-        )
+        disks = {_block(host, host.realpath(slaves + "/" + name), depth + 1) for name in members}
+        return _array("linux", disks)
     name = posixpath.basename(directory)
     model = " ".join((read(host, directory + "/device/model") or "unknown").split())
     serial = (
@@ -534,3 +832,25 @@ def _darwin_drive(host: Host, path: str) -> Drive:
     uuid = volume.get("VolumeUUID") or volume.get("DiskUUID")
     digest = sha256(str(uuid).upper()) if uuid else "nouuid"
     return Drive(f"darwin:{bus}:{model}:{digest}", model, bus)
+
+
+# STORAGE_BUS_TYPE: BusTypeAta, BusTypeUsb, BusTypeSata, BusTypeNvme.
+WINDOWS_BUSES = {0x3: "sata", 0x7: "usb", 0xB: "sata", 0x11: "nvme"}
+
+
+def _windows_disk(disk: WindowsDisk) -> Drive:
+    model = " ".join(f"{disk.vendor} {disk.product}".split()) or "unknown"
+    bus = WINDOWS_BUSES.get(disk.bus, "unknown")
+    # Without a serial (virtual disks) the disk number keeps two disks apart.
+    unique = sha256(disk.serial) if disk.serial else f"noserial-disk{disk.number}"
+    return Drive(f"windows:{bus}:{model}:{unique}", model, bus)
+
+
+def _windows_drive(host: Host, path: str) -> Drive:
+    """The disks of the volume holding PATH; a volume without one (network, RAM disk) by type."""
+    system = host.windows()
+    volume = system.volume(path)
+    if not volume.disks:
+        kind = volume.filesystem
+        return Drive(f"windows:fs:{kind}:{volume.point}", kind, "unknown")
+    return _array("windows", {_windows_disk(system.disk(number)) for number in volume.disks})

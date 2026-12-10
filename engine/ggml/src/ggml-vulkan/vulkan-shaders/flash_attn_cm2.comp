@@ -25,6 +25,17 @@ layout (binding = 1) readonly buffer K {uint8_t data_k[];};
 layout (binding = 2) readonly buffer V {uint8_t data_v[];};
 layout (binding = 3) readonly buffer M {uint8_t data_m[];};
 
+shared int32_t rng_lo[RANGE_MASK ? Br : 1];
+shared int32_t rng_hi[RANGE_MASK ? Br : 1];
+
+ACC_TYPE applyRangeMask(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem, const in uint32_t k_base) {
+    const int32_t k_col = int32_t(k_base + col);
+    if (k_col < rng_lo[row] || k_col >= rng_hi[row]) {
+        return ACC_TYPE(uintBitsToFloat(0xFF800000u));
+    }
+    return elem;
+}
+
 ACC_TYPE maxReduce(const in ACC_TYPE x, const in ACC_TYPE y) {
     return max(x, y);
 }
@@ -173,11 +184,63 @@ void main() {
     uint32_t mask_opt = 0;
     uint32_t mask_opt_idx = ~0;
 
+    int32_t rng_max_lo = 0;
+    int32_t rng_min_hi = 0;
+    if (RANGE_MASK) {
+        const uint32_t rng_seq_base = (p.nem3 > 1u ? (iq3 % p.nem3) * p.nem1 : 0u);
+        [[unroll]] for (uint32_t r = gl_LocalInvocationIndex; r < Br; r += gl_WorkGroupSize.x) {
+            int32_t lo = 0;
+            int32_t hi = 0;
+            const bool r_valid = (p.gqa_ratio > 1u) ? (r < N) : (i * Br + r < N);
+            if (r_valid) {
+                const uint32_t q_row = (p.gqa_ratio > 1u) ? gqa_iq1 : (i * Br + r);
+                const uint32_t mr_idx = (rng_seq_base + q_row) * 2u;
+                lo = clamp(data_mr[mr_idx + 0u], 0, int32_t(KV));
+                hi = clamp(data_mr[mr_idx + 1u], 0, int32_t(KV));
+                if (lo >= hi) {
+                    lo = 0;
+                    hi = 0;
+                }
+            }
+            rng_lo[r] = lo;
+            rng_hi[r] = hi;
+        }
+        barrier();
+        int32_t min_lo = int32_t(KV);
+        int32_t max_lo = 0;
+        int32_t min_hi = int32_t(KV);
+        int32_t max_hi = 0;
+        const uint32_t nvalid = (p.gqa_ratio > 1u) ? min(Br, N) : min(Br, N - min(N, i * Br));
+        for (uint32_t r = 0u; r < nvalid; ++r) {
+            const int32_t lo = rng_lo[r];
+            const int32_t hi = rng_hi[r];
+            max_lo = max(max_lo, lo);
+            min_hi = min(min_hi, hi);
+            if (lo < hi) {
+                min_lo = min(min_lo, lo);
+                max_hi = max(max_hi, hi);
+            }
+        }
+        rng_max_lo = max_lo;
+        rng_min_hi = min_hi;
+        if (min_lo < max_hi) {
+            start_j = max(start_j, uint32_t(min_lo) / Bc);
+            end_j   = min(end_j, CEIL_DIV(uint32_t(max_hi), Bc));
+        } else {
+            start_j = end_j;
+        }
+    }
+
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; ++j) {
 
         coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> mv = coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0);
+        bool range_all_zero = false;
         if (MASK_ENABLE) {
+            if (RANGE_MASK) {
+                const int32_t k0 = int32_t(j * Bc);
+                range_all_zero = (k0 >= rng_max_lo && k0 + int32_t(Bc) <= rng_min_hi);
+            } else {
 
             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
                 mask_opt_idx = j / 16;
@@ -223,6 +286,7 @@ void main() {
                     }
                 }
             }
+            }
         }
 
         coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> S = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0);
@@ -241,7 +305,13 @@ void main() {
         }
 
         if (MASK_ENABLE) {
-            S += slopeMat*coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(mv);
+            if (RANGE_MASK) {
+                if (!range_all_zero) {
+                    coopMatPerElementNV(S, S, applyRangeMask, j * Bc);
+                }
+            } else {
+                S += slopeMat*coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(mv);
+            }
         }
 
         // Clear padding elements to -inf, so they don't contribute to rowmax

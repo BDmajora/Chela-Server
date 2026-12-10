@@ -15,44 +15,32 @@
 namespace ssd { namespace platform {
 
 // Logical CPU numbers, the bit positions of affinity masks and of ggml
-// cpumasks: kernel CPU ids on Linux, group-0 logical processor indices on
+// cpumasks: kernel CPU ids on Linux, group * 64 + local processor index on
 // Windows. macOS cannot pin, so there the numbers only carry counts.
 using cpu_list = std::vector<int>;
 
 // The CPUs this code may run on, ascending. Linux: the calling thread's
 // sched_getaffinity mask (inherited from the process). Windows: the process
-// affinity mask; machines with more than one processor group are refused.
+// affinity mask on a single-group machine. Across groups, process-default CPU
+// Sets narrow the allowed CPUs when eligible. CPUs reserved by others are excluded.
 // macOS: 0 .. hw.logicalcpu - 1.
 bool process_cpus(cpu_list & cpus, std::string * why = nullptr);
 
 // The CPUs the calling thread runs on now, ascending: its affinity mask
 // (Linux, as process_cpus reads it); its group-0 affinity narrowed by the CPU
 // Sets it selected where they meet it (Windows); process_cpus (macOS).
+// Windows does not expose an exact thread mask spanning processor groups.
 bool current_thread_cpus(cpu_list & cpus, std::string * why = nullptr);
 
-// The process CPUs split into the fastest cluster and the rest. A homogeneous
-// or unreadable machine has every CPU in `fast`. Only a candidate for thread
-// placement; callers still measure.
-struct cpu_topology {
-    cpu_list fast;
-    cpu_list slow;
-};
-bool topology(cpu_topology & out, std::string * why = nullptr);
-
-namespace detail {
-// The Linux cluster rule on (cpu, capacity or max frequency) pairs, all
-// positive: split at the largest relative drop between sorted values; a drop
-// under 10% means one cluster. Exposed so tests can feed synthetic machines.
-bool split_fastest(const std::vector<std::pair<int, double>> & values, cpu_topology & out);
-} // namespace detail
-
-// False on macOS, where pinning is a successful no-op.
-bool affinity_supported();
+// macOS accepts pin requests as no-ops. Windows with multiple processor groups
+// leaves scheduling to the OS and rejects explicit CPU selections.
+enum class pin_policy { exact, no_op, unsupported };
+pin_policy thread_pinning();
+bool affinity_supported(); // true when a caller can observe and change exact placement
 
 // Restrict a thread to exactly `cpus` and read the result back; false if the
 // OS refused or the read-back differs. An empty list is a no-op. Windows uses
-// CPU Sets (hybrid aware, cooperates with core parking), else group affinity;
-// a hard thread affinity that excludes a wanted CPU fails the pin.
+// group affinity and matching CPU Sets so parked cores cannot ignore the pin.
 bool pin_current_thread(const cpu_list & cpus);
 bool pin_thread(std::thread::native_handle_type thread, const cpu_list & cpus);
 
@@ -67,7 +55,14 @@ bool set_thread_role(thread_role role);
 // in scheduler ticks, so short intervals can read as zero.
 uint64_t thread_cpu_time_ns();
 
-// The CPU the calling thread runs on, or -1 (macOS, or not in group 0).
+// The time `cpus` spent running anything, summed over them, whatever the
+// process: user, system and interrupt time, and on Linux the time a hypervisor
+// took from them (steal). The system counts it per CPU in ticks of `tick_ns`,
+// so a reading is up to one tick behind on each CPU. False where these CPUs'
+// times cannot be read: Windows reads only every processor of the group.
+bool cpus_busy_ns(const cpu_list & cpus, uint64_t & busy_ns, uint64_t & tick_ns, std::string * why = nullptr);
+
+// The CPU the calling thread runs on, or -1 on macOS.
 int current_cpu();
 
 // A 32-bit word that threads park on until another thread changes it and

@@ -8,6 +8,8 @@
 
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
+#define GGML_FA_DECODE_GQA_TILE  8
+#define GGML_FA_DECODE_ALIGN_F32 32
 
 #ifdef __cplusplus
 

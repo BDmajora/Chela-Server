@@ -4053,6 +4053,18 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
     ggml_backend_opencl_device_context * dev_ctx     = (ggml_backend_opencl_device_context *)dev->context;
     ggml_backend_opencl_context *        backend_ctx = dev_ctx->backend_ctx;
 
+    if (!ggml_op_is_empty(op->op) && backend_ctx != nullptr && backend_ctx->max_alloc_size > 0) {
+        const size_t max_size = backend_ctx->max_alloc_size;
+        if (ggml_nbytes(op) > max_size) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != nullptr && ggml_nbytes(op->src[i]) > max_size) {
+                return false;
+            }
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_NONE:
             return true;
@@ -4313,6 +4325,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                     }
                 }
                 if (!dims_supported) {
+                    return false;
+                }
+
+                if (op->src[3] && op->src[3]->type != GGML_TYPE_F16) {
                     return false;
                 }
 
@@ -6369,6 +6385,7 @@ static ggml_backend_buffer_i ggml_backend_opencl_buffer_interface = {
     /* .cpy_tensor      = */ NULL,
     /* .clear           = */ ggml_backend_opencl_buffer_clear,
     /* .reset           = */ ggml_backend_opencl_buffer_reset,
+    /* .set_usage       = */ NULL,
 };
 
 //
@@ -6573,11 +6590,24 @@ static ggml_backend_dev_t ggml_backend_opencl_reg_device_get(ggml_backend_reg_t 
     GGML_UNUSED(index);
 }
 
+static size_t ggml_backend_opencl_dev_shader_tensor_limit(ggml_backend_dev_t dev) {
+    ggml_backend_opencl_context * backend_ctx = ggml_cl2_init(dev);
+    return (backend_ctx != nullptr && backend_ctx->max_alloc_size > 0) ? backend_ctx->max_alloc_size : SIZE_MAX;
+}
+
+static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    GGML_UNUSED(reg);
+    if (strcmp(name, GGML_BACKEND_DEV_SHADER_TENSOR_LIMIT_PROC_NAME) == 0) {
+        return (void *) ggml_backend_opencl_dev_shader_tensor_limit;
+    }
+    return NULL;
+}
+
 static struct ggml_backend_reg_i ggml_backend_opencl_reg_i = {
     /* .get_name         = */ ggml_backend_opencl_reg_get_name,
     /* .device_count     = */ ggml_backend_opencl_reg_device_count,
     /* .device_get       = */ ggml_backend_opencl_reg_device_get,
-    /* .get_proc_address = */ NULL,
+    /* .get_proc_address = */ ggml_backend_opencl_reg_get_proc_address,
 };
 
 ggml_backend_reg_t ggml_backend_opencl_reg(void) {

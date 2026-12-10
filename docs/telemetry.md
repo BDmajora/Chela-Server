@@ -12,7 +12,7 @@ No destructor exception is used as an error channel.
 Each line has `v`, `ev` and `seq`, plus the event payload:
 
 ```json
-{"v":1,"ev":"ssd.io.read","seq":1,"read_bytes":12345}
+{"v":1,"ev":"ssd.prefill.layer","seq":1,"layer":0,"n_tokens":2,"read_bytes":12345}
 ```
 
 The first effective-settings publication uses `ev=ssd.settings`. Its `values`
@@ -34,10 +34,15 @@ The SSD core reads only two environment variables, both in
 never placement, numerical kernels or policy. There is no process-global mutable
 settings or telemetry owner.
 
+With `--ssd-no-layer-events` the writer publishes the two lines below and the
+executors get no writer: they publish no `ssd.place.layer`, `ssd.prefill.layer` or
+`ssd.prefill.graph`, and skip the measuring that only those events use. A debug
+channel that traces or profiles still writes its events.
+
 The server option `--ssd-telemetry FILE` creates the context-owned writer; all
 publishers are joined before it is destroyed. The writer publishes the effective
 settings first, then `ssd.controller.begin` (see
-[controller observations](architecture/controller-observations.md)).
-`inferssd launch` writes this stream to `native-events.jsonl` in its output
-directory. Numerical equality with channels enabled and disabled is an engine
+[native observations](architecture/native-observations.md)).
+`inferssd serve` and `cli` write this stream to `native-events.jsonl` in the
+launch's run directory. Numerical equality with channels enabled and disabled is an engine
 integration check, not a conclusion of the JSON protocol unit tests.

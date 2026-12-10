@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Windows compiler cache
+description: Keep Windows compiler results locally or restore them from Actions cache.
+inputs:
+  backend:
+    description: Cache namespace for the compiler and backend.
+    required: true
+  source-revision:
+    description: Revision being built when it differs from the triggering commit.
+    required: false
+  gcs-bucket:
+    description: Optional GCS bucket for shared sccache on self-hosted GCP runners.
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Configure local compiler caching
+      shell: pwsh
+      env:
+        BACKEND: ${{ inputs.backend }}
+        GCS_BUCKET: ${{ inputs.gcs-bucket }}
+      run: |
+        "SCCACHE_GHA_ENABLED=false" >> $env:GITHUB_ENV
+        "SCCACHE_BASEDIRS=$env:GITHUB_WORKSPACE;$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+        if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+          # Isolate sccache daemon ports across concurrent runner slots on the same Windows host.
+          $slotKey = "$($env:RUNNER_NAME):$($env:BACKEND)"
+          $hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash(
+            [System.Text.Encoding]::UTF8.GetBytes($slotKey)
+          )
+          $port = 4230 + ([BitConverter]::ToUInt16($hash, 0) % 700)
+          "SCCACHE_SERVER_PORT=$port" >> $env:GITHUB_ENV
+        }
+        if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted' -and $env:GCS_BUCKET) {
+          "SCCACHE_GCS_BUCKET=$env:GCS_BUCKET" >> $env:GITHUB_ENV
+          "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $env:GITHUB_ENV
+          "SCCACHE_GCS_KEY_PREFIX=inferssd/windows/$($env:RUNNER_ARCH.ToLowerInvariant())/$env:BACKEND" >> $env:GITHUB_ENV
+          return
+        }
+        $directory = if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+          Join-Path $env:RUNNER_TOOL_CACHE 'inferssd-sccache'
+        } else {
+          Join-Path $env:GITHUB_WORKSPACE '.cache/compiler'
+        }
+        "SCCACHE_DIR=$directory" >> $env:GITHUB_ENV
+        "SCCACHE_CACHE_SIZE=1536M" >> $env:GITHUB_ENV
+    - name: Restore the Windows compiler cache
+      if: runner.environment != 'self-hosted'
+      uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      with:
+        # Hosted larger runners can use C: or D:. An absolute path changes the
+        # Actions cache version and prevents a PR from restoring the main cache.
+        path: .cache/compiler
+        key: windows-sccache-v2-${{ runner.arch }}-${{ inputs.backend }}-${{ inputs.source-revision || github.sha }}
+        restore-keys: windows-sccache-v2-${{ runner.arch }}-${{ inputs.backend }}-
+    - name: Set up sccache
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        version: v0.21.0

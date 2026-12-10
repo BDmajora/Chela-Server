@@ -257,6 +257,77 @@ bool common_chat_templates_support_enable_thinking(const common_chat_templates *
     return params.supports_thinking;
 }
 
+std::optional<common_chat_reasoning> common_chat_templates_reasoning(const common_chat_templates * chat_templates) {
+    if (!common_chat_templates_support_enable_thinking(chat_templates)) {
+        return std::nullopt;
+    }
+    const common_chat_template & tmpl = *chat_templates->template_default;
+    const std::time_t now = std::time(nullptr); // one clock for every render, so a date in the prompt cannot differ
+
+    // The template alone, as a one-message request renders it, without the engine's own handling of a format: an
+    // option is what the template offers.
+    const auto variables = [](bool thinking) {
+        return json{{"enable_thinking", thinking}};
+    };
+    const auto render = [&](const json & vars, const std::shared_ptr<jinja::comparison_probe> & probe = nullptr)
+            -> std::optional<std::string> {
+        try {
+            jinja::context ctx(tmpl.source());
+            ctx.current_time = now;
+            ctx.probe = probe;
+            json input = {
+                {"messages", json::array({{{"role", "user"}, {"content", "test"}}})},
+                {"bos_token", tmpl.bos_token()},
+                {"eos_token", tmpl.eos_token()},
+                {"add_generation_prompt", true},
+            };
+            for (const auto & [key, value] : vars.items()) {
+                input[key] = value;
+            }
+            jinja::global_from_json(ctx, input, false);
+            jinja::runtime runtime(ctx);
+            return jinja::runtime::gather_string_parts(runtime.execute(tmpl.prog))->as_string().str();
+        } catch (const std::exception &) {
+            return std::nullopt; // the template rejects these variables
+        }
+    };
+
+    const auto on = render(variables(true));
+    if (!on) {
+        return std::nullopt;
+    }
+    common_chat_reasoning reasoning;
+    const auto off = render(variables(false));
+    reasoning.can_turn_off = off && *off != *on;
+
+    // A value no template knows, followed through one render, shows the values the template compares
+    // reasoning_effort with. The template may reject the value afterwards, as Muse does.
+    auto probe = std::make_shared<jinja::comparison_probe>();
+    probe->watched = "inferssd reasoning probe";
+    json vars = variables(true);
+    vars["reasoning_effort"] = probe->watched;
+    render(vars, probe);
+
+    std::vector<std::string> prompts;
+    for (const auto & effort : probe->compared) {
+        if (effort == "none") {
+            continue; // the request's word for thinking off
+        }
+        vars["reasoning_effort"] = effort;
+        const auto prompt = render(vars);
+        // Kept only if the template takes it and it gives a prompt no earlier value gave
+        if (!prompt || std::find(prompts.begin(), prompts.end(), *prompt) != prompts.end()) {
+            continue;
+        }
+        prompts.push_back(*prompt);
+        reasoning.efforts.push_back(effort);
+        if (*prompt == *on) {
+            reasoning.default_effort = effort;
+        }
+    }
+    return reasoning;
+}
+
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messages) {
     std::vector<common_chat_msg> msgs;
 
@@ -591,11 +662,13 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
         const auto * str = llama_model_chat_template(model, /* name */ nullptr);
         if (str) {
             default_template_src  = str;
+            inferssd::chat::normalize_qwen4_reasoning_effort(default_template_src);
             has_explicit_template = true;
         }
         str = llama_model_chat_template(model, /* name */ "tool_use");
         if (str) {
             template_tool_use_src = str;
+            inferssd::chat::normalize_qwen4_reasoning_effort(template_tool_use_src);
             has_explicit_template = true;
         }
     } else {
@@ -631,8 +704,6 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
                            "message['tool_calls'] is none or message['tool_calls']|length == 0) %}",
                            "{%- if false %}");
     }
-
-    inferssd::chat::prepare_muse_sources(default_template_src, template_tool_use_src);
 
     std::string token_bos = bos_token_override;
     std::string token_eos = eos_token_override;
@@ -1483,9 +1554,169 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
 // <|close|>call<|sep|>...<|close|>tools<|sep|>
 // Every marker is a literal, so with output provenance only generated CONTROL
 // tokens delimit calls and values; the same spelling in ordinary text stays in the value.
+static common_peg_parser common_chat_kimi_k3_tool_section(common_chat_peg_builder & p, const json & tools, bool parallel) {
+    const std::string ARG_OPEN  = "<|open|>argument key=\"";
+    const std::string ARG_CLOSE = "<|close|>argument<|sep|>";
 
+    // Template attribute values are escaped and never contain a raw quote.
+    auto attr_value   = p.chars("[^\"]", 1, -1);
+    auto attr_end     = p.literal("\"<|sep|>");
+    auto string_value = p.tool_arg_raw_string_value(p.until(ARG_CLOSE));
+    auto any_type     = p.literal("\" type=\"") + attr_value + attr_end;
+    // The type attribute selects the encoding: strings verbatim, other types as JSON text.
+    auto typed_value  = p.choice({
+        p.literal("\" type=\"string\"<|sep|>") + string_value,
+        any_type + p.tool_arg_json_value(p.until(ARG_CLOSE)),
+    });
 
+    auto argument = [&](const common_peg_parser & key, const common_peg_parser & value) {
+        return p.tool_arg(p.tool_arg_open(p.literal(ARG_OPEN)) + p.tool_arg_xtml_name(key) + value +
+                          p.tool_arg_close(p.literal(ARG_CLOSE)));
+    };
+    auto arguments = [&](const json & schema) {
+        auto arg = p.choice();
+        if (schema.is_object() && schema.contains("properties") && schema.at("properties").is_object()) {
+            for (const auto & item : schema.at("properties").items()) {
+                const auto & def = item.value();
+                // A declared string stays a string whatever type the model writes.
+                const bool is_string = def.is_object() && def.contains("type") && def.at("type") == "string";
+                std::string key = item.key();
+                string_replace_all(key, "&", "&amp;");
+                string_replace_all(key, "\"", "&quot;");
+                arg |= argument(p.literal(key), is_string ? any_type + string_value : typed_value);
+            }
+        }
+        arg |= argument(attr_value, typed_value);
+        return p.choice({
+            p.literal("<|open|>json type=\"object\"<|sep|>") + p.tool_args(p.json()) + p.literal("<|close|>json<|sep|>"),
+            p.tool_args(p.zero_or_more(arg)),
+        });
+    };
+    auto call = [&](const common_peg_parser & name, const common_peg_parser & args) {
+        return p.tool(p.tool_open(p.literal("<|open|>call tool=\"") + p.tool_name(name) +
+                                  p.literal("\" index=\"") + p.chars("[0-9]", 1, -1) + attr_end) +
+                      args + p.tool_close(p.literal("<|close|>call<|sep|>")));
+    };
 
+    auto calls = p.choice();
+    foreach_function(tools, [&](const json & tool) {
+        const auto & function = tool.at("function");
+        calls |= call(p.literal(function.at("name").get<std::string>()),
+                      arguments(function.contains("parameters") ? function.at("parameters") : json::object()));
+    });
+
+    // Preserve undeclared names when parsing a supplied completion. Constrain generation
+    // to the request's declarations.
+    auto declared = p.rule("declared-call", calls);
+    auto parsed_call = p.gbnf(declared | call(attr_value, arguments(json::object())), "declared-call");
+    const std::string end = "<|close|>tools<|sep|>";
+    auto selected = p.repeat(parsed_call, 1, parallel ? -1 : 1);
+    if (!parallel) {
+        // A supplied sequence can exceed the sampling limit. Ignore extra calls in delivery
+        // so partial and final results both retain the first call, including its arguments.
+        auto excess = p.optional(p.literal("<|open|>call tool=\"") + p.until(end));
+        selected = selected + p.gbnf(excess, "");
+    }
+    return p.literal("<|open|>tools<|sep|>") + selected + p.optional(p.literal(end));
+}
+
+static std::optional<json> kimi_k3_tool_choice_context(const autoparser::generation_params & inputs) {
+    const bool has_tools = inputs.tools.is_array() && !inputs.tools.empty();
+    if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_AUTO) {
+        return json{{"tool_choice", inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? "required" : "none"}};
+    }
+    return std::nullopt;
+}
+
+static common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &    tmpl,
+                                                          const autoparser::generation_params & inputs) {
+    common_chat_params data;
+
+    // The K3 template itself renders the required/none notice from tool_choice.
+    const bool has_tools = inputs.tools.is_array() && !inputs.tools.empty();
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, kimi_k3_tool_choice_context(inputs), &data.prompt_input_spans);
+    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+    data.supports_thinking = true;
+    data.preserved_tokens  = {
+        "<|open|>",
+        "<|close|>",
+        "<|sep|>",
+        "<|end_of_msg|>",
+    };
+
+    const std::string THINK_START    = "<|open|>think<|sep|>";
+    const std::string THINK_END      = "<|close|>think<|sep|>";
+    const std::string RESPONSE_START = "<|open|>response<|sep|>";
+    const std::string RESPONSE_END   = "<|close|>response<|sep|>";
+    const std::string MESSAGE_END    = "<|close|>message<|sep|>";
+    const std::string END_OF_MESSAGE = "<|end_of_msg|>";
+
+    data.thinking_start_tag = THINK_START;
+    data.thinking_end_tag   = THINK_END;
+
+    const bool extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        // A request's template kwargs can select a different channel than the server default.
+        bool thinking = inputs.enable_thinking;
+        if (string_ends_with(inputs.generation_prompt, THINK_START)) {
+            thinking = true;
+        } else if (string_ends_with(inputs.generation_prompt, RESPONSE_START)) {
+            thinking = false;
+        }
+        const std::string & generation_start = thinking ? THINK_START : RESPONSE_START;
+        auto generation_prompt = p.prefix(inputs.generation_prompt, generation_start);
+
+        auto response =
+            RESPONSE_START +
+            p.content(p.until(RESPONSE_END)) +
+            p.optional(p.literal(RESPONSE_END));
+
+        // A repeated message closer is structural tail, not new content. Keep
+        // the completed parse stable while streaming each partial/extra closer.
+        auto tail = p.zero_or_more(p.literal(MESSAGE_END)) + p.optional(p.literal(END_OF_MESSAGE));
+
+        auto ending = tail;
+        if (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+            // Ignore any tool section after the response when calls are disabled.
+            const std::string tools_end = "<|close|>tools<|sep|>";
+            ending = p.optional(p.literal("<|open|>tools<|sep|>") +
+                                      p.until(tools_end) + p.optional(p.literal(tools_end))) + tail;
+        } else if (has_tools) {
+            auto calls = p.trigger_rule("tool-section",
+                common_chat_kimi_k3_tool_section(p, inputs.tools, inputs.parallel_tool_calls) +
+                tail);
+            ending = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? calls : (calls | tail);
+        }
+
+        if (!thinking) {
+            return generation_prompt +
+                   response +
+                   ending +
+                   p.end();
+        }
+
+        auto thought = p.until(THINK_END);
+        auto thought_end = p.optional(p.literal(THINK_END));
+        auto reasoning = extract_reasoning ? THINK_START + p.reasoning(thought) + thought_end
+                                           : p.content(THINK_START + thought + thought_end);
+
+        return generation_prompt +
+               reasoning +
+               p.optional(response) +
+               ending +
+               p.end();
+    });
+
+    data.parser = parser.save();
+    if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+        data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+        data.grammar_triggers = {{ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "<|open|>tools<|sep|>" }};
+    }
+    return data;
+}
 
 // LFM2 format: uses <|tool_list_start|>[...]<|tool_list_end|> in system prompt
 // and <|tool_call_start|>[name(arg="val")]<|tool_call_end|> for tool calls.
@@ -1930,68 +2161,82 @@ static json common_chat_extra_context() {
 }
 
 
-std::optional<common_chat_params> common_chat_try_specialized_template(
-        const common_chat_template &          tmpl,
+enum class common_chat_specialized_kind {
+    none,
+    ministral_3,
+    muse,
+    gpt_oss,
+    functionary_v3_2,
+    kimi_k2,
+    kimi_k3,
+    lfm2,
+    lfm2_5,
+    gigachat_v3,
+    deepseek_v4_1,
+    deepseek_v3_2,
+    gemma4,
+};
+
+static common_chat_specialized_kind common_chat_detect_specialized_template(
         const std::string &                   src,
-        autoparser::generation_params & params) {
+        const autoparser::generation_params & params) {
     // Ministral/Mistral Large 3 - uses special reasoning structure fixes, can't use autoparser
     // Note: Mistral Small 3.2 uses [CALL_ID] which Ministral doesn't have, so we can distinguish them
     if (src.find("[SYSTEM_PROMPT]") != std::string::npos && src.find("[TOOL_CALLS]") != std::string::npos &&
         src.find("[ARGS]") != std::string::npos && src.find("[CALL_ID]") == std::string::npos) {
-        LOG_DBG("Using specialized template: Ministral/Magistral Large 3\n");
-        return common_chat_params_init_ministral_3(tmpl, params);
+        return common_chat_specialized_kind::ministral_3;
     }
 
     if (src.find("to=commentary") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
-        return inferssd::chat::muse(tmpl, params, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
+        return common_chat_specialized_kind::muse;
     }
 
     // GPT-OSS - has unique channel-based structure that needs dedicated handler
     if (src.find("<|channel|>") != std::string::npos) {
-        LOG_DBG("Using specialized template: GPT-OSS\n");
-        return common_chat_params_init_gpt_oss(tmpl, params);
+        return common_chat_specialized_kind::gpt_oss;
     }
 
     // Functionary v3.2 - uses recipient-based format with >>>recipient\n{content}
     // Detection: template has ">>>all" for content and ">>>" prefix for tool calls
     if (src.find(">>>all") != std::string::npos && src.find(">>>${recipient}") != std::string::npos) {
-        LOG_DBG("Using specialized template: Functionary v3.2\n");
-        return common_chat_params_init_functionary_v3_2(tmpl, params);
+        return common_chat_specialized_kind::functionary_v3_2;
     }
 
     // Kimi K2 Thinking - uses unique tool call ID format: functions.<name>:<index>
     // Detection: template has "<|tool_calls_section_begin|>" and "functions." prefix in tool call IDs
     if (src.find("<|tool_calls_section_begin|>") != std::string::npos &&
         src.find("<|tool_call_begin|>") != std::string::npos) {
-        LOG_DBG("Using specialized template: Kimi K2 Thinking\n");
-        return common_chat_params_init_kimi_k2(tmpl, params);
+        return common_chat_specialized_kind::kimi_k2;
+    }
+
+    // The GGUF templates use different Jinja macro names for the same XTML tokens.
+    if (src.find("<|open|>") != std::string::npos && src.find("<|close|>") != std::string::npos &&
+            src.find("<|end_of_msg|>") != std::string::npos &&
+            (!params.json_schema.is_object() || params.json_schema.empty())) {
+        return common_chat_specialized_kind::kimi_k3;
     }
 
     if (is_lfm2_template(src)) {
-        LOG_DBG("Using specialized template: LFM2\n");
-        return common_chat_params_init_lfm2(tmpl, params);
+        return common_chat_specialized_kind::lfm2;
     }
 
     // LFM2.5 format detection: template uses plain "List of tools: [...]" with no special tokens
     if (src.find("List of tools: [") != std::string::npos &&
         src.find("<|tool_list_start|>") == std::string::npos) {
-        LOG_DBG("Using specialized template: LFM2.5\n");
-        return common_chat_params_init_lfm2_5(tmpl, params);
+        return common_chat_specialized_kind::lfm2_5;
     }
 
     // GigaChatV3 format detection
     if (src.find("<|role_sep|>") != std::string::npos &&
         src.find("<|message_sep|>") != std::string::npos &&
         src.find("<|function_call|>") == std::string::npos) {
-        LOG_DBG("Using specialized template: GigaChatV3\n");
-        return common_chat_params_init_gigachat_v3(tmpl, params);
+        return common_chat_specialized_kind::gigachat_v3;
     }
 
-    // DeepSeek V4.1: the template names its DSML tags with a leading space (models/templates/deepseek-ai-DeepSeek-V4.1.jinja).
-    if (src.find("dsml_token") != std::string::npos &&
-        src.find("tool_calls_block_name = ' calls'") != std::string::npos) {
-        LOG_DBG("Using specialized template: DeepSeek V4.1\n");
-        return inferssd::chat::deepseek(tmpl, params, true, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
+    // DeepSeek V4.1: the template names its DSML tags with a leading space, as its tool instructions show
+    // (models/templates/deepseek-ai-DeepSeek-V4.1.jinja, the model's own template).
+    if (src.find("<｜DSML｜ calls>") != std::string::npos) {
+        return common_chat_specialized_kind::deepseek_v4_1;
     }
 
     // DeepSeek V3.2 format detection: template defines dsml_token and uses it for tool calls.
@@ -1999,19 +2244,67 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
     if (src.find("dsml_token") != std::string::npos &&
         src.find("function_calls") != std::string::npos &&
         src.find("DSML") != std::string::npos) {
-        LOG_DBG("Using specialized template: DeepSeek V3.2\n");
-        return inferssd::chat::deepseek(tmpl, params, false, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
+        return common_chat_specialized_kind::deepseek_v3_2;
     }
 
     // Gemma4 format detection
     if (src.find("'<|tool_call>call:'") != std::string::npos) {
-        if (src.find("{#- OpenAI Chat Completions:") == std::string::npos) {
-            // apply workarounds if using the older gemma4 templates
-            LOG_WRN("%s: detected an outdated gemma4 chat template, applying compatibility workarounds. "
-                    "Consider updating to the official template.\n", __func__);
-            workaround::convert_tool_responses_gemma4(params.messages);
-        }
-        return common_chat_params_init_gemma4(tmpl, params);
+        return common_chat_specialized_kind::gemma4;
+    }
+
+    return common_chat_specialized_kind::none;
+}
+
+static void prepare_gemma4_messages(const std::string & src, json & messages) {
+    if (src.find("{#- OpenAI Chat Completions:") == std::string::npos) {
+        // apply workarounds if using the older gemma4 templates
+        LOG_WRN("%s: detected an outdated gemma4 chat template, applying compatibility workarounds. "
+                "Consider updating to the official template.\n", __func__);
+        workaround::convert_tool_responses_gemma4(messages);
+    }
+}
+
+std::optional<common_chat_params> common_chat_try_specialized_template(
+        const common_chat_template &          tmpl,
+        const std::string &                   src,
+        autoparser::generation_params & params) {
+    switch (common_chat_detect_specialized_template(src, params)) {
+        case common_chat_specialized_kind::ministral_3:
+            LOG_DBG("Using specialized template: Ministral/Magistral Large 3\n");
+            return common_chat_params_init_ministral_3(tmpl, params);
+        case common_chat_specialized_kind::muse:
+            return inferssd::chat::muse(tmpl, params, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
+        case common_chat_specialized_kind::gpt_oss:
+            LOG_DBG("Using specialized template: GPT-OSS\n");
+            return common_chat_params_init_gpt_oss(tmpl, params);
+        case common_chat_specialized_kind::functionary_v3_2:
+            LOG_DBG("Using specialized template: Functionary v3.2\n");
+            return common_chat_params_init_functionary_v3_2(tmpl, params);
+        case common_chat_specialized_kind::kimi_k2:
+            LOG_DBG("Using specialized template: Kimi K2 Thinking\n");
+            return common_chat_params_init_kimi_k2(tmpl, params);
+        case common_chat_specialized_kind::kimi_k3:
+            return common_chat_params_init_kimi_k3(tmpl, params);
+        case common_chat_specialized_kind::lfm2:
+            LOG_DBG("Using specialized template: LFM2\n");
+            return common_chat_params_init_lfm2(tmpl, params);
+        case common_chat_specialized_kind::lfm2_5:
+            LOG_DBG("Using specialized template: LFM2.5\n");
+            return common_chat_params_init_lfm2_5(tmpl, params);
+        case common_chat_specialized_kind::gigachat_v3:
+            LOG_DBG("Using specialized template: GigaChatV3\n");
+            return common_chat_params_init_gigachat_v3(tmpl, params);
+        case common_chat_specialized_kind::deepseek_v4_1:
+            LOG_DBG("Using specialized template: DeepSeek V4.1\n");
+            return inferssd::chat::deepseek(tmpl, params, true, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
+        case common_chat_specialized_kind::deepseek_v3_2:
+            LOG_DBG("Using specialized template: DeepSeek V3.2\n");
+            return inferssd::chat::deepseek(tmpl, params, false, {common_chat_template_direct_apply_impl, foreach_function, foreach_parameter});
+        case common_chat_specialized_kind::gemma4:
+            prepare_gemma4_messages(src, params.messages);
+            return common_chat_params_init_gemma4(tmpl, params);
+        case common_chat_specialized_kind::none:
+            return std::nullopt;
     }
 
     return std::nullopt;
@@ -2057,21 +2350,10 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     // Derive the generation prefix with the same template kwargs as the real
     // prompt (e.g. K3 thinking=false changes the opener from think to response).
     params.extra_context = common_chat_extra_context();
+    inferssd::chat::keep_history_stable(src, params.extra_context);
     for (auto el : inputs.chat_template_kwargs) {
         params.extra_context[el.first] = json::parse(el.second);
     }
-
-    // The comparison owns this flag. A same-named template kwarg must not
-    // make both comparison renders include the opener; retain it for the actual
-    // render so this correction does not change existing prompt semantics.
-    auto prefix_params = params;
-    prefix_params.extra_context.erase("add_generation_prompt");
-    prefix_params.add_generation_prompt = false;
-    std::string no_gen_prompt = common_chat_template_direct_apply_impl(tmpl, prefix_params);
-    prefix_params.add_generation_prompt = true;
-    std::string gen_prompt = common_chat_template_direct_apply_impl(tmpl, prefix_params);
-    auto        diff             = calculate_diff_split(no_gen_prompt, gen_prompt);
-    params.generation_prompt     = diff.right + diff.suffix;
 
     params.add_generation_prompt = inputs.add_generation_prompt;
 
@@ -2085,12 +2367,72 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         if (params.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && !params.grammar.empty()) {
             throw std::runtime_error("Cannot specify grammar with tools");
         }
-        if (caps.supports_tool_calls && !caps.supports_tools) {
+        if (!inputs.prompt_only && caps.supports_tool_calls && !caps.supports_tools) {
             LOG_WRN(
                 "Template supports tool calls but does not natively describe tools. The fallback behaviour used may "
                 "produce bad results, inspect prompt w/ --verbose & consider overriding the template.\n");
         }
     }
+
+    // Prefix-cache probes and tool-filtered prompt re-renders only read the rendered prompt and its input spans.
+    // Skip the two generation-prompt diff renders, autoparser analysis, and PEG/GBNF grammar construction for every
+    // format whose prompt comes directly from direct_apply_impl; formats with custom message or post-render rewrites
+    // fall through unchanged.
+    if (inputs.prompt_only) {
+        if (inputs.force_pure_content) {
+            common_chat_params probe;
+            probe.prompt = common_chat_template_direct_apply_impl(tmpl, params, std::nullopt, std::nullopt, std::nullopt,
+                    &probe.prompt_input_spans);
+            return probe;
+        }
+        switch (common_chat_detect_specialized_template(src, params)) {
+            case common_chat_specialized_kind::gemma4: {
+                prepare_gemma4_messages(src, params.messages);
+                common_chat_params probe;
+                probe.prompt = common_chat_template_direct_apply_impl(tmpl, params, std::nullopt, std::nullopt, std::nullopt,
+                        &probe.prompt_input_spans);
+                if (params.add_generation_prompt && string_ends_with(probe.prompt, "<turn|>\n")) {
+                    probe.prompt += "<|turn>model\n";
+                }
+                return probe;
+            }
+            case common_chat_specialized_kind::kimi_k3: {
+                common_chat_params probe;
+                probe.prompt = common_chat_template_direct_apply_impl(tmpl, params, std::nullopt, std::nullopt,
+                        kimi_k3_tool_choice_context(params), &probe.prompt_input_spans);
+                return probe;
+            }
+            case common_chat_specialized_kind::muse:
+            case common_chat_specialized_kind::functionary_v3_2:
+            case common_chat_specialized_kind::kimi_k2:
+            case common_chat_specialized_kind::lfm2:
+            case common_chat_specialized_kind::lfm2_5:
+            case common_chat_specialized_kind::gigachat_v3:
+            case common_chat_specialized_kind::deepseek_v4_1:
+            case common_chat_specialized_kind::deepseek_v3_2:
+            case common_chat_specialized_kind::none: {
+                common_chat_params probe;
+                probe.prompt = common_chat_template_direct_apply_impl(tmpl, params, std::nullopt, std::nullopt, std::nullopt,
+                        &probe.prompt_input_spans);
+                return probe;
+            }
+            case common_chat_specialized_kind::ministral_3:
+            case common_chat_specialized_kind::gpt_oss:
+                break;
+        }
+    }
+
+    // The comparison owns this flag. A same-named template kwarg must not
+    // make both comparison renders include the opener; retain it for the actual
+    // render so this correction does not change existing prompt semantics.
+    auto prefix_params = params;
+    prefix_params.extra_context.erase("add_generation_prompt");
+    prefix_params.add_generation_prompt = false;
+    std::string no_gen_prompt = common_chat_template_direct_apply_impl(tmpl, prefix_params);
+    prefix_params.add_generation_prompt = true;
+    std::string gen_prompt = common_chat_template_direct_apply_impl(tmpl, prefix_params);
+    auto        diff             = calculate_diff_split(no_gen_prompt, gen_prompt);
+    params.generation_prompt     = diff.right + diff.suffix;
 
     if (inputs.force_pure_content) {
         LOG_WRN("Forcing pure content template, will not render reasoning or tools separately.");
@@ -2109,7 +2451,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     }
 
     if (auto result = common_chat_try_specialized_template(tmpl, src, params)) {
-        // Muse can extend its generation prefix for a non-thinking request.
+        // A format that sets its own generation prefix keeps it.
         if (result->generation_prompt.empty()) {
             result->generation_prompt = params.generation_prompt;
         }

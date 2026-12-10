@@ -66,8 +66,9 @@ static void sigint_handler(int signo) {
 #endif
 
 struct mtmd_cli_context {
-    mtmd::context_ptr ctx_vision;
+    // llama_init outlives ctx_vision because mtmd_context holds a non-owning pointer to llama_model.
     common_init_result_ptr llama_init;
+    mtmd::context_ptr ctx_vision;
 
     llama_model       * model;
     llama_context     * lctx;
@@ -92,18 +93,21 @@ struct mtmd_cli_context {
 
     common_debug_cb_user_data cb_data;
 
-    mtmd_cli_context(common_params & params) : llama_init(common_init_from_params(params)) {
+    mtmd_cli_context(common_params & params) {
+        llama_init = common_init_from_params(params, [&](llama_model * loaded_model) {
+            init_vision_context(params, loaded_model);
+            return ctx_vision.get() != nullptr;
+        });
         model = llama_init->model();
         lctx = llama_init->context();
+        if (!model || !lctx) {
+            exit(1);
+        }
         vocab = llama_model_get_vocab(model);
         smpl = common_sampler_init(model, params.sampling);
         n_threads = params.cpuparams.n_threads;
         batch = llama_batch_init(1, 0, 1); // batch for next token generation
         n_batch = params.n_batch;
-
-        if (!model || !lctx) {
-            exit(1);
-        }
 
         if (!llama_model_chat_template(model, nullptr) && params.chat_template.empty()) {
             LOG_ERR("Model does not have chat template.\n");
@@ -118,8 +122,6 @@ struct mtmd_cli_context {
         chat_history.clear();
         LOG_INF("%s: chat template example:\n%s\n", __func__, common_chat_format_example(tmpls.get(), params.use_jinja, params.default_template_kwargs).c_str());
 
-        init_vision_context(params);
-
         // load antiprompt tokens for legacy templates
         if (params.chat_template == "vicuna") {
             antiprompt_tokens = common_tokenize(lctx, "ASSISTANT:", false, true);
@@ -133,7 +135,7 @@ struct mtmd_cli_context {
         common_sampler_free(smpl);
     }
 
-    void init_vision_context(common_params & params) {
+    void init_vision_context(common_params & params, llama_model * loaded_model) {
         const char * clip_path = params.mmproj.path.c_str();
         mtmd_context_params mparams = mtmd_context_params_default();
         mparams.use_gpu          = params.mmproj_use_gpu;
@@ -147,7 +149,7 @@ struct mtmd_cli_context {
             mparams.cb_eval_user_data = &cb_data;
             mparams.cb_eval = common_debug_cb_eval;
         }
-        ctx_vision.reset(mtmd_init_from_file(clip_path, model, mparams));
+        ctx_vision.reset(mtmd_init_from_file(clip_path, loaded_model, mparams));
         if (!ctx_vision.get()) {
             LOG_ERR("Failed to load vision model from %s\n", clip_path);
             exit(1);

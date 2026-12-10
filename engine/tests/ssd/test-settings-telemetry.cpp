@@ -3,15 +3,20 @@
 #include "settings/settings.h"
 #include "telemetry/telemetry.h"
 
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <thread>
+
+#ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <cassert>
 #include <csignal>
-#include <fstream>
-#include <iostream>
-#include <thread>
+#endif
 
 int main(int argc, char ** argv) {
     if (argc == 3 && std::string(argv[1]) == "--events") {
@@ -47,41 +52,31 @@ int main(int argc, char ** argv) {
         return 0;
     }
     using namespace ssd::settings;
-    assert(registry().size() == 20);
+    assert(registry().size() == 14);
     assert(parse("inferssd-settings 1\nmodel.engram_prefetch=1\nmodel.hc_fused=0\n", "model.ssd"));
-    // the expert predictor: traced requests, the tier prior and the file that keeps them
-    {
-        auto traced = parse("inferssd-settings 1\ntrace.capacity=8\ntrace.prior=0\ntrace.file=[\"/var/trace.bin\"]\n", "trace.ssd");
-        assert(traced);
-        assert(*traced.value.integer("trace.capacity") == 8 && *traced.value.integer("trace.prior") == 0);
-        assert(traced.value.paths("trace.file") && *traced.value.paths("trace.file") == std::vector<std::string>({ "/var/trace.bin" }));
-        assert(!parse("inferssd-settings 1\ntrace.prior=2\n", "trace-invalid.ssd"));
-        assert(!parse("inferssd-settings 1\ntrace.capacity=1025\n", "trace-invalid.ssd"));
-        auto warm = parse("inferssd-settings 1\nvram.warm_mib=512\nvram.warm_bits=2\n", "warm.ssd");
-        assert(warm && *warm.value.integer("vram.warm_mib") == 512 && *warm.value.integer("vram.warm_bits") == 2);
-        assert(!parse("inferssd-settings 1\nvram.warm_bits=8\n", "warm-invalid.ssd"));
-        auto defaults = parse("", "");
-        assert(defaults && *defaults.value.integer("trace.capacity") == 32 && *defaults.value.integer("trace.prior") == 1);
-        assert(defaults.value.paths("trace.file") && defaults.value.paths("trace.file")->empty());
-        assert(*defaults.value.integer("vram.warm_mib") == 0 && *defaults.value.integer("vram.warm_bits") == 4);
-    }
     assert(!parse("inferssd-settings 1\nmodel.hc_fused=2\n", "model-invalid.ssd"));
     auto base = parse("", "");
     assert(base);
-    assert(*base.value.integer("prefetch.depth") == 2);
+    assert(*base.value.integer("prefetch.depth") == 64);
     assert(base.value.integer("expert.source") == nullptr);
+    assert(base.value.paths("kv.spill_directory") && base.value.paths("kv.spill_directory")->empty());
+    auto spill = parse("inferssd-settings 1\nkv.spill_directory=[\"C:/Local KV\"]\n", "spill.ssd", {}, "windows");
+    assert(spill && *spill.value.paths("kv.spill_directory") == std::vector<std::string>{"C:/Local KV"});
     assert(base.value.find("unknown") == nullptr);
     const std::string text =
         "inferssd-settings 1\n"
         "prefetch.depth = 4 # source=derived; input=measured CPUs\n"
         "cpu.io_cpus = 2-4\n"
         "expert.source = [\"/path # 1\",\"/unicode-\\ud83d\\udc08\"] # preserved\n"
-        "place.costs = cpu_fixed_us=204,link_gbps=12.3\n";
+        "place.costs = cpu_fixed_us=204,link_gbps=12.3,dram_gbps=84.5\n";
     auto parsed = parse(text, "fixture.ssd",
                         {
                             { "cpu.decode_participants", "2" }
     });
     assert(parsed);
+    assert(parsed.value.costs() && parsed.value.costs()->at("dram_gbps") == 84.5);
+    assert(parse("inferssd-settings 1\nplace.costs = dram_gbps=0\n", "dram-zero.ssd"));
+    assert(parse("inferssd-settings 1\nplace.costs = dram_gbps=1000000\n", "dram-max.ssd"));
     assert(*parsed.value.integer("prefetch.depth") == 4);
     assert(*parsed.value.cpus("cpu.io_cpus") == std::vector<uint32_t>({ 2, 3, 4 }));
     assert(parsed.value.sources()->at(0) == "/path # 1");
@@ -90,11 +85,13 @@ int main(int argc, char ** argv) {
     assert(parsed.value.find("cpu.decode_participants")->origin == "cli");
     auto copy = parsed.value;
     parsed    = parse("", "");
-    assert(*copy.integer("prefetch.depth") == 4 && *parsed.value.integer("prefetch.depth") == 2);
+    assert(*copy.integer("prefetch.depth") == 4 && *parsed.value.integer("prefetch.depth") == 64);
     for (const std::string bad :
          { "cpu.threads = 4", "cpu.compute_cpus = 0-1", "prefetch.depth = \"4\"", "prefetch.depth = 18446744073709551616",
            "cpu.io_cpus = 1,1", "cpu.io_cpus = 2-0", "cpu.io_cpus = 1-99999999", "cpu.decode_participants = 256", "unknown = 0",
            "place.costs = cpu_fixed_us=nan", "place.costs = link_gbps=0",
+           "place.costs = dram_gbps=-1", "place.costs = dram_gbps=nan",
+           "place.costs = dram_gbps=inf", "place.costs = dram_gbps=1000001",
            "place.costs = unknown=1", "place.costs = cpu_fixed_us=1,cpu_fixed_us=2", "vram.budget = \"123\"",
            "expert.source = [1]", "host.expert_cache_mib = 0", "prefetch.depth = 65" }) {
         const auto rejected = parse("inferssd-settings 1\n" + bad + "\n", "bad.ssd");
@@ -109,16 +106,17 @@ int main(int argc, char ** argv) {
     assert(!parse("inferssd-settings 2\n", "version.ssd"));
     assert(parse("inferssd-settings 1\nprefetch.depth=8\n", "mac.ssd", {}, "darwin"));
     assert(!parse("inferssd-settings 1\nhost.expert_cache_mib=12288\n", "mac.ssd", {}, "darwin"));
-    assert(!parse("inferssd-settings 1\nvram.budget=auto\n", "mac.ssd", {}, "darwin"));
-    // The executor's keys apply on every platform; the CUDA and Linux prefill keys stay Linux-only.
+    assert(parse("inferssd-settings 1\nvram.budget=0\n", "mac.ssd", {}, "darwin"));
+    // The executor's keys apply on every platform. The CUDA tier's keys too: the engine refuses them where it runs
+    // without the tier, whatever the platform.
     assert(parse("inferssd-settings 1\ncpu.io_cpus=3\ncpu.decode_participants=2\nprefetch.depth=4\n"
                  "place.costs=cpu_fixed_us=204\nhost.headroom_mib=1024\nhost.budget_mib=8192\n"
                  "model.hc_fused=0\n", "win.ssd", {}, "windows"));
     assert(parse("inferssd-settings 1\ncpu.io_cpus=0-2\ncpu.decode_participants=1\nhost.budget_mib=8192\n", "mac.ssd", {},
                  "darwin"));
-    for (const std::string bad : { "vram.budget = auto", "prefill.cpu_max_tokens = 1", "vram.reserve_mib = 0" }) {
-        const auto rejected = parse("inferssd-settings 1\n" + bad + "\n", "win.ssd", {}, "windows");
-        assert(!rejected && rejected.error.find("win.ssd:2") != std::string::npos);
+    for (const std::string platform : { "linux", "darwin", "windows" }) {
+        assert(parse("inferssd-settings 1\nvram.max_slots=1\nvram.reserve_mib=64\n", "tier.ssd",
+                     {}, platform));
     }
     assert(!parse("inferssd-settings 1\nhost.budget_mib=1\n", "linux.ssd"));
     assert(!parse("", "", {}, "freebsd"));
@@ -127,7 +125,19 @@ int main(int argc, char ** argv) {
         assert(scopes.at("host.budget_mib").object.at("scope").text == "darwin,windows");
         assert(scopes.at("cpu.io_cpus").object.at("scope").text == "all");
         assert(scopes.at("cpu.decode_participants").object.at("scope").text == "all");
-        assert(scopes.at("vram.budget").object.at("scope").text == "linux");
+        assert(scopes.at("vram.max_slots").object.at("scope").text == "all");
+        assert(scopes.at("vram.budget").object.at("scope").text == "all");
+        // The VRAM tier's keys name the backends that carry it; the others have none.
+        for (const char * key : { "vram.max_slots", "vram.reserve_mib" }) {
+            assert(scopes.at(key).object.at("backend").text == "CUDA,ROCm,Vulkan");
+        }
+        assert(!scopes.at("vram.budget").object.count("backend") && !scopes.at("cpu.io_cpus").object.count("backend"));
+        const auto & cost_props = scopes.at("place.costs").object.at("properties").object;
+        assert(cost_props.count("dram_gbps") == 1);
+        const auto & dram_schema = cost_props.at("dram_gbps").object;
+        assert(dram_schema.at("type").text == "number");
+        assert(dram_schema.at("minimum").text == "0");
+        assert(dram_schema.at("maximum").text == "1000000");
     }
     assert(reject_retired_environment({ "TASKRC", "TASKDATA", "INFERSSD_DEBUG" }));
     assert(!reject_retired_environment({ "TASK123_PROBE" }));
@@ -144,9 +154,12 @@ int main(int argc, char ** argv) {
     const auto help_text = help();
     assert(help_text && help_text.value.find("--ssd-host-budget-mib") != std::string::npos);
 
-    char directory[] = "/tmp/ssdash-config-test-XXXXXX";
-    assert(mkdtemp(directory));
-    const std::string path = std::string(directory) + "/events.jsonl";
+    std::random_device    entropy;
+    std::filesystem::path directory;
+    do {
+        directory = std::filesystem::temp_directory_path() / ("ssdash-config-test-" + std::to_string(entropy()));
+    } while (!std::filesystem::create_directory(directory));
+    const std::string path = (directory / "events.jsonl").string();
     auto              sink = ssd::telemetry::writer::open(path);
     assert(sink);
     assert(!ssd::telemetry::writer::open(path));
@@ -171,15 +184,21 @@ int main(int argc, char ** argv) {
     }
     assert(sink.value->flush());
     sink.value.reset();
-    std::ifstream file(path);
-    std::string   line;
-    uint64_t      sequence = 0;
-    while (std::getline(file, line)) {
-        const auto node = ssd::json::parse(line);
-        assert(node.value.object.at("v").text == "1" && node.value.object.at("seq").text == std::to_string(sequence++));
+    uint64_t sequence = 0;
+    {
+        std::ifstream file(path);
+        std::string   line;
+        while (std::getline(file, line)) {
+            const auto node = ssd::json::parse(line);
+            assert(node.value.object.at("v").text == "1" &&
+                   node.value.object.at("seq").text == std::to_string(sequence++));
+        }
     }
     assert(sequence == 401);
-    const std::string failed_path = std::string(directory) + "/write-failure.jsonl";
+#ifndef _WIN32
+    // A write the OS refuses, from a file size limit (which Windows does not have), in a child process so the limit
+    // and the SIGXFSZ disposition stay there.
+    const std::string failed_path = (directory / "write-failure.jsonl").string();
     const pid_t       child       = fork();
     assert(child >= 0);
     if (!child) {
@@ -201,8 +220,7 @@ int main(int argc, char ** argv) {
     }
     int status = 0;
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    unlink(failed_path.c_str());
-    unlink(path.c_str());
-    rmdir(directory);
+#endif
+    std::filesystem::remove_all(directory);
     std::cout << "settings/telemetry contracts passed\n";
 }

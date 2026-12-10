@@ -123,6 +123,8 @@ struct common_sampler {
 
     llama_token_data_array cur_p;
 
+    bool pure_greedy = false;
+
     void reset() {
         prev.clear();
 
@@ -187,6 +189,162 @@ std::string common_params_sampling::print() const {
 }
 
 
+
+bool common_sampler_params_is_pure_greedy(const struct common_params_sampling & params) {
+    if (params.n_probs != 0 || params.mirostat != 0) {
+        return false;
+    }
+    if (params.has_logit_bias()) {
+        return false;
+    }
+    if (!common_grammar_value(params.grammar).empty() || !params.grammar_triggers.empty()) {
+        return false;
+    }
+    // Reasoning budget sampler forces end-of-thinking tokens when enabled.
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() &&
+        (params.grammar_lazy || params.reasoning_budget_tokens >= 0)) {
+        return false;
+    }
+    // Use negated <= comparisons so NaN disables the fast-path.
+    if (!(params.temp <= 0.0f) || !(params.dynatemp_range <= 0.0f)) {
+        return false;
+    }
+
+    bool has_temp = false;
+    for (const auto & cnstr : params.samplers) {
+        switch (cnstr) {
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                // Always keeps the highest-logit token (no-op for k <= 0; keeps >= 1 for k >= 1).
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+                if (std::isnan(params.top_p)) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_MIN_P:
+                if (std::isnan(params.min_p)) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (!(params.top_n_sigma <= 0.0f)) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                has_temp = true;
+                break;
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (params.penalty_last_n != 0 &&
+                    !(params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f)) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (params.dry_multiplier != 0.0f && params.dry_penalty_last_n != 0 && !(params.dry_base < 1.0f)) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                // XTC can remove the top-ranked token when active.
+                if (!(params.xtc_probability <= 0.0f || params.xtc_threshold > 0.5f)) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                // Locally typical sampling can drop the highest-probability token when p < 1.
+                if (!(params.typ_p >= 1.0f)) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_INFILL:
+            case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
+            default:
+                return false;
+        }
+    }
+
+    return has_temp;
+}
+
+bool common_sampler_is_pure_greedy(const struct common_sampler * gsmpl) {
+    return gsmpl != nullptr && gsmpl->pure_greedy;
+}
+
+bool common_sampler_should_use_backend_greedy(
+        const struct common_params_sampling & params,
+        bool is_speculative,
+        bool output_dev_supports_exact_argmax) {
+    if (!output_dev_supports_exact_argmax || is_speculative) {
+        return false;
+    }
+    if (params.backend_sampling_disabled && !params.backend_sampling) {
+        return false;
+    }
+    return common_sampler_params_is_pure_greedy(params);
+}
+
+llama_token common_sampler_argmax(const float * logits, int n_vocab) {
+    GGML_ASSERT(logits != nullptr && n_vocab > 0);
+
+    // Preserve strict '>' tie-breaking (lowest token ID wins) and IEEE-754 NaN handling of
+    // llama_sampler_greedy_apply / llama_sampler_temp_impl(temp <= 0): if logits[0] is NaN,
+    // no element satisfies v > best_val, so token 0 wins.
+    float best_val = logits[0];
+    if (std::isnan(best_val)) {
+        return 0;
+    }
+
+    int best_id = 0;
+
+    // Two-level blocked scan keeps the inner loop pure 4-lane float max reduction (friendly to
+    // SSE/AVX/NEON vectorization and out-of-order execution) and only performs exact index
+    // tracking on blocks that strictly beat the running maximum (O(log(n_vocab / 64)) blocks).
+    // Since best_val is non-NaN and ternary (v > m ? v : m) keeps m when v is NaN, blk_max is
+    // strictly greater than best_val if and only if some element in the block is > best_val.
+    constexpr int k_block = 64;
+    int i = 0;
+    const int n_blk = n_vocab - k_block;
+    for (; i <= n_blk; i += k_block) {
+        const float * blk = logits + i;
+        float m0 = best_val;
+        float m1 = best_val;
+        float m2 = best_val;
+        float m3 = best_val;
+        for (int j = 0; j < k_block; j += 4) {
+            const float v0 = blk[j + 0];
+            const float v1 = blk[j + 1];
+            const float v2 = blk[j + 2];
+            const float v3 = blk[j + 3];
+            m0 = v0 > m0 ? v0 : m0;
+            m1 = v1 > m1 ? v1 : m1;
+            m2 = v2 > m2 ? v2 : m2;
+            m3 = v3 > m3 ? v3 : m3;
+        }
+        const float m01     = m0 > m1 ? m0 : m1;
+        const float m23     = m2 > m3 ? m2 : m3;
+        const float blk_max = m01 > m23 ? m01 : m23;
+        if (blk_max > best_val) {
+            for (int j = 0; j < k_block; ++j) {
+                const float v = blk[j];
+                if (v > best_val) {
+                    best_val = v;
+                    best_id  = i + j;
+                }
+            }
+        }
+    }
+
+    for (; i < n_vocab; ++i) {
+        const float v = logits[i];
+        if (v > best_val) {
+            best_val = v;
+            best_id  = i;
+        }
+    }
+
+    return (llama_token) best_id;
+}
 
 struct common_sampler * common_sampler_init(const struct llama_model * model, struct common_params_sampling & params) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -397,14 +555,17 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         params.backend_sampling = false;
     }
 
+    const bool pure_greedy = !grmr && !rbudget && common_sampler_params_is_pure_greedy(params);
+
     auto * result = new common_sampler {
-        /* .params  = */ params,
-        /* .grmr      = */ grmr,
-        /* .rbudget   = */ rbudget,
-        /* .chain     = */ chain,
-        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
-        /* .cur     = */ {},
-        /* .cur_p   = */ {},
+        /* .params      = */ params,
+        /* .grmr        = */ grmr,
+        /* .rbudget     = */ rbudget,
+        /* .chain       = */ chain,
+        /* .prev        = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+        /* .cur         = */ {},
+        /* .cur_p       = */ {},
+        /* .pure_greedy = */ pure_greedy,
     };
 
     return result;
@@ -479,13 +640,14 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     llama_sampler * chain = llama_sampler_clone(gsmpl->chain);
     return new common_sampler {
-        /* .params    = */ gsmpl->params,
-        /* .grmr      = */ llama_sampler_clone(gsmpl->grmr),
-        /* .rbudget   = */ llama_sampler_clone(gsmpl->rbudget),
-        /* .chain     = */ chain,
-        /* .prev      = */ gsmpl->prev,
-        /* .cur       = */ gsmpl->cur,
-        /* .cur_p     = */ gsmpl->cur_p,
+        /* .params      = */ gsmpl->params,
+        /* .grmr        = */ llama_sampler_clone(gsmpl->grmr),
+        /* .rbudget     = */ llama_sampler_clone(gsmpl->rbudget),
+        /* .chain       = */ chain,
+        /* .prev        = */ gsmpl->prev,
+        /* .cur         = */ gsmpl->cur,
+        /* .cur_p       = */ gsmpl->cur_p,
+        /* .pure_greedy = */ gsmpl->pure_greedy,
     };
 }
 
@@ -607,6 +769,29 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             // TODO: simplify
             gsmpl->cur.resize(1);
             gsmpl->cur[0] = { id, 0.0f, 1.0f };
+            cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), 0, true };
+
+            common_debug_sample_token(ctx, id);
+            return id;
+        }
+    }
+
+    // Fast-path pure greedy sampling: scan logits directly in a single read-only pass,
+    // avoiding the full-vocab llama_token_data copy and partial_sort/softmax overhead.
+    if (gsmpl->pure_greedy && !grammar_first && !pre_chain &&
+            !llama_get_sampled_probs_ith(ctx, idx) &&
+            !llama_get_sampled_logits_ith(ctx, idx)) {
+        const llama_model * model = llama_get_model(ctx);
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+
+        if (n_vocab > 0) {
+            id = common_sampler_argmax(logits, n_vocab);
+
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = { id, logits[id], 1.0f };
             cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), 0, true };
 
             common_debug_sample_token(ctx, id);

@@ -9,10 +9,12 @@ import xml.etree.ElementTree as ET
 STATUSES = {"passed", "failed", "skipped"}
 
 
-def read_results(path):
+def read_results(path, *, data=None):
+    if data is None:
+        data = path.read_bytes()
     if path.suffix.lower() == ".xml":
         rows = []
-        for case in ET.parse(path).getroot().iter("testcase"):
+        for case in ET.fromstring(data).iter("testcase"):
             status = "passed"
             if case.find("failure") is not None or case.find("error") is not None:
                 status = "failed"
@@ -20,7 +22,7 @@ def read_results(path):
                 status = "skipped"
             rows.append({"name": case.get("name"), "status": status})
     else:
-        rows = json.loads(path.read_text())["tests"]
+        rows = json.loads(data)["tests"]
     if not isinstance(rows, list) or not rows:
         raise ValueError("zero device test results")
     outcomes = {}
@@ -72,9 +74,13 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        report = compare(read_results(args.results), json.loads(args.baseline.read_text()))
-        report["baseline_sha256"] = hashlib.sha256(args.baseline.read_bytes()).hexdigest()
-        args.output.write_text(json.dumps(report, indent=2) + "\n")
+        results = args.results.read_bytes()
+        baseline = args.baseline.read_bytes()
+        report = compare(read_results(args.results, data=results), json.loads(baseline))
+        report["baseline_sha256"] = hashlib.sha256(baseline).hexdigest()
+        report["results_sha256"] = hashlib.sha256(results).hexdigest()
+        with args.output.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report))
         return 0 if report["passed"] else 1
     except (OSError, ValueError, KeyError, ET.ParseError) as error:

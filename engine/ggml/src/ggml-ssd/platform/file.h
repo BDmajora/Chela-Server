@@ -26,6 +26,10 @@ int open_direct(const char * utf8_path, std::string * error = nullptr);
 int open_buffered(const char * utf8_path, std::string * error = nullptr);
 // Closes a descriptor from either open.
 void close_fd(int fd);
+// Opens the file, creating it if needed, and locks it exclusively for as long as
+// the descriptor is open (close_fd releases it, as does the process's exit):
+// -1 if another open of it holds the lock, in this process or another.
+int lock_exclusive(const char * utf8_path, std::string * error = nullptr);
 // open_buffered as a binary stdio stream, for metadata parsed with stdio.
 // fclose releases it.
 std::FILE * open_stream(const char * utf8_path, std::string * error = nullptr);

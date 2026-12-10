@@ -1,0 +1,111 @@
+name: Docker
+
+# The CUDA image for Linux (scripts/docker/cuda.Dockerfile), for x86-64 and arm64, each built on a runner
+# of its own architecture. A release pushes both to ghcr.io/<owner>/inferssd as
+# <version>-cuda-<arch>, then one tag of both, <version>-cuda, and moves cuda to it. A pull request
+# that changes the image builds the same two without pushing them. See docs/docker.md.
+on:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Exact commit to build for the release
+        type: string
+        required: true
+      release_tag:
+        description: The release's tag, its version <yymmdd>.<build>, which the engine is checked against
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Commit to build (empty builds the branch head)
+        type: string
+        default: ''
+      release_tag:
+        description: Release tag (<yymmdd>.<build>) to tag the image with (required when pushing)
+        type: string
+        default: ''
+  pull_request:
+    paths:
+      - scripts/docker/**
+      - .dockerignore
+      - .github/workflows/docker.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || (github.repository == 'wici-ai/inferssd' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (vars.INFERSSD_LINUX_DOCKER_RUNNER || vars.INFERSSD_LINUX_BUILD_RUNNER)) || ((github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository)) && vars.INFERSSD_LINUX_HEAVY_TEST_RUNNER) || 'ubuntu-24.04' }}
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      PUSH: ${{ github.event_name != 'pull_request' && inputs.release_tag != '' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          # The engine's build number is the commit count.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Free disk space
+        if: runner.environment != 'self-hosted'
+        # The CUDA development image and the build take more than the runner leaves free.
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Build
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="${RELEASE_TAG:-pr}-cuda-${{ matrix.arch }}"
+          docker build -f scripts/docker/cuda.Dockerfile --build-arg INFERSSD_RELEASE_TAG="$RELEASE_TAG" -t "$image:$tag" .
+          docker run --rm "$image:$tag" serve --help > /dev/null
+          version=$(docker run --rm --entrypoint python3 "$image:$tag" -c \
+            'import json; print(json.load(open("/opt/inferssd/engine-resources.json"))["version"])')
+          echo "Built $image:$tag, engine $version."
+          if [ -n "$RELEASE_TAG" ] && [ "$version" != "$RELEASE_TAG" ]; then
+            echo "::error::The engine's version $version is not the release's, $RELEASE_TAG."
+            exit 1
+          fi
+          echo "IMAGE=$image:$tag" >> "$GITHUB_ENV"
+      - name: Push
+        if: env.PUSH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+      - name: Remove tagged image on self-hosted runner
+        if: always() && runner.environment == 'self-hosted' && env.IMAGE != ''
+        run: docker image rm -f "$IMAGE" || true
+
+  tags:
+    if: github.event_name != 'pull_request' && inputs.release_tag != ''
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Tag both architectures as one image
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$image:$RELEASE_TAG-cuda" -t "$image:cuda" \
+            "$image:$RELEASE_TAG-cuda-amd64" "$image:$RELEASE_TAG-cuda-arm64"
+          docker buildx imagetools inspect "$image:$RELEASE_TAG-cuda"

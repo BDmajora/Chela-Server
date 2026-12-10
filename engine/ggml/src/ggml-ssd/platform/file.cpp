@@ -24,6 +24,7 @@ extern "C" NTSYSAPI NTSTATUS NTAPI NtQueryInformationFile(HANDLE, PIO_STATUS_BLO
                                                            FILE_INFORMATION_CLASS);
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -205,6 +206,49 @@ int open_direct(const char * utf8_path, std::string * error) {
 
 int open_buffered(const char * utf8_path, std::string * error) { return open_windows(utf8_path, 0, error); }
 
+int lock_exclusive(const char * utf8_path, std::string * error) {
+    try {
+        std::wstring wide;
+        if (!utf8_path || !widen(utf8_path, wide)) {
+            errno = EINVAL;
+            describe(error, utf8_path, "path is not valid UTF-8", 0);
+            return -1;
+        }
+        const HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                          FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            const int code = errno_from_win32(GetLastError());
+            describe(error, utf8_path, "CreateFileW", code);
+            errno = code;
+            return -1;
+        }
+        // a lock of the handle (as flock is of the open file), which closing it or the process's exit releases
+        OVERLAPPED at {};
+        if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at)) {
+            const DWORD win32 = GetLastError();
+            CloseHandle(handle);
+            describe(error, utf8_path, win32 == ERROR_LOCK_VIOLATION ? "locked by another open" : "LockFileEx",
+                     win32 == ERROR_LOCK_VIOLATION ? 0 : errno_from_win32(win32));
+            errno = win32 == ERROR_LOCK_VIOLATION ? EWOULDBLOCK : errno_from_win32(win32);
+            return -1;
+        }
+        const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDWR | _O_BINARY);
+        if (fd < 0) {
+            const int code = errno;
+            CloseHandle(handle);
+            describe(error, utf8_path, "_open_osfhandle", code);
+            errno = code;
+            return -1;
+        }
+        return fd;
+    } catch (const std::bad_alloc &) {
+        describe(error, utf8_path, "out of memory", 0);
+        errno = ENOMEM;
+        return -1;
+    }
+}
+
 void close_fd(int fd) {
     if (fd < 0) { return; }
     quiet_crt quiet;
@@ -307,6 +351,26 @@ int open_direct(const char * utf8_path, std::string * error) {
 }
 
 int open_buffered(const char * utf8_path, std::string * error) { return open_posix(utf8_path, 0, error); }
+
+int lock_exclusive(const char * utf8_path, std::string * error) {
+    const int fd = ::open(utf8_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        const int code = errno;
+        describe(error, utf8_path, "open", code);
+        errno = code;
+        return -1;
+    }
+    // flock locks the open file, so another open of it conflicts also in this process
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int code = errno;
+        ::close(fd);
+        describe(error, utf8_path, code == EWOULDBLOCK ? "locked by another open" : "flock",
+                 code == EWOULDBLOCK ? 0 : code);
+        errno = code;
+        return -1;
+    }
+    return fd;
+}
 
 void close_fd(int fd) {
     if (fd >= 0) { ::close(fd); }

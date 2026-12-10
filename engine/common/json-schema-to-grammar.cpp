@@ -279,7 +279,51 @@ static std::unordered_map<char, std::string> GRAMMAR_LITERAL_ESCAPES = {
 };
 
 static std::unordered_set<char> NON_LITERAL_SET = {'|', '.', '(', ')', '[', ']', '{', '}', '*', '+', '?'};
-static std::unordered_set<char> ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS = {'^', '$', '.', '[', ']', '(', ')', '|', '{', '}', '*', '+', '?'};
+
+// Map regex shorthand character classes (\d, \D, \w, \W, \s, \S) to GBNF character-range bodies.
+// GBNF parse_char does not accept \v or \f, so vertical tab and form feed use hex escapes.
+static const char * regex_shorthand_class(char c, bool & negated) {
+    negated = false;
+    switch (c) {
+        case 'd': return "0-9";
+        case 'D': negated = true; return "0-9";
+        case 'w': return "a-zA-Z0-9_";
+        case 'W': negated = true; return "a-zA-Z0-9_";
+        case 's': return " \\t\\n\\r\\x0B\\x0C";
+        case 'S': negated = true; return " \\t\\n\\r\\x0B\\x0C";
+        default: return nullptr;
+    }
+}
+
+static bool is_ascii_alnum(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static bool is_hex_digit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static size_t regex_hex_escape_length(const std::string & s, size_t pos) {
+    if (pos + 1 >= s.size() || s[pos] != '\\') {
+        return 0;
+    }
+    size_t digits = 0;
+    switch (s[pos + 1]) {
+        case 'x': digits = 2; break;
+        case 'u': digits = 4; break;
+        case 'U': digits = 8; break;
+        default: return 0;
+    }
+    if (pos + 2 + digits > s.size()) {
+        return 0;
+    }
+    for (size_t k = 0; k < digits; ++k) {
+        if (!is_hex_digit(s[pos + 2 + k])) {
+            return 0;
+        }
+    }
+    return 2 + digits;
+}
 
 static std::string replacePattern(const std::string & input, const std::regex & regex, const std::function<std::string(const std::smatch  &)> & replacement) {
     std::smatch match;
@@ -447,8 +491,33 @@ private:
                     std::string square_brackets = std::string(1, c);
                     i++;
                     while (i < length && sub_pattern[i] != ']') {
-                        if (sub_pattern[i] == '\\') {
-                            square_brackets += sub_pattern.substr(i, 2);
+                        if (sub_pattern[i] == '\\' && i + 1 < length) {
+                            char next = sub_pattern[i + 1];
+                            bool negated = false;
+                            if (const char * shorthand = regex_shorthand_class(next, negated); shorthand != nullptr && !negated) {
+                                square_brackets += shorthand;
+                            } else if (next == '-') {
+                                // GBNF parse_char rejects \-; \x2D matches literal '-' without acting as a range operator.
+                                square_brackets += "\\x2D";
+                            } else if (next == '^') {
+                                // Keep escaped '^' literal even at the beginning of [...].
+                                square_brackets += "\\x5E";
+                            } else if (next == 'f') {
+                                square_brackets += "\\x0C";
+                            } else if (next == 'v') {
+                                square_brackets += "\\x0B";
+                            } else if (next == '0') {
+                                square_brackets += "\\x00";
+                            } else if (next == 't' || next == 'r' || next == 'n' ||
+                                       next == '\\' || next == '"' || next == '[' || next == ']' ||
+                                       next == 'x' || next == 'u' || next == 'U') {
+                                square_brackets += sub_pattern.substr(i, 2);
+                            } else if (!is_ascii_alnum(next)) {
+                                // Escaped regex punctuation (e.g. \/, \., \+) is literal inside GBNF [...].
+                                square_brackets += next;
+                            } else {
+                                square_brackets += sub_pattern.substr(i, 2);
+                            }
                             i += 2;
                         } else {
                             square_brackets += sub_pattern[i];
@@ -461,6 +530,16 @@ private:
                     square_brackets += ']';
                     i++;
                     seq.emplace_back(square_brackets, false);
+                } else if (c == '\\' && i + 1 < length && [&]() {
+                    bool negated = false;
+                    if (const char * shorthand = regex_shorthand_class(sub_pattern[i + 1], negated)) {
+                        seq.emplace_back(std::string(negated ? "[^" : "[") + shorthand + "]", false);
+                        i += 2;
+                        return true;
+                    }
+                    return false;
+                }()) {
+                    // Handled regex shorthand character class (\d, \D, \w, \W, \s, \S).
                 } else if (c == '|') {
                     seq.emplace_back("|", false);
                     i++;
@@ -525,13 +604,42 @@ private:
                     while (i < length) {
                         if (sub_pattern[i] == '\\' && i < length - 1) {
                             char next = sub_pattern[i + 1];
-                            if (ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.find(next) != ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.end()) {
-                                i++;
-                                literal += sub_pattern[i];
-                                i++;
+                            bool negated = false;
+                            if (regex_shorthand_class(next, negated) != nullptr) {
+                                break;
+                            }
+                            const size_t hex_len = regex_hex_escape_length(sub_pattern, i);
+                            const size_t esc_len = hex_len > 0 ? hex_len : 2;
+                            const bool followed_by_quantifier = i + esc_len < length &&
+                                (sub_pattern[i + esc_len] == '*' || sub_pattern[i + esc_len] == '+' ||
+                                 sub_pattern[i + esc_len] == '?' || sub_pattern[i + esc_len] == '{');
+                            if (!literal.empty() && followed_by_quantifier) {
+                                break;
+                            }
+                            if (hex_len > 0) {
+                                literal += sub_pattern.substr(i, hex_len);
+                                i += hex_len;
+                            } else if (next == 't' || next == 'r' || next == 'n' || next == '\\' || next == '"') {
+                                literal += sub_pattern.substr(i, 2);
+                                i += 2;
+                            } else if (next == 'f') {
+                                literal += "\\x0C";
+                                i += 2;
+                            } else if (next == 'v') {
+                                literal += "\\x0B";
+                                i += 2;
+                            } else if (next == '0') {
+                                literal += "\\x00";
+                                i += 2;
+                            } else if (!is_ascii_alnum(next)) {
+                                literal += next;
+                                i += 2;
                             } else {
                                 literal += sub_pattern.substr(i, 2);
                                 i += 2;
+                            }
+                            if (followed_by_quantifier) {
+                                break;
                             }
                         } else if (sub_pattern[i] == '"') {
                             literal += "\\\"";

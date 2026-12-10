@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+#include "lightning_indexer_head.glsl"
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+shared float s_red[4][32];
+shared float s_sum[4];
+
+void main() {
+    const uint off_q = p.off_qk & 0xFFFFu;
+    const uint off_k = p.off_qk >> 16;
+    const uint off_w = p.off_wm & 0xFFFFu;
+    const uint off_m = p.off_wm >> 16;
+    const uint off_d = p.off_d;
+
+    const float ninf_f = uintBitsToFloat(0xFF800000u);
+
+    const uint tx = gl_LocalInvocationID.x; // 0..31
+    const uint ty = gl_LocalInvocationID.y; // 0..3
+
+    const uint n_ts = p.n_tokens * p.n_stream;
+
+    for (uint ik = gl_WorkGroupID.x; ik < p.n_kv; ik += gl_NumWorkGroups.x) {
+        for (uint ts = gl_WorkGroupID.y; ts < n_ts; ts += gl_NumWorkGroups.y) {
+            const uint t  = ts % p.n_tokens;
+            const uint s  = ts / p.n_tokens;
+            const uint sm = s % p.nem3;
+
+            const float m_val = float(data_m[off_m + t * p.sm1 + sm * p.sm3 + ik]);
+            if (m_val == ninf_f) {
+                if (ty == 0u && tx == 0u) {
+                    data_d[off_d + t * p.sd1 + s * p.sd3 + ik] = ninf_f;
+                }
+                continue;
+            }
+
+            const uint k_row    = off_k + ik * p.sk2 + s * p.sk3;
+            const uint q_t_base = off_q + t * p.sq2 + s * p.sq3;
+            const uint w_row    = off_w + t * p.sw1 + s * p.sw3;
+
+            float score = 0.0f;
+
+            if (p.n_embd == 128u) {
+                const uint d4 = tx * 4u;
+                const vec4 k4 = li_load_k4(k_row, d4);
+                for (uint h0 = 0u; h0 < p.n_head; h0 += 4u) {
+                    const uint h = h0 + ty;
+                    const bool h_valid = (h < p.n_head);
+                    float partial = 0.0f;
+                    if (h_valid) {
+                        const uint q_off = q_t_base + h * p.sq1 + d4;
+                        const vec4 q4 = vec4(
+                            data_q[q_off],
+                            data_q[q_off + 1u],
+                            data_q[q_off + 2u],
+                            data_q[q_off + 3u]);
+                        partial = dot(q4, k4);
+                    }
+                    s_red[ty][tx] = partial;
+                    barrier();
+
+                    if (tx < 4u) {
+                        s_red[ty][tx] = s_red[ty][tx]
+                            + s_red[ty][tx + 4u]
+                            + s_red[ty][tx + 8u]
+                            + s_red[ty][tx + 12u]
+                            + s_red[ty][tx + 16u]
+                            + s_red[ty][tx + 20u]
+                            + s_red[ty][tx + 24u]
+                            + s_red[ty][tx + 28u];
+                    }
+                    barrier();
+
+                    if (tx == 0u && h_valid) {
+                        const float qk = s_red[ty][0] + s_red[ty][1] + s_red[ty][2] + s_red[ty][3];
+                        score += max(qk, 0.0f) * data_w[w_row + h];
+                    }
+                    barrier();
+                }
+            } else {
+                for (uint h0 = 0u; h0 < p.n_head; h0 += 4u) {
+                    const uint h = h0 + ty;
+                    const bool h_valid = (h < p.n_head);
+                    float partial = 0.0f;
+                    if (h_valid) {
+                        const uint q_off = q_t_base + h * p.sq1;
+                        for (uint d = tx; d < p.n_embd; d += 32u) {
+                            partial += data_q[q_off + d] * li_load_k1(k_row, d);
+                        }
+                    }
+                    s_red[ty][tx] = partial;
+                    barrier();
+
+                    if (tx < 4u) {
+                        s_red[ty][tx] = s_red[ty][tx]
+                            + s_red[ty][tx + 4u]
+                            + s_red[ty][tx + 8u]
+                            + s_red[ty][tx + 12u]
+                            + s_red[ty][tx + 16u]
+                            + s_red[ty][tx + 20u]
+                            + s_red[ty][tx + 24u]
+                            + s_red[ty][tx + 28u];
+                    }
+                    barrier();
+
+                    if (tx == 0u && h_valid) {
+                        const float qk = s_red[ty][0] + s_red[ty][1] + s_red[ty][2] + s_red[ty][3];
+                        score += max(qk, 0.0f) * data_w[w_row + h];
+                    }
+                    barrier();
+                }
+            }
+
+            if (tx == 0u) {
+                s_sum[ty] = score;
+            }
+            barrier();
+
+            if (ty == 0u && tx == 0u) {
+                const float total = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+                data_d[off_d + t * p.sd1 + s * p.sd3 + ik] = total + m_val;
+            }
+            barrier();
+        }
+    }
+}

@@ -118,7 +118,8 @@ class ModelBase:
                  disable_mistral_community_chat_template: bool = False,
                  sentence_transformers_dense_modules: bool = False,
                  fuse_gate_up_exps: bool = False,
-                 glm52_external_experts: bool = False):
+                 glm52_external_experts: bool = False,
+                 target_model_dir: Path | None = None):
         if type(self) is ModelBase or \
                 type(self) is TextModel or \
                 type(self) is MmprojModel:
@@ -128,6 +129,7 @@ class ModelBase:
             raise ImportError(_mistral_import_error_msg)
 
         self.dir_model = dir_model
+        self.target_model_dir = target_model_dir
         self.ftype = ftype
         self.fname_out = fname_out
         self.is_big_endian = is_big_endian
@@ -189,6 +191,21 @@ class ModelBase:
             return None
         raise KeyError(f"could not find any of: {keys}")
 
+    def lazy_local_tensor(self, tensor: gguf.utility.LocalTensor) -> Callable[[], Tensor]:
+        return lambda: LazyTorchTensor.from_local_tensor(tensor)
+
+    def index_safetensors_file(self, path: Path) -> dict[str, Callable[[], Tensor]]:
+        tensors: dict[str, Callable[[], Tensor]] = {}
+        with gguf.utility.SafetensorsLocal(path) as part:
+            for name in part.keys():
+                tensor = part[name]
+                if self.lazy:
+                    tensors[name] = self.lazy_local_tensor(tensor)
+                else:
+                    dtype = LazyTorchTensor._dtype_str_map[tensor.dtype]
+                    tensors[name] = lambda data=tensor, dt=dtype: torch.from_numpy(data.mmap_bytes()).view(dt).reshape(data.shape)
+        return tensors
+
     def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
         tensors: dict[str, Callable[[], Tensor]] = {}
 
@@ -202,7 +219,10 @@ class ModelBase:
 
             return tensors
 
-        prefix = "model" if not self.is_mistral_format else "consolidated"
+        return self.index_local_tensors("consolidated" if self.is_mistral_format else "model")
+
+    def index_local_tensors(self, prefix: str) -> dict[str, Callable[[], Tensor]]:
+        tensors: dict[str, Callable[[], Tensor]] = {}
         part_names: list[str] = ModelBase.get_model_part_names(self.dir_model, prefix, ".safetensors")
         is_safetensors: bool = len(part_names) > 0
         if not is_safetensors:
@@ -211,7 +231,7 @@ class ModelBase:
         tensor_names_from_index: set[str] = set()
 
         if not self.is_mistral_format:
-            index_name = "model.safetensors" if is_safetensors else "pytorch_model.bin"
+            index_name = f"{prefix}.safetensors" if is_safetensors else "pytorch_model.bin"
             index_name += ".index.json"
             index_file = self.dir_model / index_name
 
@@ -232,30 +252,16 @@ class ModelBase:
 
         for part_name in part_names:
             logger.info(f"gguf: indexing model part '{part_name}'")
-            ctx: ContextManager[Any]
             if is_safetensors:
-                ctx = cast(ContextManager[Any], gguf.utility.SafetensorsLocal(self.dir_model / part_name))
-            else:
-                ctx = contextlib.nullcontext(torch.load(str(self.dir_model / part_name), map_location="cpu", mmap=True, weights_only=True))
+                tensors.update(self.index_safetensors_file(self.dir_model / part_name))
+                continue
 
-            with ctx as model_part:
-                assert model_part is not None
-
-                for name in model_part.keys():
-                    if is_safetensors:
-                        data: gguf.utility.LocalTensor = model_part[name]
-                        if self.lazy:
-                            data_gen = lambda data=data: LazyTorchTensor.from_local_tensor(data)  # noqa: E731
-                        else:
-                            dtype = LazyTorchTensor._dtype_str_map[data.dtype]
-                            data_gen = lambda data=data, dtype=dtype: torch.from_numpy(data.mmap_bytes()).view(dtype).reshape(data.shape)  # noqa: E731
-                    else:
-                        data_torch: Tensor = model_part[name]
-                        if self.lazy:
-                            data_gen = lambda data=data_torch: LazyTorchTensor.from_eager(data)  # noqa: E731
-                        else:
-                            data_gen = lambda data=data_torch: data  # noqa: E731
-                    tensors[name] = data_gen
+            model_part = torch.load(str(self.dir_model / part_name), map_location="cpu", mmap=True, weights_only=True)
+            for name, data_torch in model_part.items():
+                if self.lazy:
+                    tensors[name] = lambda data=data_torch: LazyTorchTensor.from_eager(data)
+                else:
+                    tensors[name] = lambda data=data_torch: data
 
         # verify tensor name presence and identify potentially missing files
         if len(tensor_names_from_index) > 0:
@@ -780,7 +786,12 @@ class ModelBase:
 
             # convert any unsupported data types to float32
             preserve_native_quant_tensor = name in getattr(self, "_preserve_native_quant_tensors", set())
-            preserve_integer_tensor = name.endswith(".ffn.gate.tid2eid") or preserve_native_quant_tensor
+            preserve_integer_tensor = (
+                name.endswith(".ffn.gate.tid2eid")
+                or name == "d2t"
+                or name.endswith(".d2t")
+                or preserve_native_quant_tensor
+            )
             if data_torch.dtype not in (torch.float16, torch.float32) and not preserve_integer_tensor:
                 data_torch = data_torch.to(torch.float32)
 
@@ -838,6 +849,8 @@ class ModelBase:
                             gguf.MODEL_TENSOR.SSM_CONV1D_Q,
                             gguf.MODEL_TENSOR.SSM_CONV1D_K,
                             gguf.MODEL_TENSOR.SSM_CONV1D_V,
+                            # DSpark confidence projection is tiny and kept in F32
+                            gguf.MODEL_TENSOR.DSPARK_CONF_PROJ,
                         )
                     )
                     or new_name[-7:] not in (".weight", ".lora_a", ".lora_b")
@@ -894,7 +907,11 @@ class ModelBase:
                 # n_dims is implicit in the shape
                 logger.info(f"{f'%-{max_name_len}s' % f'{new_name},'} {old_dtype} --> {data_qtype.name}, shape = {shape_str}")
 
-                self.gguf_writer.add_tensor(new_name, data, raw_dtype=data_qtype)
+                self.add_prepared_tensor(name, new_name, shape, data, data_qtype)
+
+    def add_prepared_tensor(self, source_name: str, name: str, shape: tuple[int, ...],
+                            data: np.ndarray, qtype: gguf.GGMLQuantizationType) -> None:
+        self.gguf_writer.add_tensor(name, data, raw_dtype=qtype)
 
     def set_type(self):
         self.gguf_writer.add_type(gguf.GGUFType.MODEL)
@@ -2283,6 +2300,278 @@ class MmprojModel(ModelBase):
         if ".patch_embd.weight" in new_name or ".patch_merger.weight" in new_name:
             return gguf.GGMLQuantizationType.F16 if self.ftype == gguf.LlamaFileType.MOSTLY_F16 else gguf.GGMLQuantizationType.F32
         return False
+
+
+@ModelBase.register("ErgoForCausalLM")
+class ErgoModel(TextModel):
+    model_arch = gguf.MODEL_ARCH.ERGO
+    DEFAULT_TENSOR_TILE_BYTES = 32 * 2**20
+    RAW_DTYPES = {"BF16": "<u2", "F32": "<f4", "F16": "<f2", "U8": "u1", "F8_E8M0": "u1"}
+    TRANSPOSED_MATRICES = (
+        "feed_forward.gate_kernel.weight",
+        "feed_forward.shared_up_proj.weight",
+        "feed_forward.shared_down_proj.weight",
+    )
+
+    def __init__(self, *args, tensor_tile_bytes: int = DEFAULT_TENSOR_TILE_BYTES, **kwargs):
+        if tensor_tile_bytes <= 0:
+            raise ValueError("Ergo tensor tile must be positive")
+        self.tensor_tile_bytes = tensor_tile_bytes
+        self._input_file_sizes: dict[Path, int] = {}
+        self._local_tensors: dict[Callable[[], Tensor], gguf.utility.LocalTensor] = {}
+        super().__init__(*args, **kwargs)
+        if self.hparams.get("global_attention_scale") is not None:
+            raise NotImplementedError("Ergo: global_attention_scale is not supported yet")
+        # newer transformers split the rope params per layer type, full attention is NoPE (None)
+        if "sliding_attention" in self.rope_parameters:
+            self.rope_parameters = dict(self.rope_parameters["sliding_attention"])
+        # post norm and residual gate of each branch, merged in modify_tensors
+        self._gate_parts: dict[str, dict[str, Tensor]] = {}
+
+    def lazy_local_tensor(self, tensor: gguf.utility.LocalTensor) -> Callable[[], Tensor]:
+        loader = super().lazy_local_tensor(tensor)
+        quantization = self.hparams.get("quantization_config") or {}
+        if sys.byteorder != "little" or quantization.get("quant_method") != "mxfp4":
+            return loader
+        path, offset, size = tensor.data_range.filename, tensor.data_range.offset, tensor.data_range.size
+        if path not in self._input_file_sizes:
+            self._input_file_sizes[path] = path.stat().st_size
+        dtype = self.RAW_DTYPES.get(tensor.dtype)
+        if (offset < 0 or size <= 0 or offset + size > self._input_file_sizes[path]
+                or (dtype is not None and size != math.prod(tensor.shape) * np.dtype(dtype).itemsize)):
+            raise ValueError(f"invalid tensor range or incomplete source file: {path} at byte {offset}")
+        self._local_tensors[loader] = tensor
+        return loader
+
+    def _read_rows(self, source: gguf.utility.LocalTensor, first: int, count: int) -> np.ndarray:
+        width = source.shape[-1]
+        dtype = np.dtype(self.RAW_DTYPES[source.dtype])
+        offset = source.data_range.offset + first * width * dtype.itemsize
+        data = np.fromfile(source.data_range.filename, dtype, count=count * width, offset=offset)
+        if data.size != count * width:
+            raise OSError(f"short tensor read in {source.data_range.filename} at byte {offset}")
+        return data.reshape(count, width)
+
+    def _read_transposed_rows(self, source: gguf.utility.LocalTensor, first: int, count: int) -> np.ndarray:
+        height, width = source.shape
+        dtype = np.dtype(self.RAW_DTYPES[source.dtype])
+        tile = np.empty((count, height), dtype=dtype)
+        # Map one source stripe at a time, even when the output uses every source row.
+        stride = width * dtype.itemsize
+        stripe_rows = max(1, self.tensor_tile_bytes // stride)
+        for start in range(0, height, stripe_rows):
+            end = min(start + stripe_rows, height)
+            stripe = np.memmap(source.data_range.filename, dtype=dtype, mode="r",
+                               offset=source.data_range.offset + start * stride, shape=(end - start, width))
+            tile[:, start:end] = stripe[:, first:first + count].T
+            del stripe
+        return tile
+
+    @staticmethod
+    def _row_windows(rows: int, rows_per_window: int) -> Iterator[tuple[int, int]]:
+        for first in range(0, rows, rows_per_window):
+            yield first, min(rows_per_window, rows - first)
+
+    def add_prepared_tensor(self, source_name: str, name: str, shape: tuple[int, ...],
+                            data: np.ndarray, qtype: gguf.GGMLQuantizationType) -> None:
+        source = self._local_tensors.get(self.model_tensors.get(source_name))
+        if source is None or source.data_range.size <= self.tensor_tile_bytes:
+            super().add_prepared_tensor(source_name, name, shape, data, qtype)
+            return
+        if len(source.shape) != 2 or source.dtype not in ("BF16", "F32", "F16"):
+            raise ValueError(f"no bounded transform for {source_name}: {source.dtype} {source.shape}")
+        transpose = source_name.endswith(self.TRANSPOSED_MATRICES)
+        expected = source.shape[::-1] if transpose else source.shape
+        if name != self.map_tensor_name(source_name) or tuple(shape) != expected:
+            raise ValueError(f"unexpected Ergo tensor transform for {source_name}")
+        read = self._read_transposed_rows if transpose else self._read_rows
+        height, width = expected
+        rows_per_window = max(1, self.tensor_tile_bytes // (width * 4))
+
+        def chunks() -> Iterator[np.ndarray]:
+            for first, count in self._row_windows(height, rows_per_window):
+                tile = read(source, first, count)
+                if source.dtype == "BF16":
+                    tile = torch.from_numpy(tile).view(torch.bfloat16).float().numpy()
+                yield gguf.quants.quantize(tile, qtype)
+
+        self.gguf_writer.add_tensor(name, data, raw_dtype=qtype, chunks=chunks)
+
+    def set_vocab(self):
+        from sentencepiece import sentencepiece_model_pb2 as model
+
+        self._set_vocab_sentencepiece()
+
+        sentencepiece_model = model.ModelProto()  # ty: ignore[unresolved-attribute]
+        sentencepiece_model.ParseFromString((self.dir_model / "tokenizer.model").read_bytes())
+        self.gguf_writer.add_add_space_prefix(sentencepiece_model.normalizer_spec.add_dummy_prefix)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hp = self.hparams
+
+        # intermediate_size is the expert size, the dense layers use their own
+        self.gguf_writer.add_feed_forward_length(hp["first_dense_intermediate_size"])
+        self.gguf_writer.add_leading_dense_block_count(hp["num_dense_blocks"])
+        self.gguf_writer.add_expert_feed_forward_length(hp["moe_intermediate_size"])
+        self.gguf_writer.add_expert_shared_feed_forward_length(hp["shared_intermediate_size"])
+        self.gguf_writer.add_expert_shared_count(1)
+        self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SIGMOID)
+        self.gguf_writer.add_expert_weights_norm(True)
+        self.gguf_writer.add_expert_weights_scale(float(hp["moe_routed_scaling_factor"]))
+
+        # every n-th layer is full attention without RoPE, the others are SWA with RoPE
+        every_n = hp["global_attention_every_n_layers"]
+        self.gguf_writer.add_sliding_window(self.find_hparam(["sliding_window", "local_attention_window"]))
+        self.gguf_writer.add_sliding_window_pattern([(il + 1) % every_n != 0 for il in range(self.block_count)])
+
+    @staticmethod
+    def _tensor_name(name: str) -> str:
+        # many tensors have no .weight / .bias suffix
+        # MXFP4 block scales stay paired with their projection until repacking.
+        if name.endswith(".scale"):
+            name = name.removesuffix(".scale") + ".weight"
+        elif not name.endswith((".weight", ".bias", "_proj_scale")):
+            name += ".bias" if name.endswith("_bias") else ".weight"
+        return name
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        indexed = super().index_tensors(remote_hf_model_id)
+        result = {self._tensor_name(name): read for name, read in indexed.items()}
+        if len(result) != len(indexed):
+            raise ValueError("Ergo: duplicate tensor names after normalization")
+        return result
+
+    def dequant_model(self):
+        # MXFP4 experts are repacked in generate_extra_tensors
+        if self._is_mxfp4:
+            return
+        return super().dequant_model()
+
+    @staticmethod
+    def repack_mxfp4_blocks(packed: Tensor, scale: Tensor) -> np.ndarray:
+        """
+        Repack 4-bit MX weights into ggml `block_mxfp4`. Lossless - only moves bits.
+
+        Source (compressed-tensors "mxfp4-pack-quantized", also used by DeepSeek-V4):
+          packed  uint8 [rows, cols/2]  element 2i in the low nibble, 2i+1 in the high one
+          scale   uint8 [rows, cols/32] one E8M0 biased exponent per 32-element group
+
+        Destination, per group: one scale byte then 16 code bytes, where byte j holds
+        element j in the low nibble and element j+16 in the high one.
+
+        The 4-bit codes need no remapping: both sides index into ggml's kvalues_mxfp4
+        order. ggml doubles the kvalues and halves the scale, so the value is the same.
+        """
+        p = packed.contiguous().view(torch.uint8)
+        s = scale.contiguous().view(torch.uint8)
+
+        rows, packed_cols = p.shape
+        cols = packed_cols * 2
+        if cols % 32 != 0:
+            raise ValueError(f"MXFP4 source row has {cols} values, expected a multiple of 32")
+
+        n_blocks = cols // 32
+        if tuple(s.shape) != (rows, n_blocks):
+            raise ValueError(f"MXFP4 scale shape {tuple(s.shape)} does not match {(rows, n_blocks)}")
+
+        src = p.reshape(rows, n_blocks, 16)
+        lo = src & 0x0F           # elements 0, 2, 4, ...
+        hi = (src >> 4) & 0x0F    # elements 1, 3, 5, ...
+
+        vals = torch.stack((lo, hi), dim=-1).reshape(rows, n_blocks, 32)
+        qs = vals[:, :, :16] | (vals[:, :, 16:] << 4)
+
+        raw = torch.cat((s.unsqueeze(-1), qs.to(torch.uint8)), dim=-1)
+        return raw.reshape(rows, n_blocks * 17).cpu().numpy()
+
+    def _mxfp4_experts(self, packed: Callable[[], Tensor], scale: Callable[[], Tensor]):
+        # unlike _mxfp4_expert_tensor, the experts are stacked, so load them once
+        # packed [n_expert, out, in/2], scale [n_expert, out, in/32]
+        n_expert, rows, packed_cols = packed().shape
+        byte_shape = (n_expert, rows, packed_cols * 2 // 32 * 17)
+
+        def load(fns) -> np.ndarray:
+            p = LazyTorchTensor.to_eager(fns[0]())
+            s = LazyTorchTensor.to_eager(fns[1]())
+            out = np.empty(byte_shape, dtype=np.uint8)
+            for e in range(n_expert):
+                out[e] = self.repack_mxfp4_blocks(p[e], s[e])
+            return out
+
+        return gguf.LazyNumpyTensor(
+            meta=gguf.LazyNumpyTensor.meta_with_dtype_and_shape(np.uint8, byte_shape),
+            args=((packed, scale),),
+            func=load,
+        )
+
+    def _add_mxfp4_experts(self, name: str, packed: Callable[[], Tensor], scale: Callable[[], Tensor]) -> None:
+        data = self._mxfp4_experts(packed, scale)
+        logger.info(f"{name}: repacked to MXFP4, n_expert = {data.shape[0]}")
+        weights, scales = self._local_tensors.get(packed), self._local_tensors.get(scale)
+        if weights is None or scales is None:
+            self.gguf_writer.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
+            return
+        if (len(weights.shape) != 3 or weights.dtype != "U8" or scales.dtype not in ("U8", "F8_E8M0")
+                or weights.shape[-1] % 16 or scales.shape != (*weights.shape[:-1], weights.shape[-1] // 16)):
+            raise ValueError(f"unsupported MXFP4 tensor layout for {name}")
+        rows = math.prod(weights.shape[:-1])
+        rows_per_window = max(1, self.tensor_tile_bytes // weights.shape[-1])
+
+        def chunks() -> Iterator[np.ndarray]:
+            for first, count in self._row_windows(rows, rows_per_window):
+                p = torch.from_numpy(self._read_rows(weights, first, count))
+                s = torch.from_numpy(self._read_rows(scales, first, count))
+                yield self.repack_mxfp4_blocks(p, s)
+
+        self.gguf_writer.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP4, chunks=chunks)
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        # not a generator: the expert tensors must leave model_tensors before get_tensors() runs
+        if not self._is_mxfp4:
+            return ()
+        for name in [n for n in self.model_tensors if n.endswith("_proj_scale")]:
+            weight_name = name.removesuffix("_scale") + ".weight"
+            self._add_mxfp4_experts(
+                self.map_tensor_name(weight_name), self.model_tensors.pop(weight_name), self.model_tensors.pop(name),
+            )
+        return ()
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # stored as [in, out]
+        if name.endswith(self.TRANSPOSED_MATRICES):
+            data_torch = data_torch.transpose(0, 1)
+        # BF16 checkpoints store the experts as [n_expert, in, out]
+        elif name.endswith(("feed_forward.up_proj.weight", "feed_forward.down_proj.weight")):
+            data_torch = data_torch.transpose(1, 2)
+
+        # residual gate: out = sigmoid(w) * branch + sqrt(1 + sigmoid(w)) * exp(-0.5 * softplus(w)) * residual
+        # branch is the post norm output, so sigmoid(w) is merged into the post norm weight
+        m = re.match(r"layers\.\d+\.post_(attention|ffn)_(norm|residual)\.weight$", name)
+        if m:
+            assert bid is not None
+            parts = self._gate_parts.setdefault(f"{bid}.{m.group(1)}", {})
+            parts[m.group(2)] = data_torch
+            if len(parts) < 2:
+                return
+            del self._gate_parts[f"{bid}.{m.group(1)}"]
+            w = parts["residual"].float()
+            branch_scale = torch.sigmoid(w)
+            resid_scale = torch.sqrt(1.0 + branch_scale) * torch.exp(-0.5 * torch.nn.functional.softplus(w))
+            if m.group(1) == "attention":
+                norm_tensor, resid_tensor = gguf.MODEL_TENSOR.ATTN_POST_NORM, gguf.MODEL_TENSOR.ATTN_RESID_SCALE
+            else:
+                norm_tensor, resid_tensor = gguf.MODEL_TENSOR.FFN_POST_NORM, gguf.MODEL_TENSOR.FFN_RESID_SCALE
+            yield self.format_tensor_name(norm_tensor, bid), parts["norm"].float() * branch_scale
+            yield self.format_tensor_name(resid_tensor, bid), resid_scale
+            return
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if self._gate_parts:
+            raise ValueError(f"Ergo: unpaired residual gate tensors: {sorted(self._gate_parts)}")
 
 
 @ModelBase.register("GPTNeoXForCausalLM")
@@ -5434,6 +5723,278 @@ class Qwen3_5TextModel(_LinearAttentionVReorderBase):
 @ModelBase.register("Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM")
 class Qwen3_5MoeTextModel(_LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
+
+
+@ModelBase.register(
+    "DFlashDraftModel",
+    "DFlash2DraftModel",
+    "Qwen3DFlashModel",
+    "Qwen4DFlashModel",
+    "Qwen4DFlash2Model",
+)
+class DFlashModel(Qwen3Model):
+    model_arch = gguf.MODEL_ARCH.DFLASH
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        res = super().get_vocab_base_pre(tokenizer)
+        # Qwen4 shares Qwen3.5's tokenizer hash but uses tiktoken ignore_merges.
+        tokenizer_json = self.dir_model / "tokenizer.json"
+        if res == "qwen35" and tokenizer_json.is_file():
+            with open(tokenizer_json, encoding="utf-8") as f:
+                if json.load(f).get("model", {}).get("ignore_merges"):
+                    res = "qwen4"
+        return res
+
+    def set_vocab(self):
+        if self.target_model_dir is None:
+            raise ValueError(
+                "DFlash/DFlash2/DSpark draft models require --target-model-dir pointing to the target model directory."
+            )
+        logger.info(f"DFlash: Using tokenizer from target model: {self.target_model_dir}")
+        original_dir = self.dir_model
+        self.dir_model = self.target_model_dir
+
+        try:
+            with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
+                target_hparams = json.load(f)
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+
+            # Handle Qwen4 target tokenizers (including tokenizer-compat/ layout) without
+            # delegating to a subclass whose super() call expects its own type.
+            compat = self.dir_model / "tokenizer-compat"
+            if target_arch.startswith("Qwen4") and not (self.dir_model / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file():
+                self.dir_model = compat
+                super().set_vocab()
+            else:
+                target_cls = None
+                try:
+                    target_cls = ModelBase.from_model_architecture(target_arch, model_type=ModelType.TEXT)
+                except NotImplementedError:
+                    target_cls = None
+
+                if target_cls is not None and target_cls is not type(self) and not target_arch.startswith("Qwen4"):
+                    if target_arch == "NemotronHForCausalLM":
+                        setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+                    target_cls.set_vocab(self)  # type: ignore[call-arg]
+                else:
+                    super().set_vocab()
+        finally:
+            self.dir_model = original_dir
+
+        mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
+        if mask_token_id is None:
+            mask_token_id = self.hparams.get("mask_token_id")
+        if mask_token_id is not None:
+            self.gguf_writer.add_mask_token_id(int(mask_token_id))
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+
+        dflash_config = self.hparams.get("dflash_config", {})
+        head_dim = self.hparams.get("head_dim") or self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
+        partial_rotary_factor = self.rope_parameters.get("partial_rotary_factor")
+        if partial_rotary_factor is not None:
+            rot_dim = int(head_dim * partial_rotary_factor)
+            self.gguf_writer.add_rope_dimension_count(rot_dim)
+        else:
+            rot_dim = head_dim
+
+        if (value_scale := dflash_config.get("attention_value_scale")) is not None:
+            self.gguf_writer.add_attn_value_scale(float(value_scale))
+
+        hidden_act = self.hparams.get("hidden_act")
+        if hidden_act is not None and hidden_act != "silu":
+            self.gguf_writer.add_hidden_activation(str(hidden_act))
+
+        block_size = dflash_config.get("block_size", self.hparams.get("block_size", 16))
+        self.gguf_writer.add_block_size(int(block_size))
+
+        if "conv_kernel_size" in dflash_config:
+            self.gguf_writer.add_conv_kernel_size(int(dflash_config["conv_kernel_size"]))
+            self.gguf_writer.add_conv_group_size(int(dflash_config["conv_group_size"]))
+            self.gguf_writer.add_selector_rank(int(dflash_config["selector_rank"]))
+            self.gguf_writer.add_selector_top_k(int(dflash_config["selector_top_k"]))
+            softcap_mode = dflash_config.get("selector_softcap_mode", "before_correction")
+            if softcap_mode not in ("before_correction", "after_correction"):
+                raise ValueError(f"DFlash2: unknown selector_softcap_mode {softcap_mode!r}")
+            if softcap_mode == "after_correction":
+                self.gguf_writer.add_selector_softcap_after_correction(True)
+
+        output_multiplier = dflash_config.get(
+            "output_multiplier", self.hparams.get("output_multiplier")
+        )
+        if output_multiplier is not None:
+            self.gguf_writer.add_logit_scale(float(output_multiplier))
+        softcap = dflash_config.get(
+            "final_logit_softcapping", self.hparams.get("final_logit_softcapping")
+        )
+        if softcap is not None and float(softcap) > 0:
+            self.gguf_writer.add_final_logit_softcapping(float(softcap))
+        embedding_scale = dflash_config.get(
+            "input_embedding_scale", self.hparams.get("input_embedding_scale")
+        )
+        if embedding_scale is None and self.target_model_dir is not None:
+            target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
+            if get_model_architecture(target_hparams, ModelType.TEXT).startswith("Gemma"):
+                target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
+                embedding_scale = target_hparams["hidden_size"] ** 0.5
+        if embedding_scale is not None:
+            self.gguf_writer.add_embedding_scale(float(embedding_scale))
+
+        target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
+        if target_layer_ids:
+            # HF hidden_states[i+1] is the output of layer i == input to layer i+1 in llama.cpp.
+            self.gguf_writer.add_target_layers([int(i) + 1 for i in target_layer_ids])
+
+        use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
+        sliding_window = dflash_config.get("swa_window_size") or self.hparams.get("sliding_window")
+        layer_types = self.hparams.get("layer_types")
+        if use_sliding_window and sliding_window:
+            is_swa = (
+                [True] * self.block_count
+                if dflash_config.get("use_swa", False) or not layer_types
+                else [lt == "sliding_attention" for lt in layer_types]
+            )
+            self.gguf_writer.add_sliding_window(int(sliding_window))
+            self.gguf_writer.add_sliding_window_pattern(is_swa)
+
+        causal = self.hparams.get("is_causal")
+        if causal is None:
+            causal = dflash_config.get("causal")
+        if causal is not None:
+            self.gguf_writer.add_causal_attention(bool(causal))
+
+        if self._target_uses_mrope():
+            self.gguf_writer.add_rope_dimension_sections([rot_dim // 2, 0, 0, 0])
+
+    def _target_uses_mrope(self) -> bool:
+        if self.target_model_dir is None:
+            return False
+        with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg = cfg.get("text_config", cfg)
+        rope = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
+        return "mrope_section" in rope
+
+    _ROPE_PERMUTE_SUFFIXES = (
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.q_norm.weight",
+        "self_attn.k_norm.weight",
+    )
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if not name.startswith(("model.", "lm_head.")):
+            name = "model." + name
+        if "sink" in name and not name.endswith(".weight"):
+            name += ".weight"
+
+        if name == "model.embed_tokens.weight" and not self.hparams.get("has_embed_tokens", True):
+            return
+
+        if not self.hparams.get("rope_is_neox_style", True) and name.endswith(self._ROPE_PERMUTE_SUFFIXES):
+            head_dim = self.hparams["head_dim"]
+            shape = data_torch.shape
+            data_torch = data_torch.reshape(-1, head_dim // 2, 2, *shape[1:]).transpose(1, 2).reshape(shape)
+
+        if name in (
+            "model.candidate_selector.predecessor_codebook",
+            "model.candidate_selector.successor_codebook",
+        ):
+            data_torch = data_torch[:self.hparams["vocab_size"]]
+            name += ".weight"
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register(
+    "Qwen3DSparkModel",
+    "DSparkDraftModel",
+    "DSparkSpeculator",
+    "Qwen4DSparkModel",
+    "Qwen4ExpDSparkModel",
+    "Lfm2DSparkDraftModel",
+    "LingDSparkModel",
+)
+class DSparkModel(DFlashModel):
+    model_arch = gguf.MODEL_ARCH.DFLASH
+
+    def __init__(self, dir_model: Path, *args, **kwargs):
+        hparams = kwargs.pop("hparams", None)
+        if hparams is None:
+            hparams = ModelBase.load_hparams(dir_model, False)
+
+        # EAGLE3-style exports use 1+N bonus-anchor blocks; DFlash-lineage exports sample from anchor.
+        self._sample_from_anchor = bool(hparams.get(
+            "sample_from_anchor",
+            "transformer_layer_config" not in hparams and "aux_hidden_state_layer_ids" not in hparams,
+        ))
+        if "transformer_layer_config" in hparams:
+            hparams = {**hparams, **hparams["transformer_layer_config"]}
+
+        super().__init__(dir_model, *args, hparams=hparams, **kwargs)
+
+        if "aux_hidden_state_layer_ids" in self.hparams:
+            self.hparams.setdefault("dflash_config", {
+                "mask_token_id": self.hparams.get("mask_token_id"),
+                "target_layer_ids": [int(i) - 1 for i in self.hparams["aux_hidden_state_layer_ids"]],
+            })
+        else:
+            self.hparams.setdefault("dflash_config", {
+                k: self.hparams[k] for k in ("target_layer_ids", "mask_token_id") if k in self.hparams
+            })
+
+        markov_head_type = self.hparams.get("markov_head_type", "vanilla")
+        if markov_head_type not in ("vanilla", "rnn"):
+            raise ValueError(f"unsupported markov_head_type {markov_head_type!r}")
+
+        n_vocab = self.hparams["vocab_size"]
+        self._n_vocab_draft = self.hparams.get("draft_vocab_size") or n_vocab
+        if self._n_vocab_draft > n_vocab:
+            raise ValueError(f"draft_vocab_size {self._n_vocab_draft} exceeds vocab_size {n_vocab}")
+        self._d2t: Tensor | None = None
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_sample_from_anchor(self._sample_from_anchor)
+
+        has_conf = any("confidence_head.proj" in name for name in self.model_tensors)
+        self.gguf_writer.add_has_confidence_head(has_conf)
+
+        has_markov_ctx = any("markov_ctx_norm" in name for name in self.model_tensors)
+        if has_markov_ctx:
+            self.gguf_writer.add_has_markov_context(True)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name in ("t2d", "model.t2d"):
+            return
+        if name in ("d2t", "model.d2t"):
+            self._d2t = data_torch
+            return
+
+        if self._n_vocab_draft == self.hparams["vocab_size"] and name.endswith("lm_head.weight"):
+            return
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+
+        n_vocab = self.hparams["vocab_size"]
+        if self._n_vocab_draft < n_vocab and self._d2t is None:
+            raise ValueError(f"draft_vocab_size {self._n_vocab_draft} < vocab_size {n_vocab} but no d2t table found")
+
+        if self._d2t is not None:
+            data = LazyTorchTensor.to_eager(self._d2t).to(torch.int64).cpu().numpy().reshape(-1)
+            if data.size != self._n_vocab_draft:
+                raise ValueError(f"d2t size {data.size} does not match draft_vocab_size {self._n_vocab_draft}")
+            data = data + np.arange(data.size, dtype=np.int64)
+            if np.any((data < 0) | (data >= n_vocab)):
+                raise ValueError(f"d2t target ids out of range for target vocab size {n_vocab}")
+            if np.unique(data).size != data.size:
+                raise ValueError("d2t contains duplicate target ids")
+            logger.info(f"{'d2t,':<30} --> I64, shape = {{{data.size}}}")
+            self.gguf_writer.add_tensor("d2t", data, raw_dtype=gguf.GGMLQuantizationType.I64)
 
 
 @ModelBase.register("GPT2LMHeadModel")
@@ -13440,6 +14001,10 @@ def parse_args() -> argparse.Namespace:
         "--glm52-external-experts", action="store_true",
         help="For GLM_MOE_DSA exports, omit routed expert tensors that will be served from a separate expert pack at runtime.",
     )
+    parser.add_argument(
+        "--target-model-dir", type=Path, default=None,
+        help="Path to the target model directory for paired draft models (DFlash / DFlash2 / DSpark) that inherit tokenizer and target metadata.",
+    )
 
     args = parser.parse_args()
     if not args.print_supported_models and args.model is None:
@@ -13592,7 +14157,8 @@ def main() -> None:
                                      remote_hf_model_id=hf_repo_id, disable_mistral_community_chat_template=disable_mistral_community_chat_template,
                                      sentence_transformers_dense_modules=args.sentence_transformers_dense_modules,
                                      fuse_gate_up_exps=args.fuse_gate_up_exps,
-                                     glm52_external_experts=args.glm52_external_experts
+                                     glm52_external_experts=args.glm52_external_experts,
+                                     target_model_dir=args.target_model_dir
                                      )
 
         if args.vocab_only:

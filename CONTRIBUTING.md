@@ -6,24 +6,38 @@ take responsibility for maintaining it. Support is best effort.
 
 Participation in this project is governed by the [Code of Conduct](.github/CODE_OF_CONDUCT.md).
 
-The first release focuses on the supported DeepSeek and Muse configurations. Please open an issue to discuss
-additional models, new runtime policies or broad interface changes before implementing them.
+Please open an issue to discuss additional models, new runtime policies or broad interface changes before
+implementing them.
+
+## Issues
+
+Open an issue with one of the forms: bug report, WiCi AI desktop app, model or quantization request, feature or
+hardware request, performance report or question. The form sets the issue's type label, and its answers on the
+operating system, backend and model storage add labels of their own. [Triage](.github/workflows/triage.yml)
+assigns each new issue to an owner.
 
 ## Pull requests
 
 - Work on a short branch name without `/` and without the name of the tool that produced the change.
 - Keep each pull request to one concern. Separate numerical or algorithm changes from source-layout changes.
+- A fix to code that InferSSD takes from llama.cpp is accepted here when the problem affects InferSSD: show it
+  in InferSSD, keep the change to what the fix needs and say whether current llama.cpp has the same problem.
+  Sending the fix to [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) as well is welcome; a problem
+  that does not affect InferSSD belongs there only. With the `upstream` alias from [Checks](#checks),
+  `git diff upstream:src/llama-vocab.cpp HEAD:engine/src/llama-vocab.cpp` shows what InferSSD changed in a file.
 - Pull requests are squash-merged, so the pull request title becomes the commit title on `main`.
-- Do not add automated trailers. Use `Co-authored-by` only for human co-authors.
 - Keep internal code names, task numbers, machine names, run IDs, credentials, personal paths, private
   addresses and links to private repositories out of code, branch names, commits, pull requests and issues.
+- Pull requests are reviewed, verified on devices and merged by an automated reviewer. It takes pull
+  requests from collaborators with write access on its own; for other authors, a maintainer reads the change
+  first and then starts it.
 
 ### Pull request titles
 
 Use `area: summary`, for example:
 
 ```text
-ci: add isolated Mac base and PR performance comparisons
+ci: remove the paused device CI
 cuda, metal: fix expert staging
 ```
 
@@ -43,6 +57,7 @@ cuda, metal: fix expert staging
 | `ggml` | ggml core, scheduler, allocator and shared SSD modules |
 | `cuda` | CUDA backend and CUDA expert executor |
 | `metal` | Metal backend and macOS GPU paths |
+| `vulkan` | Vulkan backend |
 | `cpu` | CPU backend and CPU expert executor |
 | `server` | HTTP server, prompt cache and request lifecycle |
 | `model` | Model architectures, chat templates and conversion |
@@ -61,7 +76,11 @@ on every pull request.
 
 - Start new files with `SPDX-License-Identifier: Apache-2.0`.
 - Code ported or transcribed from a third-party project keeps its original license and copyright notice.
-  Add its origin to [NOTICE](NOTICE).
+  [NOTICE](NOTICE) lists each such project once: add a project that is not listed. Code from llama.cpp falls
+  under its entry at any revision. Name the source commit in the pull request description, so that the
+  squash commit on `main` keeps it.
+- A chat template copied from a model's repository is listed with its source, revision and license in
+  [engine/models/templates/README.md](engine/models/templates/README.md).
 - Bundled llama.cpp and ggml files keep their MIT notices.
 
 ## Checks
@@ -80,9 +99,22 @@ python3 -m pip install ./framework pytest
 python3 -m pytest -q bench/tests framework/tests
 python3 scripts/inferssd/check-layering.py
 python3 scripts/inferssd/check-layout.py
-python3 scripts/public-scan.py --skip upstream
-gitleaks git --log-opts="--all"
+python3 scripts/public-scan.py --skip upstream origin/main..HEAD
+gitleaks git --log-opts="origin/main..HEAD"
 ```
+
+As in CI, the last two check the branch's own commits. Without the range, `public-scan.py` checks every
+branch in the clone.
+
+On Windows, run the framework tests only, as the Windows CI job does:
+
+```sh
+python -m pip install ./framework pytest
+python -m pytest -q framework/tests
+```
+
+The bench harness supports Linux and macOS only, and `bench/tests` imports POSIX-only modules, so it does not
+run on Windows. Those tests run in the Linux CI job on every pull request.
 
 Framework lint and type checks are listed in [development checks](framework/README.md#development-checks);
 the hosted checks are defined in [.github/workflows](.github/workflows).
@@ -90,18 +122,18 @@ the hosted checks are defined in [.github/workflows](.github/workflows).
 Python tests use synthetic inputs and do not start a model. Run them with Python 3.9 or 3.12; the recorded
 transcript checks are bound to those versions and skip on others. CI runs both. Unexpected skipped tests are
 failures. Native test targets are described in [testing](docs/testing.md). CI builds the documented CMake presets,
-runs the CPU unit tests and the macOS cache tests on hosted runners, and compiles the CUDA server whenever the
-engine or build configuration changes.
-
-Device performance checks are triggered by maintainers after review and run only for pull requests from
-branches in this repository; fork pull requests receive hosted CI only. See [device CI](bench/ci/README.md).
+runs the native tests labelled `ci` on Linux, macOS and Windows hosted runners, and compiles the CUDA server
+whenever the engine or build configuration changes. These checks run for pull requests and again on every merge
+to `main`; a failure on `main` is fixed or reverted.
 
 ## Review checklist
 
 - Explain the concrete behavior, its cause and the evidence for the change.
-- Include a regression test for a behavior fix; use synthetic inputs where possible.
+- Include a regression test for a behavior fix; use synthetic inputs where possible. Add a test that needs no
+  GPU or model to hosted CI with `inferssd_ci_test` (see [testing](docs/testing.md)).
 - Keep placement decisions general and derived from measured costs, without machine-specific shortcuts.
-- Check CPU-only and applicable CUDA or macOS builds when shared code changes.
+- Shared code is built for every backend (CPU, CUDA, ROCm, Vulkan and Metal; the CUDA sources also build
+  ROCm) and every operating system (Linux, macOS and Windows). Keep it building on each and say in the pull
+  request which you built and ran.
 - Document memory ownership, thread lifetime and resource limits affected by the change.
-- Report performance only with the exact source, model, configuration and workload recorded. See the
-  [measurement checklist](docs/benchmark.md#reproducing-a-result).
+- Report performance only with the exact source, model, configuration and workload recorded.

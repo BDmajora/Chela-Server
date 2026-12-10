@@ -10,11 +10,13 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -70,6 +72,32 @@ common_time_meas::~common_time_meas() {
 // CPU utils
 //
 
+int32_t common_cpu_count_apple_perf_cores(const std::vector<std::pair<std::string, int32_t>> & levels) {
+    if (levels.empty()) {
+        return 0;
+    }
+    int64_t total = 0;
+    for (const auto & level : levels) {
+        bool has_non_space = false;
+        std::string lower;
+        lower.reserve(level.first.size());
+        for (unsigned char c : level.first) {
+            if (!std::isspace(c)) {
+                has_non_space = true;
+            }
+            lower.push_back(static_cast<char>(std::tolower(c)));
+        }
+        if (!has_non_space || level.second < 0) {
+            return 0;
+        }
+        if (lower.find("efficiency") != std::string::npos) {
+            continue;
+        }
+        total += level.second;
+    }
+    return total > 0 && total <= INT32_MAX ? static_cast<int32_t>(total) : 0;
+}
+
 int32_t common_cpu_get_num_physical_cores() {
 #ifdef __linux__
     // enumerate the set of thread siblings, num entries is num cores
@@ -89,15 +117,57 @@ int32_t common_cpu_get_num_physical_cores() {
         return static_cast<int32_t>(siblings.size());
     }
 #elif defined(__APPLE__) && defined(__MACH__)
-    int32_t num_physical_cores;
-    size_t len = sizeof(num_physical_cores);
+    int32_t total_physical_cores = 0;
+    size_t total_len = sizeof(total_physical_cores);
+    const bool has_total =
+        sysctlbyname("hw.physicalcpu", &total_physical_cores, &total_len, NULL, 0) == 0 &&
+        total_len == sizeof(total_physical_cores) && total_physical_cores > 0;
+
+    int32_t nperflevels = 0;
+    size_t len = sizeof(nperflevels);
+    if (sysctlbyname("hw.nperflevels", &nperflevels, &len, NULL, 0) == 0 &&
+            len == sizeof(nperflevels) && nperflevels > 0 && nperflevels <= 64) {
+        std::vector<std::pair<std::string, int32_t>> levels;
+        levels.reserve(static_cast<size_t>(nperflevels));
+        int64_t seen = 0;
+        bool complete = true;
+        for (int32_t i = 0; i < nperflevels; ++i) {
+            char key[64];
+            char name[64] = {};
+            size_t name_len = sizeof(name) - 1;
+            std::snprintf(key, sizeof(key), "hw.perflevel%d.name", i);
+            if (sysctlbyname(key, name, &name_len, NULL, 0) != 0 || name_len == 0) {
+                complete = false;
+                break;
+            }
+            name[sizeof(name) - 1] = '\0';
+
+            int32_t n = 0;
+            size_t n_len = sizeof(n);
+            std::snprintf(key, sizeof(key), "hw.perflevel%d.physicalcpu", i);
+            if (sysctlbyname(key, &n, &n_len, NULL, 0) != 0 || n_len != sizeof(n) || n < 0) {
+                complete = false;
+                break;
+            }
+            seen += n;
+            levels.emplace_back(name, n);
+        }
+        if (complete && (!has_total || seen == total_physical_cores)) {
+            const int32_t n_cores = common_cpu_count_apple_perf_cores(levels);
+            if (n_cores > 0) {
+                return n_cores;
+            }
+        }
+    }
+
+    int32_t num_physical_cores = 0;
+    len = sizeof(num_physical_cores);
     int result = sysctlbyname("hw.perflevel0.physicalcpu", &num_physical_cores, &len, NULL, 0);
-    if (result == 0) {
+    if (result == 0 && len == sizeof(num_physical_cores) && num_physical_cores > 0) {
         return num_physical_cores;
     }
-    result = sysctlbyname("hw.physicalcpu", &num_physical_cores, &len, NULL, 0);
-    if (result == 0) {
-        return num_physical_cores;
+    if (has_total) {
+        return total_physical_cores;
     }
 #elif defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__) // windows 7 and later
     // TODO: windows + arm64 + mingw64
@@ -1141,14 +1211,16 @@ struct common_init_result::impl {
     std::vector<llama_sampler_seq_config> samplers_seq_config;
 };
 
-common_init_result::common_init_result(common_params & params) :
+common_init_result::common_init_result(
+        common_params & params,
+        const common_before_context_fn & before_context) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
     if (params.fit_params) {
         LOG_INF("%s: fitting params to device memory, for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on\n", __func__);
-        common_fit_params(params.model.path.c_str(), &mparams, &cparams,
+        common_fit_params(params.model.get_paths(), &mparams, &cparams,
             params.tensor_split,
             params.tensor_buft_overrides.data(),
             params.fit_params_target.data(),
@@ -1156,7 +1228,7 @@ common_init_result::common_init_result(common_params & params) :
             params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
     }
 
-    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
         return;
     }
@@ -1182,6 +1254,12 @@ common_init_result::common_init_result(common_params & params) :
         llama_adapter_meta_val_str(la.ptr, "adapter.lora.prompt_prefix", buf, sizeof(buf));
         la.prompt_prefix = buf;
         pimpl->lora.emplace_back(std::move(lora)); // copy to list of loaded adapters
+    }
+
+    // Run caller hook (for example multimodal projector loading) before llama_init_from_model()
+    // so context fitting, elastic weight homing, and expert caches measure remaining device/host memory.
+    if (before_context && !before_context(model)) {
+        return;
     }
 
     // updates params.sampling
@@ -1266,8 +1344,22 @@ std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
     return pimpl->lora;
 }
 
-common_init_result_ptr common_init_from_params(common_params & params) {
-    common_init_result_ptr res(new common_init_result(params));
+common_init_result_ptr common_init_from_params(
+        common_params & params,
+        const common_before_context_fn & before_context) {
+    bool before_context_failed = false;
+    common_before_context_fn wrapped_before_context;
+    if (before_context) {
+        wrapped_before_context = [&](llama_model * model) {
+            if (!before_context(model)) {
+                before_context_failed = true;
+                return false;
+            }
+            return true;
+        };
+    }
+
+    common_init_result_ptr res(new common_init_result(params, wrapped_before_context));
 
     llama_model * model = res->model();
     if (model == NULL) {
@@ -1277,7 +1369,9 @@ common_init_result_ptr common_init_from_params(common_params & params) {
 
     llama_context * lctx = res->context();
     if (lctx == NULL) {
-        LOG_ERR("%s: failed to create context with model '%s'\n", __func__, params.model.path.c_str());
+        if (!before_context_failed) {
+            LOG_ERR("%s: failed to create context with model '%s'\n", __func__, params.model.path.c_str());
+        }
         return res;
     }
 
@@ -1288,6 +1382,7 @@ common_init_result_ptr common_init_from_params(common_params & params) {
         params.ctx_shift = false;
     }
 
+    params.control_vector_identity.clear();
     if (!params.control_vectors.empty()) {
         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
         if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
@@ -1307,6 +1402,18 @@ common_init_result_ptr common_init_from_params(common_params & params) {
         if (err) {
             return res;
         }
+
+        // FNV-1a over the applied control vector payload and layer range.
+        uint64_t hash = 1469598103934665603ull;
+        const auto mix = [&](const void * data, size_t size) {
+            for (size_t i = 0; i < size; ++i) {
+                hash = (hash ^ static_cast<const uint8_t *>(data)[i]) * 1099511628211ull;
+            }
+        };
+        const int32_t layers[3] = { cvec.n_embd, params.control_vector_layer_start, params.control_vector_layer_end };
+        mix(layers, sizeof(layers));
+        mix(cvec.data.data(), cvec.data.size() * sizeof(float));
+        params.control_vector_identity = string_format("%016" PRIx64, hash);
     }
 
     if (llama_pooling_type(lctx) == LLAMA_POOLING_TYPE_RANK) {
@@ -1398,6 +1505,23 @@ std::string common_get_model_endpoint() {
     return model_endpoint;
 }
 
+// The longest draft the configured speculative decoding verifies (each implementation's n_max): what a recurrent state
+// must be able to roll back by.
+uint32_t common_speculative_draft_bound(const common_params_speculative & params) {
+    const uint32_t draft_bound = params.has_dft() ? (uint32_t) std::max(0, params.draft.n_max) : 0;
+    uint32_t type_bound = 0;
+    switch (params.type) {
+        case COMMON_SPECULATIVE_TYPE_NONE:          type_bound = 0; break;
+        case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  type_bound = params.ngram_simple.size_m; break;
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   type_bound = params.ngram_map_k.size_m; break;
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: type_bound = params.ngram_map_k4v.size_m; break;
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     type_bound = (uint32_t) std::max(0, params.ngram_mod.n_max); break;
+        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   type_bound = 8; break;
+        default:                                    type_bound = (uint32_t) std::max(0, params.draft.n_max); break;
+    }
+    return std::max(type_bound, draft_bound);
+}
+
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     auto * mem = llama_get_memory(ctx);
     if (mem == nullptr) {
@@ -1417,6 +1541,14 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     if (ret != 0) {
         LOG_ERR("%s: llama_decode() failed: %d\n", __func__, ret);
         res = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+        goto done;
+    }
+
+    // A recurrent state with rollback planes removes a tail of up to llama_n_rs_seq tokens, after a decode step that
+    // verified them: the two tokens above may have been two steps (a context that splits outside a request's decode).
+    if (llama_n_rs_seq(ctx) > 0) {
+        LOG_INF("%s: the target context rolls back up to %u tokens\n", __func__, llama_n_rs_seq(ctx));
+        res = COMMON_CONTEXT_SEQ_RM_TYPE_RS;
         goto done;
     }
 
@@ -1457,6 +1589,23 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
     mparams.tensor_split    = params.tensor_split;
+    mparams.check_tensor_split = llama_ssd_options_has_experts(params.ssd_options.get());
+    // A default SSD launch uses one visible GPU of the backend its GPU tier runs on, with routed experts or
+    // without: a model without them homes its layers' matrices for one GPU (llama_dense_homes). That backend
+    // is built from the CUDA sources and registers as CUDA, or as ROCm when HIP builds it (GGML_CUDA_NAME).
+    // Explicit layer placement is opt-in.
+    if (params.ssd_enabled && !params.split_mode_explicit &&
+            params.devices.empty() && params.split_mode == LLAMA_SPLIT_MODE_LAYER &&
+            std::none_of(std::begin(params.tensor_split), std::end(params.tensor_split), [](float w) { return w != 0; })) {
+        for (const char * name : { "CUDA", "ROCm" }) {
+            const auto reg = ggml_backend_reg_by_name(name);
+            if (reg && ggml_backend_reg_dev_count(reg) > 1) {
+                mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
+                LOG_INF("%s: the SSD launch uses visible GPU %d (single-device mode)\n", __func__, params.main_gpu);
+                break;
+            }
+        }
+    }
     mparams.use_mmap        = params.use_mmap;
     mparams.use_direct_io   = params.use_direct_io;
     mparams.use_mlock       = params.use_mlock;
@@ -1464,6 +1613,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
     mparams.defer_experts   = params.defer_experts;
+    mparams.ssd_homes       = params.ssd_enabled;
+    mparams.mtp             = params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
@@ -1486,12 +1637,26 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     return mparams;
 }
 
+struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams) {
+    if (paths.size() == 1) {
+        return llama_model_load_from_file(paths[0].c_str(), mparams);
+    }
+
+    std::vector<const char *> c_paths;
+    c_paths.reserve(paths.size());
+    for (const auto & path : paths) {
+        c_paths.push_back(path.c_str());
+    }
+    return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+}
+
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
     auto cparams = llama_context_default_params();
 
     cparams.n_ctx             = params.n_ctx;
     cparams.ssd_options       = params.ssd_options.get();
     cparams.n_seq_max         = params.n_parallel;
+    cparams.n_rs_seq          = common_speculative_draft_bound(params.speculative);
     cparams.n_batch           = params.n_batch;
     cparams.n_ubatch          = params.n_ubatch;
     cparams.n_threads         = params.cpuparams.n_threads;

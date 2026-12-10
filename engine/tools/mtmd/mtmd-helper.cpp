@@ -10,6 +10,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "llama.h"
+#include "llama-ssd.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -233,7 +234,7 @@ struct decode_embd_batch {
 };
 
 // Helper function for decoding an image whose embeddings have already been calculated
-int32_t mtmd_helper_decode_image_chunk(
+static int32_t decode_media_chunk(
         mtmd_context * ctx,
         struct llama_context * lctx,
         const mtmd_input_chunk * chunk,
@@ -241,7 +242,7 @@ int32_t mtmd_helper_decode_image_chunk(
         llama_pos n_past,
         llama_seq_id seq_id,
         int32_t n_batch,
-        llama_pos * new_n_past) {
+        llama_pos * new_n_past, mtmd_helper_reclaim_kv reclaim, void * user_data) {
     GGML_ASSERT(n_batch > 0);
     auto chunk_type = mtmd_input_chunk_get_type(chunk);
     const char * name = chunk_type == MTMD_INPUT_CHUNK_TYPE_IMAGE ? "image" : "audio";
@@ -294,6 +295,10 @@ int32_t mtmd_helper_decode_image_chunk(
 
         int64_t t1 = ggml_time_ms();
         int32_t ret = llama_decode(lctx, batch_embd_view);
+        if (ret == 1 && reclaim && reclaim(user_data)) {
+            LOG_INF("retrying %s batch %d/%d after reclaiming KV space\n", name, i_batch+1, n_img_batches);
+            ret = llama_decode(lctx, batch_embd_view);
+        }
         if (ret != 0) {
             LOG_ERR("failed to decode %s\n", name);
             llama_set_causal_attn(lctx, true); // restore causal attn
@@ -314,6 +319,18 @@ int32_t mtmd_helper_decode_image_chunk(
     return 0;
 }
 
+int32_t mtmd_helper_decode_image_chunk(
+        mtmd_context * ctx,
+        struct llama_context * lctx,
+        const mtmd_input_chunk * chunk,
+        float * encoded_embd,
+        llama_pos n_past,
+        llama_seq_id seq_id,
+        int32_t n_batch,
+        llama_pos * new_n_past) {
+    return decode_media_chunk(ctx, lctx, chunk, encoded_embd, n_past, seq_id, n_batch, new_n_past, nullptr, nullptr);
+}
+
 int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
         struct llama_context * lctx,
         const mtmd_input_chunk * chunk,
@@ -322,6 +339,18 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
         int32_t n_batch,
         bool logits_last,
         llama_pos * new_n_past) {
+    return mtmd_helper_eval_chunk_single_with_reclaim(ctx, lctx, chunk, n_past, seq_id,
+            n_batch, logits_last, new_n_past, nullptr, nullptr);
+}
+
+int32_t mtmd_helper_eval_chunk_single_with_reclaim(mtmd_context * ctx,
+        struct llama_context * lctx,
+        const mtmd_input_chunk * chunk,
+        llama_pos n_past,
+        llama_seq_id seq_id,
+        int32_t n_batch,
+        bool logits_last,
+        llama_pos * new_n_past, mtmd_helper_reclaim_kv reclaim, void * user_data) {
     GGML_ASSERT(n_batch > 0);
     int32_t ret;
     llama_batch text_batch = llama_batch_init(n_batch, 0, 1);
@@ -363,7 +392,12 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
 
         LOG_INF("encoding %s slice...\n", name);
 
+        constexpr size_t k_reclaim_step = 256ULL << 20;
         ret = mtmd_encode_chunk(ctx, chunk);
+        while (ret == 2 && lctx != nullptr && llama_ssd_reclaim_device_homes(lctx, k_reclaim_step)) {
+            LOG_WRN("retrying %s slice encode after reclaiming elastic device weights\n", name);
+            ret = mtmd_encode_chunk(ctx, chunk);
+        }
         if (ret != 0) {
             LOG_ERR("failed to encode %s slice\n", name);
             llama_batch_free(text_batch);
@@ -373,7 +407,7 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
         LOG_INF("%s slice encoded in %" PRId64 " ms\n", name, ggml_time_ms() - t0);
 
         float * embd = mtmd_get_output_embd(ctx);
-        ret = mtmd_helper_decode_image_chunk(ctx, lctx, chunk, embd, n_past, seq_id, n_batch, new_n_past);
+        ret = decode_media_chunk(ctx, lctx, chunk, embd, n_past, seq_id, n_batch, new_n_past, reclaim, user_data);
         if (ret != 0) {
             LOG_ERR("failed to decode %s\n", name);
             llama_batch_free(text_batch);

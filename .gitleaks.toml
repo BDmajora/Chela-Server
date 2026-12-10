@@ -10,3 +10,10 @@ condition = "AND"
 regexTarget = "match"
 paths = ['''^(experiments/c0-store|engine/tests/ssd/fixtures/c0-store)/oracle/extraction\.json$''']
 regexes = ['''^read-and-key": "829c2a1faef3e740bc165da82c86461a5d49d03a23fde71c5da56fbde235b969"$''']
+
+[[rules.allowlists]]
+description = "Fixed LoRA adapter fingerprint in the prompt-cache test"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^engine/tests/ssd/test-server-prompt-cache\.cpp$''']
+regexes = ['''^adapted\.adapter_key = "0123456789abcdef"$''']

@@ -120,9 +120,11 @@ def write_artifacts(directory, tier, config):
     rows = records(input_count=len(ids))
     result = stream_chat.summarize(rows, 0, 257_000_000_000, ids, 256)
     final_chat.validate_timings(result)
-    result.update(status="passed", prompt_ids=ids, prompt_sha256=stream_chat.digest(raw_prompt))
+    result.update(status="passed", prompt_ids=ids, prompt_sha256=stream_chat.digest(raw_prompt),
+                  rendered_prompt_sha256=stream_chat.digest(b"synthetic template" + raw_prompt))
     protocol = {"protocol": final_chat.PROTOCOL, "tier": tier,
         "prompt_sha256": result["prompt_sha256"], "output_tokens": 256,
+        "rendered_prompt_sha256": result["rendered_prompt_sha256"],
         "timeout_s": config["request_timeout_s"], "prompt_ids": ids, "input_tokens": len(ids),
         "server_context_tokens": 8192, "server_props": {"total_slots": 1,
             "default_generation_settings": {"n_ctx": 8192}},
@@ -227,6 +229,8 @@ def test_wrapper_receipt_is_validated_not_just_present(setup, change):
 @pytest.mark.parametrize("file,change", [
     ("result.json", lambda r: r["metrics"].update(decode_tps=9)),
     ("result.json", lambda r: r.update(status="failed")),
+    ("result.json", lambda r: r.update(rendered_prompt_sha256="b" * 64)),
+    ("result.protocol.json", lambda r: r.pop("rendered_prompt_sha256")),
     ("result.protocol.json", lambda r: r["request"].update(cache_prompt=True)),
     ("result.protocol.json", lambda r: r["request"].update(n_predict=255)),
     ("result.protocol.json", lambda r: r["server_props"].update(total_slots=2)),

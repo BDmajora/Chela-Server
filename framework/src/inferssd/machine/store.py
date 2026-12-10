@@ -7,6 +7,7 @@ import contextlib
 import os
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -26,7 +27,7 @@ from inferssd.machine.identity import NativeHost, same_hardware
 FILENAME = "machine.json"
 # One probe run measures all three; they are refreshed together.
 CPU_GROUP = ("cpu", "memory", "compute")
-_HELD: set[str] = set()
+_HELD: set[tuple[int, int, str]] = set()
 
 
 class LockBusy(RuntimeError):
@@ -98,10 +99,10 @@ def exclusive(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Iterator[None]:
-    """Hold the lock file next to PATH; reentrant within this process."""
+    """Hold the lock file next to PATH; reentrant for its owning thread."""
     lock = path.with_name(path.name + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
-    key = str(lock.resolve())
+    key = (os.getpid(), threading.get_ident(), str(lock.resolve()))
     if key in _HELD:
         yield
         return
@@ -122,22 +123,29 @@ def exclusive(
         os.close(fd)
 
 
+def replace_text(path: Path, content: str) -> None:
+    """Replace PATH with CONTENT atomically: a reader sees the old file or the new one, whole.
+
+    The caller holds PATH's lock (exclusive)."""
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
 def save(value: Characteristics, path: Optional[Path] = None, *, wait_s: float = 10.0) -> None:
     """Validate, then replace PATH (default: the per-user file) atomically under the lock."""
     path = path or default_path()
     content = dumps(value)
     with exclusive(path, wait_s):
-        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + ".")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(temporary)
-            raise
+        replace_text(path, content)
 
 
 @dataclass(frozen=True)
@@ -211,13 +219,15 @@ def plan_refresh(
         if before != after:
             mark(names, f"probe schema {before or 'none'} -> {after or 'none'}")
             stale = stale or probe == "ssd"
+    # Without a GPU memory probe (e.g. macOS or Vulkan-only), a partial gpus section stays partial.
+    unmeasured = () if "memory" in new["probe_versions"] else ("gpus",)
     for name in BASE_SECTIONS:
         section = saved["sections"].get(name)
         if section is None:
             mark([name], "not measured yet")
         elif section["status"] == "failed":
             mark([name], "last attempt failed")
-        elif section["status"] == "partial":
+        elif section["status"] == "partial" and name not in unmeasured:
             mark([name], "last attempt was partial")
     known = {entry["drive_key"] for entry in saved["storage"]}
     for key in drives:

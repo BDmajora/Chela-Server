@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "options.h"
-#include "llama-model.h"
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/gpu/transport.h"
 #if defined(LLAMA_SSD_STORE)
 #include "ggml-ssd/store/index.h"
+#include "../../ggml/src/ggml-impl.h"
 #endif
 
 #include <cstdio>
@@ -98,7 +98,19 @@ llama_ssd_options * llama_ssd_options_create(const char * file,
     return nullptr;
 }
 
+void llama_ssd_options_set_layer_events(llama_ssd_options * options, bool enabled) {
+    if (options) { options->layer_events = enabled; }
+}
+
+void llama_ssd_options_set_probe(llama_ssd_options * options, bool enabled) {
+    if (options) { options->probe_mode = enabled; }
+}
+
 void llama_ssd_options_free(llama_ssd_options * options) { delete options; }
+
+bool llama_ssd_options_has_experts(const llama_ssd_options * options) {
+    return options && !options->settings.sources()->empty();
+}
 
 bool llama_ssd_check_environment(char * error, size_t size) {
     error_text(error, size, "");
@@ -124,12 +136,14 @@ size_t llama_ssd_schema_json(char * output, size_t size) {
 }
 
 llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
-    : settings(options.settings), debug(options.debug), stream(services) {
+    : settings(options.settings), debug(options.debug), probe_mode(options.probe_mode), stream(services) {
+    // Every SSD context measures host memory, with routed experts or without: the context size
+    // the engine fits (llama_context::fit_context) and the expert caches both take its reading.
+    host_owner = ::host_owner();
+    auto registered = host_owner->make_client();
+    if (!registered) { throw std::runtime_error(registered.error); }
+    host = std::move(registered.value);
     if (!settings.sources()->empty()) {
-        host_owner = ::host_owner();
-        auto registered = host_owner->make_client();
-        if (!registered) { throw std::runtime_error(registered.error); }
-        host = std::move(registered.value);
 #if defined(LLAMA_SSD_STORE)
         auto opened = ssd::store::source_index::open(*settings.sources());
         if (!opened) { throw std::runtime_error(opened.error); }
@@ -149,84 +163,106 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
         const auto contract = events->event("ssd.controller.begin", "{\"schema\":1}");
         if (!contract) { throw std::runtime_error(contract.error); }
     }
-    const auto diagnostics_bound = diagnostics.bind(debug, events.get());
+    // Without layer events the writer has done its part: the settings and the contract line. The executors then get
+    // no writer, and skip the measuring that only their events use. A debug channel still writes what it traces.
+    auto * const observed = options.layer_events || debug.trace || debug.profile ? events.get() : nullptr;
+    const auto diagnostics_bound = diagnostics.bind(debug, observed);
     if (!diagnostics_bound) { throw std::runtime_error(diagnostics_bound.error); }
     const auto effective = settings.json();
     if (!effective) { throw std::runtime_error(effective.error); }
-    std::fprintf(stderr, "[ssd.settings] %s\n", effective.value.c_str());
-    services = {events.get(), &debug, host.get()};
+    GGML_LOG_INFO("[ssd.settings] %s\n", effective.value.c_str());
+    services = {observed, &debug, host.get()};
     services.source = &sources;
     const auto * reserve_mib = settings.integer("vram.reserve_mib");
     constexpr size_t mib = size_t{1} << 20;
     if (!reserve_mib || *reserve_mib > std::numeric_limits<size_t>::max() / mib) {
-        throw std::runtime_error("CUDA allocation reserve is not representable in bytes");
+        throw std::runtime_error("GPU allocation reserve is not representable in bytes");
     }
     services.gpu_reserve_bytes = static_cast<size_t>(*reserve_mib) * mib;
 }
 
-void llama_ssd_context::bind_cpu(ggml_backend_t backend) {
-    const auto registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-    const auto get = reinterpret_cast<ssd::gpu::get_cpu_kernels_v1>(
-        ggml_backend_reg_get_proc_address(registry, "ggml_backend_cpu_ssd_kernels_v1"));
-    const auto * kernels = get ? get() : nullptr;
-    if (!ssd::gpu::valid(kernels)) { throw std::runtime_error("CPU backend has no compatible SSD quantization services"); }
-    services.cpu = kernels;
-}
-
-void llama_ssd_context::attach_backend(ggml_backend_t backend) {
-    if (!sources.resolve) { return; }
-    const auto registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode mode) {
+    const auto dev = ggml_backend_get_device(backend);
+    // The host ledger reads the video memory of the discrete GPUs the context allocates on, not of every one in the
+    // machine (gpu_set). An integrated GPU's memory is host memory, which the ledger reads as such.
+    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        ggml_backend_dev_props props {};
+        ggml_backend_dev_get_props(dev, &props);
+        const auto used = host->use_gpu(props.device_id);
+        if (!used) { throw std::runtime_error(used.error); }
+    }
+    const auto registry = ggml_backend_dev_backend_reg(dev);
+    const auto get_dev = reinterpret_cast<ssd::gpu::get_dev_provider_v1>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_provider_v1"));
     const auto get = reinterpret_cast<ssd::gpu::get_provider_v1>(
-        ggml_backend_reg_get_proc_address(registry, "ggml_backend_cuda_ssd_api_v1"));
-    // A backend without the provider (the CPU, Metal) has no GPU tier: a GPU
-    // there runs the dense layers, and the CPU sink every routed expert.
-    if (!get) { return; }
-    if (gpu_transport) { throw std::runtime_error("one configured CUDA executor per context is supported"); }
-    const auto * provider = get();
-    if (!provider || provider->version != 1 || provider->size != sizeof(*provider) ||
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_provider_v1"));
+    // A backend without the provider (the CPU) has no GPU tier: a GPU there runs
+    // the dense layers, and the CPU sink every routed expert.
+    if (!get_dev && !get) { return; }
+    const auto * provider = get_dev ? get_dev(dev) : get();
+    if (!provider || provider->version != 2 || provider->size != sizeof(*provider) ||
             !provider->device_is_unified || !provider->device_ordinal || !provider->attach_services || !provider->stream) {
-        throw std::runtime_error("CUDA backend has no compatible SSD provider table");
+        throw std::runtime_error("GPU backend has no compatible SSD provider table");
     }
     const auto * transport = provider->transport;
-    if (!transport || transport->version != 1 || transport->size != sizeof(*transport) ||
+    if (transport && (transport->version != 3 || transport->size != sizeof(*transport) ||
             transport->runtime_services_size != sizeof(services) || !transport->create ||
-            !transport->quiesce || !transport->destroy || !transport->copy_ranges ||
-            !transport->dense_has || !transport->dense_prepare || !transport->dense_read_ahead ||
-            !transport->dense_copy || !transport->seed_register || !transport->seed_unregister ||
-            !transport->seed_offer || !transport->seed_fence) {
-        throw std::runtime_error("CUDA backend has no compatible context transport table");
+            !transport->quiesce || !transport->destroy || !transport->stream_plan || !transport->stream_use ||
+            !transport->stream_release || !transport->stream_files)) {
+        throw std::runtime_error("GPU backend has no compatible context transport table");
     }
+    // Without routed experts a GPU that has no transport adds nothing: the backend's own rules place the weights.
+    if (!sources.resolve && !transport) { return; }
     const int device = provider->device_ordinal(backend);
-    if (device < 0 || !services.cpu) { throw std::runtime_error("CUDA SSD device/CPU services are unavailable"); }
-    services.gpu = provider;
-    services.gpu_device = device;
+    // This device of the backend has no expert executor (the graph lane needs host memory it can read).
+    if (device < 0 && !transport) { return; }
+    if (device < 0) { throw std::runtime_error("SSD GPU device is unavailable"); }
+    auto * bound = &services;
+    auto * owned_transport = &gpu_transport;
+    if (services.gpu) {
+        if (!sources.resolve) { throw std::runtime_error("dense SSD weight streaming supports one GPU per context"); }
+        if (mode != LLAMA_SPLIT_MODE_LAYER || provider != services.gpu || !transport ||
+                provider->device_is_unified(device) || provider->device_is_unified(services.gpu_device)) {
+            throw std::runtime_error("multiple SSD expert executors require discrete GPUs of one backend and layer split");
+        }
+        auto & binding = additional_devices[ggml_backend_get_device(backend)];
+        auto registered = host_owner->make_client();
+        if (!registered) { throw std::runtime_error(registered.error); }
+        binding.host = std::move(registered.value);
+        binding.services = services;
+        binding.services.host = binding.host.get();
+        binding.services.gpu_transport = nullptr;
+        bound = &binding.services;
+        owned_transport = &binding.transport;
+    }
+    bound->gpu = provider;
+    bound->gpu_device = device;
+    using supports_ungated = bool (*)(ggml_backend_dev_t);
+    const auto ungated = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr"));
+    const auto ungated_prefill = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr_prefill"));
+    bound->gpu_ungated_relu_sqr = provider->residency
+        ? ungated_prefill && ungated_prefill(dev)
+        : provider->device_is_unified(device) && ungated && ungated(dev);
+    const auto ungated_decode = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr_decode"));
+    bound->gpu_ungated_relu_sqr_decode = provider->residency && ungated_decode && ungated_decode(dev);
     char error[512] {};
-    gpu_transport = std::unique_ptr<void, llama_ssd_source_delete>(
-        transport->create(&services, device, error, sizeof(error)),
-        llama_ssd_source_delete{transport->destroy});
-    if (!gpu_transport) { throw std::runtime_error(error[0] ? error : "cannot create context GPU transport"); }
-    services.gpu_transport = gpu_transport.get();
-    if (!provider->attach_services(backend, &services, error, sizeof(error))) {
+    // The transport streams the weights the context keeps in host memory to the GPU, with routed experts or without.
+    if (transport) {
+        *owned_transport = std::unique_ptr<void, llama_ssd_source_delete>(
+            transport->create(bound, device, error, sizeof(error)),
+            llama_ssd_source_delete{transport->destroy});
+        if (!*owned_transport) { throw std::runtime_error(error[0] ? error : "cannot create context GPU transport"); }
+        bound->gpu_transport = owned_transport->get();
+    }
+    if (!provider->attach_services(backend, bound, error, sizeof(error))) {
         throw std::runtime_error(error[0] ? error : "cannot attach context GPU transport");
     }
 }
 
-void llama_ssd_context::prepare_dense(const llama_model & model) {
-    if (!services.gpu || !gpu_transport) { return; }
-    size_t tensors = 0, bytes = 0;
-    for (const auto & named : model.tensors_by_name) {
-        const auto * tensor = named.second;
-        if (ggml_n_dims(tensor) <= 2 && model.file_mapped(tensor) &&
-                services.gpu->transport->dense_has(gpu_transport.get(), tensor->name, ggml_nbytes(tensor), nullptr)) {
-            ++tensors;
-        }
-    }
-    if (tensors && !services.gpu->transport->dense_prepare(gpu_transport.get(), &bytes)) {
-        throw std::runtime_error("cannot reserve the context dense weight staging buffers");
-    }
-    if (events) {
-        const auto published = events->event("ssd.stream.prepare",
-            "{\"dense_tensors\":" + std::to_string(tensors) + ",\"pinned_bytes\":" + std::to_string(bytes) + "}");
-        if (!published) { throw std::runtime_error(published.error); }
-    }
+const ssd::runtime_services & llama_ssd_context::services_for(ggml_backend_dev_t dev) const {
+    const auto found = additional_devices.find(dev);
+    return found != additional_devices.end() ? found->second.services : services;
 }

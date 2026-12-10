@@ -5,9 +5,12 @@
 #include "vecdotq.cuh"
 #include "turbo-quant.cuh"
 
+#include "ggml-attn-sparse.h"
+
 #include <cstdint>
 
-#define FATTN_KQ_STRIDE       256
+#define FATTN_KQ_STRIDE       GGML_FLASH_ATTN_KQ_STRIDE
+#define FATTN_RANGE_MASK_NE32 (-1)
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
 #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
 
@@ -1024,13 +1027,13 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * __restrict__ mask, int * __restrict__ KV_max, const int ne30, const int s31, const int s33) {
+        const half2 * __restrict__ mask, int * __restrict__ KV_max, const int ne30, const int s31, const int64_t s33) {
     const int ne31     = gridDim.x;
     const int tid      = threadIdx.x;
     const int sequence = blockIdx.y;
     const int jt       = blockIdx.x;
 
-    mask += sequence*s33 + jt*ncols1*s31;
+    mask += int64_t(sequence)*s33 + int64_t(jt)*ncols1*s31;
 
     __shared__ int buf_iw[WARP_SIZE];
     if (tid < WARP_SIZE) {
@@ -1072,6 +1075,34 @@ static __global__ void flash_attn_mask_to_KV_max(
     }
 
     KV_max[sequence*ne31 + jt] = KV_max_sj;
+}
+
+template <int ncols1>
+static __global__ void flash_attn_range_to_KV_max(
+        const int2 * __restrict__ range, int * __restrict__ KV_max,
+        const int ne01, const int ne11, const int ne33, const int s31, const int s33) {
+    const int jt       = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ntiles_x = (ne01 + ncols1 - 1) / ncols1;
+    if (jt >= ntiles_x) {
+        return;
+    }
+    const int sequence = blockIdx.y;
+    const int2 * rseq  = range + (sequence % ne33) * s33;
+
+    int max_hi = 0;
+#pragma unroll
+    for (int j = 0; j < ncols1; ++j) {
+        const int row = jt * ncols1 + j;
+        if (row < ne01) {
+            const int2 r = rseq[row * s31];
+            if (r.x < r.y) {
+                max_hi = max(max_hi, min(ne11, r.y));
+            }
+        }
+    }
+
+    const int kv_max = ((max_hi + FATTN_KQ_STRIDE - 1) / FATTN_KQ_STRIDE) * FATTN_KQ_STRIDE;
+    KV_max[sequence * ntiles_x + jt] = kv_max;
 }
 
 template<int D, int ncols1, int ncols2> // D == head size
@@ -1149,7 +1180,7 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    *dst = rowsum == 0.0f ? 0.0f : dst_val / rowsum;
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -1257,7 +1288,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    *dst = rowsum == 0.0f ? 0.0f : dst_val / rowsum;
 }
 
 template<int D> // D == head size
@@ -1310,7 +1341,7 @@ static __global__ void flash_attn_combine_results(
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
 
-    dst[tid] = VKQ_numerator / VKQ_denominator;
+    dst[tid] = VKQ_denominator == 0.0f ? 0.0f : VKQ_numerator / VKQ_denominator;
 }
 
 // Set by ggml_cuda_flash_attn_ext_pool_size: launch_fattn then only adds up what it would take from the
@@ -1342,7 +1373,8 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    const bool is_range_mask = mask && ggml_flash_attn_ext_get_mask_mode(KQV) == GGML_FLASH_ATTN_MASK_RANGE;
+    GGML_ASSERT(!mask || (is_range_mask ? mask->type == GGML_TYPE_I32 : mask->type == GGML_TYPE_F16));
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -1445,22 +1477,32 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
-        const int s31 = mask->nb[1] / sizeof(half2);
-        const int s33 = mask->nb[3] / sizeof(half2);
-
-        const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
-        const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
-
-        const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
-        const int iter_k = K->ne[1] / FATTN_KQ_STRIDE;
+    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (is_range_mask ? (Q->ne[1] >= 128 || Q->ne[3] > 1) : (Q->ne[1] >= 1024 || Q->ne[3] > 1))) {
+        const int ne_KV_max = ntiles_x * Q->ne[3];
 
         if (pool_size_query) {
             counted(ne_KV_max*sizeof(int));
         } else {
             KV_max.alloc(ne_KV_max);
-            flash_attn_mask_to_KV_max<ncols1><<<blocks_num_KV_max, block_dim_KV_max, 0, main_stream>>>
-                ((const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
+            if (is_range_mask) {
+                const int s31 = mask->nb[1] / sizeof(int2);
+                const int s33 = mask->nb[3] / sizeof(int2);
+                constexpr int block_size = 128;
+                const dim3 blocks_num_KV_max((ntiles_x + block_size - 1) / block_size, Q->ne[3], 1);
+                const dim3 block_dim_KV_max(block_size, 1, 1);
+                flash_attn_range_to_KV_max<ncols1><<<blocks_num_KV_max, block_dim_KV_max, 0, main_stream>>>
+                    ((const int2 *) mask->data, KV_max.ptr, (int) Q->ne[1], (int) K->ne[1], (int) mask->ne[3], s31, s33);
+            } else {
+                const int s31 = mask->nb[1] / sizeof(half2);
+                const int64_t s33 = mask->nb[3] / sizeof(half2);
+
+                const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
+                const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
+                const int iter_k = K->ne[1] / FATTN_KQ_STRIDE;
+
+                flash_attn_mask_to_KV_max<ncols1><<<blocks_num_KV_max, block_dim_KV_max, 0, main_stream>>>
+                    ((const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
+            }
             CUDA_CHECK(cudaGetLastError());
         }
     }
@@ -1594,7 +1636,7 @@ void launch_fattn(
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
         K->ne[0], K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+        mask ? mask->ne[1] : 0, mask ? (is_range_mask ? FATTN_RANGE_MASK_NE32 : mask->ne[2]) : 0, mask ? mask->ne[3] : 0,
         mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
     );
     CUDA_CHECK(cudaGetLastError());

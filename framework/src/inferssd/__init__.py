@@ -2,4 +2,10 @@
 
 from __future__ import annotations
 
-__version__ = "0.0.0"  # set at the first release
+from importlib import metadata
+
+try:
+    # The installed package's own version, which an engine's recorded one replaces (version.py).
+    __version__ = metadata.version("inferssd")
+except metadata.PackageNotFoundError:  # a source tree on sys.path that was never installed
+    __version__ = "0+unknown"

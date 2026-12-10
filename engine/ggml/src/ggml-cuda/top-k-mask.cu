@@ -3,6 +3,8 @@
 #include "top-k-mask.cuh"
 #include "convert.cuh"
 
+#include <cfloat>
+
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
 
 // one block per row: fill the row with -inf, then copy the mask cells of the live picks and the extra cells
@@ -124,6 +126,109 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             vec);
 }
 
+template <typename T_mask>
+static __global__ void top_k_idx_kernel(
+        const int32_t * top_k, const T_mask * mask, const float * score, const int32_t * blocks, const int32_t * extra, int32_t * dst,
+        const int64_t n_kv, const int64_t idx_offset, const int64_t ne1, const int64_t ne2,
+        const int64_t m1, const int64_t m2, const int64_t m3,
+        const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
+        const int64_t sm1, const int64_t sm2, const int64_t sm3,
+        const int64_t sd1, const int64_t sd2, const int64_t sd3,
+        const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
+        const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
+        const int64_t sb0, const int64_t sb1,
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+    const int64_t ir = blockIdx.x;
+    const int64_t i1 = ir % ne1;
+    const int64_t i2 = (ir / ne1) % ne2;
+    const int64_t i3 = ir / (ne1*ne2);
+
+    const T_mask  * mask_row  = mask ? (mask + (i1 % m1)*sm1 + (i2 % m2)*sm2 + (i3 % m3)*sm3) : nullptr;
+    int32_t       * dst_row   = dst   + i1*sd1 + i2*sd2 + i3*sd3;
+    const int32_t * top_k_row = top_k + i1*sk1 + i2*sk2 + i3*sk3;
+
+    const int64_t n_picked   = n_top * n_blk;
+    const int64_t n_out      = n_picked + n_extra;
+    const int64_t n_kv_total = idx_offset + n_kv;
+    constexpr float neg_limit = -FLT_MAX * 0.5f;
+
+    for (int64_t i = threadIdx.x; i < n_out; i += blockDim.x) {
+        if (i >= n_picked) {
+            const int32_t c = extra[(i - n_picked)*se0 + i1*se1 + i2*se2 + i3*se3];
+            dst_row[i] = (c >= 0 && c < n_kv_total) ? c : -1;
+            continue;
+        }
+
+        const int64_t j = blocks ? (i / n_blk) : i;
+        const int64_t k = blocks ? (i % n_blk) : 0;
+
+        const int32_t p = top_k_row[j*sk0];
+        if (p < 0 || p >= n_pick) {
+            dst_row[i] = -1;
+            continue;
+        }
+        if (score && !(score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY)) {
+            dst_row[i] = -1;
+            continue;
+        }
+
+        const int32_t c = blocks ? blocks[k*sb0 + p*sb1] : p;
+        if (c < 0 || c >= n_kv) {
+            dst_row[i] = -1;
+            continue;
+        }
+        if (mask_row && !(ggml_cuda_cast<float>(mask_row[c]) > neg_limit)) {
+            dst_row[i] = -1;
+            continue;
+        }
+        dst_row[i] = (int32_t) (c + idx_offset);
+    }
+}
+
+template <typename T_mask>
+static void top_k_idx_cuda_typed(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[0];
+    const ggml_tensor * mask   = dst->src[1];
+    const ggml_tensor * score  = dst->src[2];
+    const ggml_tensor * blocks = dst->src[3];
+    const ggml_tensor * extra  = dst->src[4];
+
+    const int64_t n_kv       = (int64_t) ggml_get_op_params_i32(dst, 0);
+    const int64_t idx_offset = (int64_t) ggml_get_op_params_i32(dst, 1);
+
+    GGML_ASSERT(dst->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(dst->nb[1] % sizeof(int32_t) == 0);
+    if (mask) {
+        GGML_ASSERT(mask->nb[0] == sizeof(T_mask));
+        GGML_ASSERT(mask->nb[1] % sizeof(T_mask) == 0);
+    }
+
+    const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+
+    const size_t si = sizeof(int32_t);
+    const size_t sf = sizeof(float);
+
+    const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
+    const dim3 grid_dims((unsigned int) ggml_nrows(dst), 1, 1);
+
+    top_k_idx_kernel<T_mask><<<grid_dims, block_dims, 0, ctx.stream()>>>(
+            (const int32_t *) top_k->data,
+            mask   ? (const T_mask  *) mask->data   : nullptr,
+            score  ? (const float   *) score->data  : nullptr,
+            blocks ? (const int32_t *) blocks->data : nullptr,
+            extra  ? (const int32_t *) extra->data  : nullptr,
+            (int32_t *) dst->data,
+            n_kv, idx_offset, dst->ne[1], dst->ne[2],
+            mask ? mask->ne[1] : 1, mask ? mask->ne[2] : 1, mask ? mask->ne[3] : 1,
+            top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+            mask ? mask->nb[1]/sizeof(T_mask) : 0, mask ? mask->nb[2]/sizeof(T_mask) : 0, mask ? mask->nb[3]/sizeof(T_mask) : 0,
+            dst->nb[1]/si, dst->nb[2]/si, dst->nb[3]/si,
+            top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+            score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+            blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+            extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+}
+
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     switch (dst->type) {
         case GGML_TYPE_F16:
@@ -132,6 +237,16 @@ void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         case GGML_TYPE_F32:
             top_k_mask_cuda<float>(ctx, dst);
             break;
+        case GGML_TYPE_I32: {
+            const ggml_tensor * mask = dst->src[1];
+            if (!mask || mask->type == GGML_TYPE_F16) {
+                top_k_idx_cuda_typed<half>(ctx, dst);
+            } else if (mask->type == GGML_TYPE_F32) {
+                top_k_idx_cuda_typed<float>(ctx, dst);
+            } else {
+                GGML_ABORT("unsupported mask type");
+            }
+        } break;
         default:
             GGML_ABORT("unsupported type");
     }

@@ -2,7 +2,9 @@
 
 #include "server-task.h"
 
+#include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <vector>
@@ -25,9 +27,14 @@ private:
     std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
 
+    std::atomic<uint32_t> pending_cancel_count { 0 };
+    std::atomic<uint64_t> cancel_seq           { 0 };
+    std::atomic<bool>     terminating          { false };
+
     // callback functions
     std::function<void(server_task &&)> callback_new_task;
     std::function<void(void)>           callback_update_slots;
+    std::function<void(void)>           callback_on_idle;
     std::function<void(bool)>           callback_sleeping_state;
 
 public:
@@ -81,6 +88,23 @@ public:
         return queue_tasks_deferred.size();
     }
 
+    // Returns true if foreground inference (excluding prewarm and side jobs) is waiting.
+    bool has_pending_foreground_task();
+
+    // Lock-free fast check for in-flight llama_decode abort callbacks.
+    bool has_cancel_or_terminate() const {
+        return pending_cancel_count.load(std::memory_order_acquire) != 0 ||
+               terminating.load(std::memory_order_acquire);
+    }
+
+    uint64_t cancel_sequence() const {
+        return cancel_seq.load(std::memory_order_acquire);
+    }
+
+    // Returns true if the server loop is shutting down or every task id in `task_ids`
+    // has a pending SERVER_TASK_TYPE_CANCEL queued (empty `task_ids` returns false unless terminating).
+    bool should_abort_tasks(const std::vector<int> & task_ids);
+
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called
     //
@@ -93,6 +117,11 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // Register optional function called once when entering idle wait with an empty task queue
+    void on_idle(std::function<void(void)> callback) {
+        callback_on_idle = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

@@ -5,6 +5,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn-wmma-f16.cuh"
+#include "fattn-sparse.cuh"
 #include "fattn.cuh"
 
 template <int DKQ, int DV, int ncols2>
@@ -26,7 +27,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
         }
     }
 
-    if (ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING || amd_wmma_available(cc) || Q->ne[1] <= 32/ncols2) {
+    const bool rdna_cap_ncols32 = amd_wmma_available(cc) &&
+        ((DKQ != 128 && DKQ != 256) || (DKQ == 128 && Q->ne[1] <= 128/ncols2));
+    if (ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING || rdna_cap_ncols32 || Q->ne[1] <= 32/ncols2) {
         ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2>(ctx, dst);
         return;
     }
@@ -48,9 +51,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
+    const bool is_range_mask = mask && ggml_flash_attn_ext_get_mask_mode(KQV) == GGML_FLASH_ATTN_MASK_RANGE;
     bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || (t == mask && is_range_mask)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -244,23 +248,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
             GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
             const int gqa_ratio = Q->ne[2] / K->ne[2];
             if (gqa_ratio == 20) { // GLM 4.7 Flash
-                if (cc >= GGML_CUDA_CC_DGX_SPARK) {
-                    if (Q->ne[1] <= 8) {
-                        ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 16>(ctx, dst);
-                        break;
-                    }
-                    ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 4>(ctx, dst);
-                    break;
-                }
-                if (cc >= GGML_CUDA_CC_BLACKWELL) {
-                    if (Q->ne[1] <= 4 && K->ne[1] >= 65536) {
-                        ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 16>(ctx, dst);
-                        break;
-                    }
-                    ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 4>(ctx, dst);
-                    break;
-                }
-                if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+                if (amd_wmma_available(cc)) {
                     if (Q->ne[1] <= 4) {
                         ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 16>(ctx, dst);
                         break;
@@ -268,7 +256,31 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
                     ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 4>(ctx, dst);
                     break;
                 }
-                if (cc >= GGML_CUDA_CC_TURING) {
+                if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_DGX_SPARK) {
+                    if (Q->ne[1] <= 8) {
+                        ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 16>(ctx, dst);
+                        break;
+                    }
+                    ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 4>(ctx, dst);
+                    break;
+                }
+                if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL) {
+                    if (Q->ne[1] <= 4 && K->ne[1] >= 65536) {
+                        ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 16>(ctx, dst);
+                        break;
+                    }
+                    ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 4>(ctx, dst);
+                    break;
+                }
+                if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+                    if (Q->ne[1] <= 4) {
+                        ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 16>(ctx, dst);
+                        break;
+                    }
+                    ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 4>(ctx, dst);
+                    break;
+                }
+                if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING) {
                     if (Q->ne[1] <= 4) {
                         if (K->ne[1] <= 16384) {
                             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512, 16>(ctx, dst);
@@ -495,11 +507,48 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+    const enum ggml_flash_attn_mask_mode mask_mode = mask ? ggml_flash_attn_ext_get_mask_mode(KQV) : GGML_FLASH_ATTN_MASK_DENSE;
+    const bool is_range_mask = mask_mode == GGML_FLASH_ATTN_MASK_RANGE;
+    const bool is_sparse_idx = mask_mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
+
+    if (is_sparse_idx) {
+        if (!mask || mask->type != GGML_TYPE_I32 || mask->ne[0] < 1 || mask->ne[2] != 1 || max_bias != 0.0f) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (Q->type != GGML_TYPE_F32 || KQV->type != GGML_TYPE_F32 ||
+                Q->ne[0] <= 0 || Q->ne[0] > 576 || Q->ne[0] % 2 != 0 ||
+                V->ne[0] <= 0 || V->ne[0] > 512 || V->ne[0] % 2 != 0) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        auto kv_type_ok = [](ggml_type t) {
+            switch (t) {
+                case GGML_TYPE_F32:
+                case GGML_TYPE_F16:
+                case GGML_TYPE_BF16:
+                case GGML_TYPE_Q4_0:
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_0:
+                case GGML_TYPE_Q5_1:
+                case GGML_TYPE_Q8_0:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        if (!kv_type_ok(K->type) || !kv_type_ok(V->type)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (ggml_cuda_flash_attn_sparse_n_kv_max(dst) <= 0) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return BEST_FATTN_KERNEL_TILE;
+    }
+
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, or if the KV cache is not padded,
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || (t == mask && is_range_mask)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -577,7 +626,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
-    if (mask && mask->ne[2] != 1) {
+    if (mask && (mask->ne[2] != 1 || (is_range_mask ? (mask->type != GGML_TYPE_I32 || mask->ne[0] != 2) : mask->type != GGML_TYPE_F16))) {
         return BEST_FATTN_KERNEL_NONE;
     }
 
@@ -654,7 +703,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_WMMA_F16;
     }
 
-    if (amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) && gqa_opt_applies && Q->ne[0] <= 128 && Q->ne[0] != 40 && Q->ne[0] != 72) {
+    if (amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) && gqa_opt_applies && Q->ne[0] != 40 && Q->ne[0] != 72 && !(Q->ne[0] == 512 && gqa_ratio <= 2)) {
         if (can_use_vector_kernel) {
             if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
                 if (Q->ne[1] == 1) {
@@ -675,6 +724,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
         if (Q->ne[1] * gqa_ratio_eff <= 8) {
             return BEST_FATTN_KERNEL_TILE; // AMD WMMA is only faster if the full tile width of 16 can be utilized.
+        }
+        if (Q->ne[0] == 576 && int64_t(Q->ne[1]) * gqa_ratio * K->ne[1] * K->ne[2] * Q->ne[3] < 393216) {
+            return BEST_FATTN_KERNEL_TILE; // Below ~384K score elements, tile avoids stream-k fixup startup overhead.
         }
         return BEST_FATTN_KERNEL_MMA_F16;
     }
@@ -708,6 +760,163 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_TILE;
 }
 
+static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const ggml_tensor * KQV = dst;
+    const ggml_tensor * Q   = dst->src[0];
+    const ggml_tensor * K   = dst->src[1];
+    const ggml_tensor * V   = dst->src[2];
+
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) KQV->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+
+    GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
+    const int gqa_ratio = (int) (Q->ne[2] / K->ne[2]);
+    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+
+    bool mma_aligned = max_bias == 0.0f;
+    for (const ggml_tensor * t : {Q, K, V}) {
+        if (ggml_is_quantized(t->type)) {
+            continue;
+        }
+        for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+            if (t->nb[i] % 16 != 0) {
+                mma_aligned = false;
+                break;
+            }
+        }
+    }
+
+    const bool softcap_ok     = logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512;
+    const bool use_nvidia_mma = turing_mma_available(cc) && mma_aligned && softcap_ok && gqa_ratio >= 2;
+    const bool use_rdna4_mma  = amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) && mma_aligned && softcap_ok &&
+                                (gqa_ratio >= 8 || (Q->ne[0] == 576 && gqa_ratio >= 4));
+    const bool use_cdna_mma   = amd_mfma_available(cc) && mma_aligned && softcap_ok && gqa_ratio >= 8 &&
+                                (Q->ne[0] == 64 || Q->ne[0] == 128);
+
+    if (use_nvidia_mma || use_rdna4_mma || use_cdna_mma) {
+        const bool use_16 = use_rdna4_mma || use_cdna_mma || gqa_ratio >= 16;
+        switch (Q->ne[0]) {
+            case 64:
+                if (V->ne[0] == 64) {
+                    if (use_16) {
+                        ggml_cuda_flash_attn_ext_mma_f16_sparse_case< 64,  64, 1, 16>(ctx, dst);
+                    } else {
+                        ggml_cuda_flash_attn_ext_mma_f16_sparse_case< 64,  64, 1,  8>(ctx, dst);
+                    }
+                    return;
+                }
+                break;
+            case 128:
+                if (V->ne[0] == 128) {
+                    if (use_16) {
+                        ggml_cuda_flash_attn_ext_mma_f16_sparse_case<128, 128, 1, 16>(ctx, dst);
+                    } else {
+                        ggml_cuda_flash_attn_ext_mma_f16_sparse_case<128, 128, 1,  8>(ctx, dst);
+                    }
+                    return;
+                }
+                break;
+            case 256:
+                if (V->ne[0] == 256 && !use_cdna_mma) {
+                    if (use_16) {
+                        ggml_cuda_flash_attn_ext_mma_f16_sparse_case<256, 256, 1, 16>(ctx, dst);
+                    } else {
+                        ggml_cuda_flash_attn_ext_mma_f16_sparse_case<256, 256, 1,  8>(ctx, dst);
+                    }
+                    return;
+                }
+                break;
+            case 512:
+                if (V->ne[0] == 512 && !use_cdna_mma) {
+                    if (use_16) {
+                        ggml_cuda_flash_attn_ext_mma_f16_sparse_case<512, 512, 1, 16>(ctx, dst);
+                    } else {
+                        ggml_cuda_flash_attn_ext_mma_f16_sparse_case<512, 512, 1,  8>(ctx, dst);
+                    }
+                    return;
+                }
+                break;
+            case 576:
+                if (V->ne[0] == 512 && V_is_K_view && !use_cdna_mma) {
+                    ggml_cuda_flash_attn_ext_mma_f16_sparse_case<576, 512, 1, 16>(ctx, dst);
+                    return;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    ggml_cuda_flash_attn_ext_sparse_fallback(ctx, dst);
+}
+
+static void ggml_cuda_flash_attn_ext_sparse(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const bool is_sparse_idx = mask && ggml_flash_attn_ext_get_mask_mode(dst) == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
+
+    if (is_sparse_idx) {
+        const int32_t n_kv_max   = ggml_cuda_flash_attn_sparse_n_kv_max(dst);
+        const int64_t sp_stride  = GGML_PAD((int64_t) n_kv_max, 128);
+        const int64_t n_rows     = Q->ne[1] * mask->ne[3];
+        const int64_t count_ints = GGML_PAD(n_rows, 32);
+        const size_t  idx_bytes  = size_t(count_ints + n_rows * sp_stride) * sizeof(int32_t);
+
+        if (idx_bytes > GGML_CUDA_FA_SPARSE_MAX_BYTES) {
+            const int64_t max_rows_fit = (int64_t) ((GGML_CUDA_FA_SPARSE_MAX_BYTES / sizeof(int32_t) - 32) / (size_t) sp_stride);
+            const int64_t chunk_rows   = std::max<int64_t>(1, max_rows_fit);
+
+            auto slice_dim = [](const ggml_tensor * t, int dim, int64_t off, int64_t len) -> ggml_tensor {
+                ggml_tensor s = *t;
+                const size_t boff = (size_t) off * t->nb[dim];
+                s.ne[dim] = len;
+                s.data = (char *) t->data + boff;
+                if (t->view_src) {
+                    s.view_offs += boff;
+                }
+                return s;
+            };
+
+            for (int64_t is = 0; is < Q->ne[3]; ++is) {
+                ggml_tensor q_s = Q->ne[3] > 1 ? slice_dim(Q, 3, is, 1) : *Q;
+                ggml_tensor k_s = K->ne[3] > 1 ? slice_dim(K, 3, is, 1) : *K;
+                ggml_tensor v_s = V->ne[3] > 1 ? slice_dim(V, 3, is, 1) : *V;
+                ggml_tensor m_s = mask->ne[3] > 1 ? slice_dim(mask, 3, is % mask->ne[3], 1) : *mask;
+                ggml_tensor d_s = dst->ne[3] > 1 ? slice_dim(dst, 3, is, 1) : *dst;
+
+                if (V == K) {
+                    v_s = k_s;
+                } else if (V->view_src == K) {
+                    v_s.view_src = &k_s;
+                }
+
+                for (int64_t r0 = 0; r0 < Q->ne[1]; r0 += chunk_rows) {
+                    const int64_t rows = std::min(chunk_rows, Q->ne[1] - r0);
+                    ggml_tensor q_r = slice_dim(&q_s, 1, r0, rows);
+                    ggml_tensor m_r = slice_dim(&m_s, 1, r0, rows);
+                    ggml_tensor d_r = slice_dim(&d_s, 2, r0, rows);
+                    d_r.src[0] = &q_r;
+                    d_r.src[1] = &k_s;
+                    d_r.src[2] = (V == K) ? &k_s : &v_s;
+                    d_r.src[3] = &m_r;
+                    ggml_cuda_flash_attn_ext_sparse_single(ctx, &d_r);
+                    if (ggml_cuda_fattn_pool_size_query != nullptr) {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    ggml_cuda_flash_attn_ext_sparse_single(ctx, dst);
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
 
@@ -724,7 +933,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         const bool turbo_matched = (K->type == V->type &&
             (K->type == GGML_TYPE_TURBO4_0 || K->type == GGML_TYPE_TURBO3_0 || K->type == GGML_TYPE_TURBO2_0));
-        if (ggml_cuda_turbo_mma_fused() && turbo_matched
+        if (ggml_cuda_turbo_mma_fused() && turbo_matched && ggml_cuda_flash_attn_sparse_n_kv_max(dst) <= 0
                 && Q->ne[1] <= 4 && V->ne[0] == Q->ne[0] && turing_mma_available(cc)) {
             if (Q->ne[0] == 128) {
                 switch (K->type) {
@@ -749,8 +958,15 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             }
         }
     }
-
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+    const best_fattn_kernel best = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+    if (best == BEST_FATTN_KERNEL_NONE) {
+        GGML_ABORT("fatal error");
+    }
+    if (ggml_cuda_flash_attn_sparse_n_kv_max(dst) > 0) {
+        ggml_cuda_flash_attn_ext_sparse(ctx, dst);
+        return;
+    }
+    switch (best) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:

@@ -3,6 +3,7 @@
 #include "server-models.h"
 #include "server-cors-proxy.h"
 #include "server-tools.h"
+#include "inferssd/decode-probe.h"
 
 #include "arg.h"
 #include "build-info.h"
@@ -113,6 +114,13 @@ int main(int argc, char ** argv) {
     LOG_INF("build_info: %s\n", llama_build_info());
     LOG_INF("%s\n", common_params_get_system_info(params).c_str());
 
+    // a decode step measured on the loaded model, without serving
+    if (params.ssd_decode_probe) {
+        const int status = server_decode_probe(ctx_server, params);
+        llama_backend_free();
+        return status;
+    }
+
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {
         LOG_ERR("%s: failed to initialize HTTP server\n", __func__);
@@ -156,6 +164,7 @@ int main(int argc, char ** argv) {
         routes.post_tokenize               = models_routes->proxy_post;
         routes.post_detokenize             = models_routes->proxy_post;
         routes.post_apply_template         = models_routes->proxy_post;
+        routes.post_prewarm                = models_routes->proxy_post;
         routes.get_lora_adapters           = models_routes->proxy_get;
         routes.post_lora_adapters          = models_routes->proxy_post;
         routes.get_slots                   = models_routes->proxy_get;
@@ -197,6 +206,7 @@ int main(int argc, char ** argv) {
     ctx_http.post("/v1/reranking",             ex_wrapper(routes.post_rerank));
     ctx_http.post("/tokenize",                 ex_wrapper(routes.post_tokenize));
     ctx_http.post("/detokenize",               ex_wrapper(routes.post_detokenize));
+    ctx_http.post("/prewarm",                  ex_wrapper(routes.post_prewarm));
     ctx_http.post("/apply-template",           ex_wrapper(routes.post_apply_template));
     // LoRA adapters hotswap
     ctx_http.get ("/lora-adapters",            ex_wrapper(routes.get_lora_adapters));
@@ -334,6 +344,8 @@ int main(int argc, char ** argv) {
 
         // this call blocks the main thread until queue_tasks.terminate() is called
         ctx_server.start_loop();
+        ctx_server.finish_usage();
+        ctx_server.keep_states();
 
         clean_up();
         if (ctx_http.thread.joinable()) {

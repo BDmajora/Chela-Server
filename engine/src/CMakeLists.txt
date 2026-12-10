@@ -14,7 +14,13 @@ add_library(llama
             ssd/options.cpp
             ssd/model-adapter.cpp
             ssd/model-source.cpp
+            ssd/model-facts.cpp
             ssd/model-pages.cpp
+            ssd/dense-homes.cpp
+            ssd/expert-homes.cpp
+            ssd/kv-backing.cpp
+            ssd/ple-reader.cpp
+            ssd/ple-warmer.cpp
             llama.cpp
             llama-adapter.cpp
             llama-arch.cpp
@@ -29,6 +35,7 @@ add_library(llama
             llama-io.cpp
             llama-kv-cache.cpp
             llama-kv-cache-iswa.cpp
+            llama-kv-cache-dsa.cpp
             llama-kv-cache-dsv4.cpp
             inferssd/state-range.cpp
             inferssd/state-iswa.cpp

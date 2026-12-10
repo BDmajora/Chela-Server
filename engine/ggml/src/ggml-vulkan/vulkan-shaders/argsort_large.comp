@@ -25,6 +25,7 @@ layout (push_constant) uniform parameter {
     uint outer_end;
     uint inner_start;
     uint inner_end;
+    uint ncols_out;
 } p;
 
 void argsort(bool needs_bounds_check, const uint row) {
@@ -33,6 +34,7 @@ void argsort(bool needs_bounds_check, const uint row) {
     col = (col % BLOCK_SIZE) + (col / BLOCK_SIZE) * BLOCK_SIZE * WG_UNROLL_FACTOR;
 
     const uint row_offset = row * p.ncols;
+    const uint dst_offset = row * p.ncols_out;
     uint idx_offset = row * p.ncols_padded;
 
     bool need_barrier = false;
@@ -42,7 +44,7 @@ void argsort(bool needs_bounds_check, const uint row) {
         [[unroll]] for (int u = 0; u < WG_UNROLL_FACTOR; ++u) {
             uint c = u*BLOCK_SIZE + col;
             if (c < p.ncols_padded) {
-                ivec2 v = ivec2(c, floatBitsToInt(data_a[row_offset + c]));
+                ivec2 v = ivec2(c, floatBitsToInt(c < p.ncols ? data_a[row_offset + c] : 0.0f));
                 tmp_idx[idx_offset + c] = v;
             }
         }
@@ -87,10 +89,9 @@ void argsort(bool needs_bounds_check, const uint row) {
         [[unroll]] for (int u = 0; u < WG_UNROLL_FACTOR; ++u) {
             uint c = u*BLOCK_SIZE + col;
             if (c < p.ncols) {
-                if (p.order == ASC) {
-                    data_d[row_offset + c] = tmp_idx[idx_offset + c].x;
-                } else {
-                    data_d[row_offset + p.ncols - c - 1] = tmp_idx[idx_offset + c].x;
+                const uint out_col = (p.order == ASC) ? c : (p.ncols - c - 1);
+                if (out_col < p.ncols_out) {
+                    data_d[dst_offset + out_col] = tmp_idx[idx_offset + c].x;
                 }
             }
         }

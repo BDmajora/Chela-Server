@@ -25,16 +25,13 @@ void main() {
         return;
     }
 
-    A_TYPE amax = -FLT_MAX;
-    uint acol = col;
+    const uint k_invalid = 0xFFFFFFFFu;
+    A_TYPE amax = A_TYPE(uintBitsToFloat(0xFF800000u));
+    uint acol = k_invalid;
 
-    if (col < p.KX) {
-        amax = data_a[row*p.KX + col];
-    }
-
-    for (uint i = col + BLOCK_SIZE; i < p.KX; i += BLOCK_SIZE) {
+    for (uint i = col; i < p.KX; i += BLOCK_SIZE) {
         A_TYPE val = data_a[row*p.KX + i];
-        if (val > amax) {
+        if (val > amax || (val == amax && i < acol)) {
             amax = val;
             acol = i;
         }
@@ -45,16 +42,19 @@ void main() {
 
     barrier();
     [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
-        if (col < s && col + s < p.KX) {
-            if (tmpmax[col] < tmpmax[col + s]) {
-                tmpmax[col] = tmpmax[col + s];
-                tmp[col] = tmp[col + s];
+        if (col < s) {
+            const A_TYPE omax = tmpmax[col + s];
+            const uint   ocol = tmp[col + s];
+            if (omax > tmpmax[col] || (omax == tmpmax[col] && ocol < tmp[col])) {
+                tmpmax[col] = omax;
+                tmp[col] = ocol;
             }
         }
         barrier();
     }
 
     if (col == 0) {
-        data_d[row] = D_TYPE(tmp[0]);
+        const uint best = tmp[0];
+        data_d[row] = D_TYPE((best == k_invalid || (p.KX > 0 && isnan(data_a[row*p.KX]))) ? 0u : best);
     }
 }

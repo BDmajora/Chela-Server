@@ -1,0 +1,187 @@
+name: Accelerator build
+
+# The runner group allows this workflow at an immutable commit. Keep the runner
+# policy here so a fork cannot switch to a persistent runner.
+on:
+  workflow_call:
+    inputs:
+      prewarm-only:
+        type: boolean
+        default: false
+      large-windows:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  SCCACHE_IDLE_TIMEOUT: "0"
+
+jobs:
+  prewarm:
+    if: github.repository == 'wici-ai/inferssd' && github.event_name == 'workflow_dispatch' && inputs.prewarm-only && vars.INFERSSD_LINUX_BUILD_RUNNER != ''
+    runs-on: ${{ vars.INFERSSD_LINUX_BUILD_RUNNER }}
+    timeout-minutes: 20
+    env:
+      CUDA_130: ${{ vars.INFERSSD_CUDA_130_CI_IMAGE || 'nvidia/cuda:13.0.2-devel-ubuntu24.04@sha256:5dc1bca23d05bd37b011be68ec470c03b403a5da07ec3a86e41af9470e9d0cc6' }}
+      CUDA_134: ${{ vars.INFERSSD_CUDA_134_CI_IMAGE || 'nvidia/cuda:13.4.3-devel-ubuntu24.04@sha256:cd530dd9b42a4866c2480b21cad7db0ff7b9c5b48c36455e7284328922963367' }}
+      ROCM: ${{ vars.INFERSSD_ROCM_CI_IMAGE || 'rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054' }}
+    steps:
+      - name: Load all pinned accelerator images onto the runner
+        shell: bash
+        run: |
+          for image in "$CUDA_130" "$CUDA_134" "$ROCM"; do
+            if ! docker image inspect "$image" >/dev/null 2>&1; then
+              docker pull "$image"
+            fi
+            docker image inspect --format '{{index .RepoDigests 0}} {{.Size}} bytes' "$image"
+          done
+
+  cuda-compile:
+    if: github.repository == 'wici-ai/inferssd' && !inputs.prewarm-only && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: &linux-runner ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && vars.INFERSSD_LINUX_BUILD_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 75
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # No source branch separates 120a from 121a, so each toolkit runs once.
+          # CUDA 13.0's CCCL 3.0 skips the newer CCCL branches in the CUB code.
+          - arch: 121a
+            prebuilt: ${{ vars.INFERSSD_CUDA_130_CI_IMAGE }}
+            image: ${{ vars.INFERSSD_CUDA_130_CI_IMAGE || 'nvidia/cuda:13.0.2-devel-ubuntu24.04@sha256:5dc1bca23d05bd37b011be68ec470c03b403a5da07ec3a86e41af9470e9d0cc6' }}
+          - arch: 120a
+            prebuilt: ${{ vars.INFERSSD_CUDA_134_CI_IMAGE }}
+            image: ${{ vars.INFERSSD_CUDA_134_CI_IMAGE || 'nvidia/cuda:13.4.3-devel-ubuntu24.04@sha256:cd530dd9b42a4866c2480b21cad7db0ff7b9c5b48c36455e7284328922963367' }}
+    steps:
+      - name: Install tools in the upstream image
+        if: matrix.prebuilt == ''
+        run: apt-get update && apt-get install -y cmake ninja-build git libssl-dev
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up compiler cache
+        uses: ./.github/actions/linux-accelerator-cache
+        with:
+          backend: cuda-${{ matrix.arch }}
+          toolchain-image: ${{ matrix.image }}
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+      - name: Prepare the driver stub for link-only validation
+        shell: bash
+        run: |
+          set -eu
+          stub=/usr/local/cuda/lib64/stubs/libcuda.so
+          test -f "$stub"
+          link_dir="$RUNNER_TEMP/cuda-driver-link"
+          mkdir -p "$link_dir"
+          # The toolkit stub has SONAME libcuda.so.1 but ships as libcuda.so.
+          # Resolve that transitive dependency without a GPU driver or runtime RPATH.
+          ln -sfn "$stub" "$link_dir/libcuda.so.1"
+          printf 'CUDA_DRIVER_LINK_DIR=%s\n' "$link_dir" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/native-build-directory
+        with:
+          preset: linux-cuda
+          toolchain-image: ${{ matrix.image }}
+          configure-flags: -DGGML_NATIVE=OFF -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }}
+      - name: Configure
+        run: cmake --preset linux-cuda -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }} "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,$CUDA_DRIVER_LINK_DIR"
+      - name: Build
+        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server inferssd-memprobe ssd-vram-tier
+
+  # ggml's HIP backend builds the CUDA backend's sources, the expert tier included, for AMD GPUs (ROCm).
+  rocm-compile:
+    if: github.repository == 'wici-ai/inferssd' && !inputs.prewarm-only && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: *linux-runner
+    timeout-minutes: 90
+    container: ${{ vars.INFERSSD_ROCM_CI_IMAGE || 'rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054' }}
+    steps:
+      - name: Install tools in the upstream image
+        if: vars.INFERSSD_ROCM_CI_IMAGE == ''
+        run: apt-get update && apt-get install -y cmake ninja-build git libssl-dev hipblas-dev rocblas-dev
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up compiler cache
+        uses: ./.github/actions/linux-accelerator-cache
+        with:
+          backend: rocm
+          toolchain-image: ${{ vars.INFERSSD_ROCM_CI_IMAGE || 'rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054' }}
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+      - uses: ./.github/actions/native-build-directory
+        with:
+          preset: linux-rocm
+          toolchain-image: ${{ vars.INFERSSD_ROCM_CI_IMAGE || 'rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054' }}
+          configure-flags: -DGGML_NATIVE=OFF -DGPU_TARGETS=gfx1201
+      - name: Configure
+        # A hosted runner has no GPU to build for: name one architecture (RDNA4).
+        run: HIPCXX=/opt/rocm/llvm/bin/clang++ cmake --preset linux-rocm -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_HIP_COMPILER_LAUNCHER=sccache -DGPU_TARGETS=gfx1201
+      - name: Build
+        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server inferssd-memprobe ssd-vram-tier
+
+  windows-cuda-compile:
+    if: github.repository == 'wici-ai/inferssd' && !inputs.prewarm-only && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    # The shared Windows builder also contains WiCi Infer's private checkout.
+    # Pull requests may use a separate InferSSD runner when one is provisioned.
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.full_name == github.repository && vars.INFERSSD_WINDOWS_PR_RUNNER || (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && (vars.INFERSSD_WINDOWS_CUDA_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER) || (inputs.large-windows || vars.INFERSSD_WINDOWS_CUDA_CI_RUNNER == 'release-packaging-runner-windows') && 'release-packaging-runner-windows' || 'windows-2025' }}
+    timeout-minutes: 90
+    env:
+      CUDA_REDIST: 12.9.1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Cache NVIDIA redistributable archives
+        if: runner.environment != 'self-hosted'
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          # A relative path keeps the cache version the same on both Windows runner drives.
+          path: .cache/cuda-archives/${{ env.CUDA_REDIST }}
+          key: cuda-redist-windows-x64-${{ env.CUDA_REDIST }}-${{ hashFiles('scripts/install-cuda-redist.ps1') }}
+      - name: CUDA toolkit
+        # The compiler, runtime, CCCL and cuBLAS archives, each checked against NVIDIA's manifest.
+        shell: pwsh
+        env:
+          INSTALLER_HASH: ${{ hashFiles('scripts/install-cuda-redist.ps1') }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'cuda'
+          $archives = '.cache/cuda-archives'
+          $persistent = $env:RUNNER_ENVIRONMENT -eq 'self-hosted'
+          if ($persistent) {
+            $root = Join-Path $env:RUNNER_TOOL_CACHE "inferssd-cuda/$env:CUDA_REDIST-$env:INSTALLER_HASH"
+            $archives = Join-Path $env:RUNNER_TOOL_CACHE 'inferssd-cuda/archives'
+            if ((Test-Path "$root/.ready") -and (Test-Path "$root/bin/nvcc.exe")) {
+              "CUDA_PATH=$root" >> $env:GITHUB_ENV
+              Write-Host "Using the verified CUDA $env:CUDA_REDIST toolkit from this runner."
+              return
+            }
+          }
+          scripts/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root $root -ArchiveCache $archives
+          if ($persistent) { New-Item -ItemType File -Force "$root/.ready" | Out-Null }
+      - name: Set up Windows compiler cache
+        uses: ./.github/actions/windows-compiler-cache
+        with:
+          backend: cuda
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+      - uses: ./.github/actions/native-build-directory
+        with:
+          preset: windows-cuda
+          configure-flags: -DGGML_NATIVE=OFF -DCMAKE_CUDA_ARCHITECTURES=120a
+      - name: Size the CUDA build to the machine
+        shell: pwsh
+        run: |
+          $cores = [Environment]::ProcessorCount
+          $memory = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+          $jobs = [Math]::Max(1, [Math]::Min($cores, [Math]::Floor($memory / 3GB)))
+          "CUDA_BUILD_JOBS=$jobs" >> $env:GITHUB_ENV
+      - name: Configure and build
+        # CUDA 12.9 needs the VS 2022-era host toolset, not the runner's default VS 2026 compiler.
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 > nul || exit /b 1
+          set "PATH=%ProgramFiles%\LLVM\bin;%CUDA_PATH%\bin;%PATH%"
+          cmake --preset windows-cuda -B "%INFERSSD_BUILD_DIR%" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_ARCHITECTURES=120a "-DCUDAToolkit_ROOT=%CUDA_PATH:\=/%" "-DCMAKE_CUDA_COMPILER=%CUDA_PATH:\=/%/bin/nvcc.exe" || exit /b 1
+          cmake --build "%INFERSSD_BUILD_DIR%" --parallel %CUDA_BUILD_JOBS% --target inferssd-server || exit /b 1

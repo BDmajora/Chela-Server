@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,6 +20,7 @@
 #include <psapi.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
+#include <sys/mman.h>
 #else
 #include <sys/mman.h>
 #endif
@@ -56,6 +58,23 @@ static uint64_t charged(const unsigned char * slot, size_t bytes) {
 #endif
 }
 
+#if !defined(_WIN32)
+// Bytes of [p, p + bytes) resident in this process.
+static uint64_t resident(const unsigned char * p, size_t bytes) {
+    const size_t page = page_size();
+#if defined(__APPLE__)
+    std::vector<char> pages((bytes + page - 1) / page);
+    require(mincore(reinterpret_cast<caddr_t>(const_cast<unsigned char *>(p)), bytes, pages.data()) == 0, "mincore");
+#else
+    std::vector<unsigned char> pages((bytes + page - 1) / page);
+    require(mincore(const_cast<unsigned char *>(p), bytes, pages.data()) == 0, "mincore");
+#endif
+    uint64_t total = 0;
+    for (auto r : pages) { total += (r & 1) ? page : 0; }
+    return total;
+}
+#endif
+
 static void fill(unsigned char * p, size_t bytes, unsigned seed) {
     for (size_t i = 0; i < bytes; ++i) { p[i] = static_cast<unsigned char>(i * 131 + seed); }
 }
@@ -79,11 +98,23 @@ static void test_aligned() {
     }
 }
 
+#if defined(__linux__)
+static size_t linux_map_count() {
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    size_t count = 0;
+    while (std::getline(maps, line)) { ++count; }
+    return count;
+}
+#endif
+
 static void test_arena() {
     const size_t page = page_size(), slot = size_t(32) << 20, slots = 4, bytes = slot * slots;
     const size_t margin = slot / 8; // other allocations of this process during a step
     std::string why;
-    auto * arena = static_cast<unsigned char *>(arena_reserve(bytes, &why));
+    std::vector<uint64_t> units(slots + 1);
+    for (size_t i = 0; i <= slots; ++i) { units[i] = uint64_t(i) * slot; }
+    auto * arena = static_cast<unsigned char *>(arena_reserve(bytes, units.data(), slots, &why));
     require(arena != nullptr, "arena_reserve: " + why);
     require(reinterpret_cast<uintptr_t>(arena) % page == 0, "the arena is page aligned");
     require(arena_no_hugepage(arena, bytes), "arena_no_hugepage");
@@ -109,6 +140,10 @@ static void test_arena() {
 #endif
                 );
     require(dropped + slot - margin <= loaded, "discard returns the slot's charge");
+#if !defined(_WIN32)
+    // and its pages, at once: none of them stays resident
+    require(resident(a, slot) == 0, "discard gives the slot's pages back");
+#endif
 
     require(arena_commit(a, slot), "commit the slot again");
     fill(a, slot, 2);
@@ -130,6 +165,26 @@ static void test_arena() {
     fill(b, slot, 3);
     require(holds(b, slot, 3) && holds(a, slot, 2), "slots are independent");
     require(arena_commit(b, 0) && arena_discard(b, 0), "empty ranges are no-ops");
+
+    // Repeated slot discard zeroes pages, keeps adjacent slots intact, and merges VMAs back on Linux.
+#if defined(__linux__)
+    const size_t maps_before = linux_map_count();
+#endif
+    for (int round = 0; round < 4; ++round) {
+        require(arena_discard(a, slot), "repeated discard");
+#if !defined(_WIN32)
+        require(resident(a, slot) == 0, "repeated discard left pages resident");
+#endif
+        require(holds(b, slot, 3), "discard corrupted adjacent slot");
+        require(arena_commit(a, slot), "recommit after discard");
+        require(a[0] == 0 && a[slot / 2] == 0 && a[slot - 1] == 0, "discarded slot did not read as zero");
+        fill(a, slot, unsigned(10 + round));
+        require(holds(a, slot, unsigned(10 + round)), "refilled slot holds new data");
+    }
+#if defined(__linux__)
+    require(arena_discard(a, slot), "final discard for VMA merge check");
+    require(linux_map_count() <= maps_before + 2, "repeated arena_discard leaked Linux VMAs");
+#endif
 
     arena_release(arena, bytes);
 }

@@ -1,0 +1,311 @@
+name: Package Windows
+
+# Build the prebuilt Windows packages, one per GPU backend, and check them. Only Release builds them,
+# for each release, which signs them here and publishes them (release.yml), and a run by hand, on any
+# branch, which builds and checks. See docs/windows-package.md.
+on:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Exact commit to build and check for the release
+        required: true
+        type: string
+      release_tag:
+        description: The release's tag, its version <yymmdd>.<build>, which the packages are checked against
+        required: true
+        type: string
+      backends:
+        description: >-
+          The GPU backends to package, as a JSON list (both when unset). Release packages each in a
+          call of its own, so each is signed, checked and published without waiting for the other.
+        required: false
+        type: string
+        default: '["vulkan", "cuda"]'
+    secrets:
+      # The signed-file store (scripts/sign-windows.ps1).
+      APP_VERSIONING_TOKEN:
+        required: true
+      # The eSigner credential. These are the windows-signing environment's secrets, which the sign
+      # job reads only when the caller passes them by name: one not passed is an empty string.
+      ES_USERNAME:
+        required: true
+      ES_PASSWORD:
+        required: true
+      ES_CREDENTIAL_ID:
+        required: true
+      ES_TOTP_SECRET:
+        required: true
+  # By hand, on any branch: build and check. Only Release signs and publishes. Pull requests and
+  # merges do not build packages.
+  workflow_dispatch:
+    inputs:
+      backends:
+        description: JSON list of GPU backends to package (vulkan, cuda, or both).
+        type: string
+        default: '["vulkan", "cuda"]'
+      fast_check:
+        description: Run package verification inline in the build job to skip the second runner hop.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # A branch's runs queue in its group, and a release's run in its own, one per backend, so a release's
+  # two calls do not queue behind each other.
+  group: package-windows-${{ inputs.release_tag || github.ref }}-${{ join(fromJSON(inputs.backends || '["vulkan", "cuda"]'), '-') }}
+  cancel-in-progress: false
+
+jobs:
+  # One package for each GPU backend the launch's table names on Windows: CUDA for NVIDIA GPUs,
+  # Vulkan for the others and the CPU. The installer picks by the machine's GPU.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ${{ fromJSON(inputs.backends || '["vulkan", "cuda"]') }}
+    runs-on: ${{ matrix.backend == 'cuda' && (vars.INFERSSD_WINDOWS_CUDA_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows') || (vars.INFERSSD_WINDOWS_VULKAN_BUILD_RUNNER || vars.INFERSSD_WINDOWS_BUILD_RUNNER || 'release-packaging-runner-windows') }}
+    timeout-minutes: 240
+    env:
+      CUDA_REDIST: 12.9.1
+      SCCACHE_IDLE_TIMEOUT: "0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the build-time Vulkan SDK
+        if: matrix.backend == 'vulkan'
+        shell: pwsh
+        run: |
+          $version = '1.4.363.0'
+          $sha256 = '94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141'
+          $sdk = Join-Path $env:RUNNER_TEMP 'vulkan-sdk'
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+            $sdk = Join-Path $env:RUNNER_TOOL_CACHE "inferssd-vulkan/$version-$($sha256.Substring(0, 12))"
+            if ((Test-Path "$sdk/.ready" -PathType Leaf) -and (Test-Path "$sdk/Bin/glslc.exe" -PathType Leaf) -and
+                (Get-Content -LiteralPath "$sdk/.ready" -Raw).Trim() -eq $sha256) {
+              "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+              Write-Host "Using the verified Vulkan SDK $version from this runner."
+              return
+            }
+            New-Item -ItemType Directory -Force (Split-Path -Parent $sdk) | Out-Null
+          }
+          $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
+          Invoke-WebRequest -UserAgent 'inferssd-build' -Uri "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $sha256) { throw 'Vulkan SDK checksum mismatch' }
+          $stdout = Join-Path $env:RUNNER_TEMP 'vulkan-sdk-install.stdout.txt'
+          $stderr = Join-Path $env:RUNNER_TEMP 'vulkan-sdk-install.stderr.txt'
+          # LunarG's supported unattended syntax puts global options before the command.
+          # copy_only avoids machine registry/PATH changes; only this job needs the SDK.
+          $install = Start-Process -FilePath $installer -ArgumentList @('--root', "`"$sdk`"", '--accept-licenses', '--default-answer', '--confirm-command', 'install', 'copy_only=1') -PassThru -Wait -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          Write-Host "Vulkan SDK installer exit: $($install.ExitCode); requested root: $sdk"
+          Get-Content -LiteralPath $stdout -ErrorAction SilentlyContinue
+          Get-Content -LiteralPath $stderr -ErrorAction SilentlyContinue
+          if (Test-Path -LiteralPath $sdk) { Get-ChildItem -LiteralPath $sdk | Select-Object Name }
+          if ($install.ExitCode -ne 0 -or !(Test-Path -LiteralPath "$sdk\Bin\glslc.exe")) { throw 'Vulkan SDK installation failed; see captured installer output' }
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') { Set-Content -LiteralPath "$sdk/.ready" -Value $sha256 }
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+      - name: Preserve SDK install diagnostics
+        if: always() && matrix.backend == 'vulkan'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vulkan-sdk-install-log
+          path: ${{ runner.temp }}/vulkan-sdk-install.*.txt
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Cache NVIDIA redistributable archives
+        if: matrix.backend == 'cuda' && runner.environment != 'self-hosted'
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: .cache/cuda-archives/${{ env.CUDA_REDIST }}
+          key: cuda-redist-windows-x64-${{ env.CUDA_REDIST }}-${{ hashFiles('scripts/install-cuda-redist.ps1') }}
+      - name: Install the build-time CUDA toolkit
+        if: matrix.backend == 'cuda'
+        shell: pwsh
+        env:
+          INSTALLER_HASH: ${{ hashFiles('scripts/install-cuda-redist.ps1') }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'cuda'
+          $archives = '.cache/cuda-archives'
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+            $root = Join-Path $env:RUNNER_TOOL_CACHE "inferssd-cuda/$env:CUDA_REDIST-$env:INSTALLER_HASH"
+            $archives = Join-Path $env:RUNNER_TOOL_CACHE 'inferssd-cuda/archives'
+            if ((Test-Path "$root/.ready") -and (Test-Path "$root/bin/nvcc.exe")) {
+              "CUDA_PATH=$root" >> $env:GITHUB_ENV
+              return
+            }
+          }
+          scripts/install-cuda-redist.ps1 -Version $env:CUDA_REDIST -Root $root -ArchiveCache $archives
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') { New-Item -ItemType File -Force "$root/.ready" | Out-Null }
+      # Match compiler concurrency to the cores and memory available on the runner.
+      - name: Size the build to the machine
+        shell: pwsh
+        run: |
+          $cores = [Environment]::ProcessorCount
+          $gib = [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+          $jobs = [math]::Max(1, [math]::Min($cores, [math]::Floor($gib / 3)))
+          "BUILD_JOBS=$jobs" >> $env:GITHUB_ENV
+          Write-Host "$cores logical processors, $gib GiB of memory: $jobs build jobs"
+      # Release calls this workflow from the same commit and can package an older commit.
+      - name: Check out the compiler cache action from the workflow revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: |
+            .github/actions/windows-compiler-cache
+            .github/actions/native-build-directory
+          persist-credentials: false
+      - name: Set up Windows compiler cache
+        uses: ./.workflow-tools/.github/actions/windows-compiler-cache
+        with:
+          backend: package-${{ matrix.backend }}
+          source-revision: ${{ inputs.source_ref || github.sha }}
+          gcs-bucket: ${{ vars.SCCACHE_GCS_BUCKET || vars.INFERSSD_SCCACHE_GCS_BUCKET }}
+      - name: Select the Windows package build directory
+        if: runner.environment == 'self-hosted'
+        uses: ./.workflow-tools/.github/actions/native-build-directory
+        with:
+          preset: ${{ matrix.backend == 'cuda' && 'windows-cuda' || 'windows-llvm' }}
+          purpose: ${{ matrix.backend == 'cuda' && 'package' || 'package-vulkan' }}
+          configure-flags: backend=${{ matrix.backend }} ${{ matrix.backend == 'cuda' && 'cuda-launcher=direct ' || '' }}-DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF
+      - name: Build the relocatable engine package
+        shell: cmd
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: sccache
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+          # Leave CUDA compilation off sccache: sccache v0.21 deadlocks on 8-arch Windows nvcc
+          # builds (run 48233522631); incremental builds rely on the persistent Ninja directory.
+          INFERSSD_RELEASE_TAG: ${{ inputs.release_tag }}
+          INFERSSD_PACKAGE_COMPRESSION: Fast
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 > nul || exit /b 1
+          if defined VULKAN_SDK set "PATH=%VULKAN_SDK%\Bin;%PATH%"
+          if defined CUDA_PATH set "PATH=%CUDA_PATH%\bin;%PATH%"
+          set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
+          if defined INFERSSD_BUILD_DIR (
+            set "INFERSSD_PACKAGE_CACHE=%RUNNER_TOOL_CACHE%\wp"
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS% -BuildDirectory "%INFERSSD_BUILD_DIR%"
+          ) else (
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS%
+          )
+          if errorlevel 1 exit /b 1
+      - name: Verify the test package inline without developer tools
+        if: ${{ !inputs.release_tag && inputs.fast_check != false }}
+        shell: powershell
+        run: |
+          $zip = @(Get-ChildItem -LiteralPath dist -Filter 'inferssd-*-windows-x64-${{ matrix.backend }}.zip')
+          if ($zip.Count -ne 1) { throw 'Expected one Windows engine archive' }
+          & scripts/check-package-windows.ps1 -Archive $zip[0].FullName -Phase Relocate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-windows-x64-${{ matrix.backend }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  # A release signs what it publishes: every code file in the packages carries WiCi AI's signature
+  # or its vendor's (docs/windows-package.md). A run by hand signs nothing. The signed packages replace the built ones, so the check runs on the published bytes.
+  # Each package is signed on its own; a file the other package shares, signed first, is taken from
+  # the signed-file store (scripts/sign-windows.ps1).
+  sign:
+    needs: build
+    if: inputs.release_tag
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ${{ fromJSON(inputs.backends || '["vulkan", "cuda"]') }}
+    # One signing at a time, across a release's calls: two must not use the eSigner one-time password at once.
+    concurrency:
+      group: windows-signing
+      cancel-in-progress: false
+    runs-on: ${{ vars.INFERSSD_WINDOWS_SIGN_RUNNER || 'windows-2025' }}
+    timeout-minutes: 60
+    environment: windows-signing
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-windows-x64-${{ matrix.backend }}
+          path: dist/windows-x64-${{ matrix.backend }}
+      # A release also publishes an install.ps1 pinned to its tag, signed with the Vulkan package,
+      # which every release builds: one artifact of that name per run.
+      - name: Pin the release's Windows installer
+        if: matrix.backend == 'vulkan'
+        shell: powershell
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python scripts/prepare-release-assets.py --pinned-install-ps1 dist/installer/install.ps1 --tag $env:RELEASE_TAG --repository $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'The pinned installer could not be written.' }
+      - name: Sign every code file the packages carry
+        shell: powershell
+        env:
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+          WINDOWS_SIGNING_THUMBPRINT: ${{ vars.WINDOWS_SIGNING_THUMBPRINT }}
+          APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
+        run: |
+          $installer = @(Get-ChildItem -LiteralPath dist/installer -Filter install.ps1 -File -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          scripts/package-windows-sign.ps1 -Directory dist/windows-x64-${{ matrix.backend }} -File $installer
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-windows-x64-${{ matrix.backend }}
+          path: dist/windows-x64-${{ matrix.backend }}/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.backend == 'vulkan'
+        with:
+          name: install-windows-signed
+          path: dist/installer/install.ps1
+          if-no-files-found: error
+          retention-days: 30
+
+  check:
+    needs: [build, sign]
+    # After the signing when the run signs, else on the built packages (unless checked inline).
+    if: ${{ !cancelled() && (inputs.release_tag != '' || inputs.fast_check == false) && needs.build.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ${{ fromJSON(inputs.backends || '["vulkan", "cuda"]') }}
+        phase: [Relocate, Install]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-windows-x64-${{ matrix.backend }}
+          path: dist
+      - name: ${{ matrix.phase }} and run without developer tools
+        # GitHub's runner has no GPU, so the CUDA package's check also shows it starts without NVIDIA's driver.
+        shell: powershell
+        run: |
+          $zip = @(Get-ChildItem -LiteralPath dist -Filter 'inferssd-*-windows-x64-${{ matrix.backend }}.zip')
+          if ($zip.Count -ne 1) { throw 'Expected one Windows engine archive' }
+          $checker = 'scripts/check-package-windows.ps1'
+          if ((Get-Command $checker).Parameters.ContainsKey('Phase')) {
+            & $checker -Archive $zip[0].FullName -Phase ${{ matrix.phase }}
+          } elseif ('${{ matrix.phase }}' -eq 'Relocate') {
+            & $checker -Archive $zip[0].FullName
+          } else {
+            Write-Host 'Legacy check-package-windows.ps1 already ran Relocate and Install in the Relocate job.'
+          }
+

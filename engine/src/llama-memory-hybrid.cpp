@@ -4,6 +4,9 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <limits>
+#include <stdexcept>
+
 //
 // llama_memory_hybrid
 //
@@ -28,7 +31,9 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+                 uint32_t   attn_n_grow,
+                 uint32_t   n_rs_seq) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -45,7 +50,9 @@ llama_memory_hybrid::llama_memory_hybrid(
         filter_attn == nullptr ?
             [&](int32_t il) { return !hparams.is_recurrent(il); }
             : filter_attn,
-        nullptr
+        nullptr,
+        "",
+        attn_n_grow
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -54,6 +61,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         offload,
         rs_size,
         n_seq_max,
+        n_rs_seq,
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recurrent(il); }
             : filter_recr
@@ -149,13 +157,43 @@ void llama_memory_hybrid::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_memory_hybrid::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    if (shift != 0) {
+        keep_cells_moved(seq_id, p0, p1, [shift](llama_pos pos) { return pos + shift; });
+    }
     mem_attn->seq_add(seq_id, p0, p1, shift);
     mem_recr->seq_add(seq_id, p0, p1, shift);
 }
 
 void llama_memory_hybrid::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    if (d != 1) {
+        keep_cells_moved(seq_id, p0, p1, [d](llama_pos pos) { return pos / d; });
+    }
     mem_attn->seq_div(seq_id, p0, p1, d);
     mem_recr->seq_div(seq_id, p0, p1, d);
+}
+
+// Another sequence's positions [p0, p1) moved: the attention cells it shares with the kept sequence move for that one
+// too (a cell has one position). The kept sequence's own positions go to llama_memory_recurrent::keep_changed. Other
+// operations of another sequence leave the kept sequence's cells as they are: a removal takes only that sequence off
+// a shared cell, a copy into it shares the cells without changing them, and its decodes take free cells.
+void llama_memory_hybrid::keep_cells_moved(llama_seq_id seq_id, llama_pos p0, llama_pos p1,
+                                           const std::function<llama_pos(llama_pos)> & to) {
+    const llama_seq_id kept = mem_recr->keep.seq_id;
+    if (kept < 0 || seq_id < 0 || seq_id == kept) {
+        return;
+    }
+    p0 = std::max<llama_pos>(p0, 0);
+    p1 = p1 < 0 ? std::numeric_limits<llama_pos>::max() : p1;
+    const llama_kv_cells & cells = mem_attn->get_cells(seq_id);
+    for (uint32_t i = 0; i < cells.size() && mem_recr->keep.seq_id >= 0; ++i) {
+        if (cells.is_empty(i) || !cells.seq_has(i, seq_id) || !cells.seq_has(i, kept)) {
+            continue;
+        }
+        const llama_pos pos = cells.pos_get(i);
+        if (p0 <= pos && pos < p1) {
+            mem_recr->keep_moved(pos, to(pos));
+        }
+    }
 }
 
 llama_pos llama_memory_hybrid::seq_pos_min(llama_seq_id seq_id) const {
@@ -176,6 +214,29 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
     return mb;
 }
 
+std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdown_dynamic_q8() const {
+    std::map<ggml_backend_buffer_type_t, size_t> mb = mem_attn->memory_breakdown_dynamic_q8();
+    if (mb.empty()) {
+        return {};
+    }
+    for (const auto & buft_size : mem_recr->memory_breakdown()) {
+        mb[buft_size.first] += buft_size.second;
+    }
+    return mb;
+}
+
+void llama_memory_hybrid::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    mem_attn->state_admit(rows, dest);
+    mem_recr->state_admit(rows, dest);
+}
+
+void llama_memory_hybrid::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        mem_attn->state_check(io, flags);
+    }
+    mem_recr->state_check(io, flags);
+}
+
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         mem_attn->state_write(io, seq_id, flags);
@@ -188,6 +249,46 @@ void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
         mem_attn->state_read(io, seq_id, flags);
     }
     mem_recr->state_read(io, seq_id, flags);
+}
+
+bool llama_memory_hybrid::state_can_keep_at() const {
+    return mem_recr->state_can_keep_at();
+}
+
+bool llama_memory_hybrid::state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) {
+    return mem_recr->state_keep_at(seq_id, n_tokens);
+}
+
+bool llama_memory_hybrid::state_can_write_at(llama_seq_id seq_id, llama_pos n_tokens) const {
+    // the recurrent memory's state after n_tokens (its current state, or the one it kept and no operation changed
+    // since: llama_memory_recurrent::keep_changed), with the attention cells of the same tokens
+    return seq_id >= 0 && n_tokens <= mem_attn->seq_pos_max(seq_id) + 1 && mem_recr->state_can_write_at(seq_id, n_tokens) &&
+           prefix_at_indices(seq_id, n_tokens);
+}
+
+// The recurrent state is the one after position n_tokens - 1 and the attention half the cells below n_tokens: both are
+// the sequence's first n_tokens tokens only where the attention cells below n_tokens are positions 0 .. n_tokens - 1,
+// one each (M-RoPE positions can jump, and an image's repeat).
+bool llama_memory_hybrid::prefix_at_indices(llama_seq_id seq_id, llama_pos n_tokens) const {
+    const auto & cells = mem_attn->get_cells(seq_id).seq_pos_get(seq_id);
+    llama_pos expected = 0;
+    for (auto it = cells.begin(); it != cells.end() && it->first < n_tokens; ++it, ++expected) {
+        if (it->first != expected) {
+            return false;
+        }
+    }
+    return expected == n_tokens;
+}
+
+void llama_memory_hybrid::state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos n_tokens) const {
+    if (!state_can_write_at(seq_id, n_tokens)) {
+        throw std::runtime_error("the hybrid memory cannot save this earlier state of the sequence");
+    }
+    // Keep the layout of state_write(), including only the requested prefix of the attention cache.
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        mem_attn->state_write_range(io, seq_id, flags, std::numeric_limits<llama_pos>::min(), n_tokens - 1);
+    }
+    mem_recr->state_write_at(io, seq_id, flags, n_tokens);
 }
 
 llama_kv_cache * llama_memory_hybrid::get_mem_attn() const {
@@ -239,6 +340,24 @@ bool llama_memory_hybrid_context::next() {
     return true;
 }
 
+// apply() publishes the attention and the recurrent cache together, so the undo covers both
+bool llama_memory_hybrid_context::save_precompute() {
+    const bool attn = ctx_attn->save_precompute();
+    const bool recr = ctx_recr->save_precompute();
+    return attn && recr;
+}
+
+bool llama_memory_hybrid_context::restore_precompute() noexcept {
+    const bool recr = ctx_recr->restore_precompute();
+    const bool attn = ctx_attn->restore_precompute();
+    return attn && recr;
+}
+
+void llama_memory_hybrid_context::discard_precompute() noexcept {
+    ctx_attn->discard_precompute();
+    ctx_recr->discard_precompute();
+}
+
 bool llama_memory_hybrid_context::apply() {
     assert(!llama_memory_status_is_fail(status));
 
@@ -252,6 +371,10 @@ bool llama_memory_hybrid_context::apply() {
 
 llama_memory_status llama_memory_hybrid_context::get_status() const {
     return status;
+}
+
+bool llama_memory_hybrid_context::is_kv_tensor_host_pinned(const ggml_tensor * t) const {
+    return ctx_attn != nullptr && ctx_attn->is_kv_tensor_host_pinned(t);
 }
 
 const llama_ubatch & llama_memory_hybrid_context::get_ubatch() const {

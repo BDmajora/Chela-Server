@@ -9,6 +9,9 @@
 .DS_Store
 
 build*/
+dist/
+.venv*/
+**/__pycache__/
 
 models/*
 

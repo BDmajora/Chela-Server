@@ -37,6 +37,7 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    uint a_offset;
 #endif
 } p;
 
@@ -70,7 +71,7 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #ifdef MUL_MAT_ID
             expert_id * (p.batch_stride_a / QUANT_K);
 #else
-            batch_idx_a * (p.batch_stride_a / QUANT_K);
+            p.a_offset + batch_idx_a * (p.batch_stride_a / QUANT_K);
 #endif
     b_offset =
 #ifdef MUL_MAT_ID

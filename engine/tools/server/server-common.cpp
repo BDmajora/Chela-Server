@@ -8,9 +8,15 @@
 #include "base64.hpp"
 
 #include "server-common.h"
+#include "inferssd/identifiers.h"
 
+#include <algorithm>
+#include <cinttypes>
+#include <cstdio>
 #include <deque>
+#include <list>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <unordered_map>
 #include <sstream>
@@ -114,20 +120,6 @@ bool lora_all_alora(const std::vector<common_adapter_lora_info> & loras) {
         }
     }
     return found_alora;
-}
-
-bool lora_should_clear_cache(
-        const std::vector<common_adapter_lora_info> & current,
-        const std::vector<common_adapter_lora_info> & next) {
-
-    // This should always be called after determining that the two sets are
-    // _not_ equal. This assert is therefore some slightly wasted work and
-    // should be safe to remove as long as this method is called correctly.
-    GGML_ASSERT(!are_lora_equal(current, next));
-
-    return (
-        !(lora_get_enabled_ids(current).empty() || lora_all_alora(current)) ||
-        !lora_all_alora(next));
 }
 
 std::map<int, float> parse_lora_request(const json & data) {
@@ -402,6 +394,13 @@ const llama_tokens & server_tokens::get_tokens() const {
     return tokens;
 }
 
+const llama_tokens * server_tokens::get_tokens_if_text_only() const {
+    if (!map_idx_to_media.empty() || std::find(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL) != tokens.end()) {
+        return nullptr;
+    }
+    return &tokens;
+}
+
 llama_tokens server_tokens::get_text_tokens() const {
     llama_tokens res;
     res.reserve(tokens.size());
@@ -608,7 +607,7 @@ int32_t server_tokens::process_chunk(
             size_t idx,
             llama_pos pos,
             int32_t seq_id,
-            size_t & n_tokens_out) const {
+            size_t & n_tokens_out, std::function<bool()> reclaim_kv) const {
     const auto & chunk = find_chunk(idx);
     const char * name = mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE
                         ? "image" : "audio";
@@ -616,13 +615,15 @@ int32_t server_tokens::process_chunk(
     int32_t n_batch = llama_n_batch(ctx);
     int64_t t0 = ggml_time_ms();
     llama_pos new_n_past; // unused for now
-    int32_t result = mtmd_helper_eval_chunk_single(mctx, ctx,
+    int32_t result = mtmd_helper_eval_chunk_single_with_reclaim(mctx, ctx,
         chunk.get(),
         pos,
         seq_id,
         n_batch,
         true, // logits last
-        &new_n_past);
+        &new_n_past,
+        [](void * data) { return (*static_cast<std::function<bool()> *>(data))(); },
+        &reclaim_kv);
     SRV_INF("%s processed in %" PRId64 " ms\n", name, ggml_time_ms() - t0);
     if (result != 0) {
         LOG_ERR("mtmd_helper_eval failed with status %d", result);
@@ -725,7 +726,7 @@ llama_tokens tokenize_chat_prompt(const llama_vocab * vocab, const json & data, 
             throw std::invalid_argument("This legacy template cannot track literal control tokens; enable Jinja");
         }
     }
-    const auto text = data.at("prompt").get<std::string>();
+    const auto & text = data.at("prompt").get_ref<const std::string &>();
     std::vector<llama_tokenize_input_span> spans;
     for (const auto & span : data.at("chat_input_spans")) {
         spans.push_back({span.at(0).get<int32_t>(), span.at(1).get<int32_t>()});
@@ -733,15 +734,60 @@ llama_tokens tokenize_chat_prompt(const llama_vocab * vocab, const json & data, 
     if (text.size() > size_t(INT32_MAX) || spans.size() > size_t(INT32_MAX)) {
         throw std::invalid_argument("Chat prompt exceeds tokenizer byte limit");
     }
-    int32_t count = llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
-        nullptr, 0, add_special, spans.data(), int32_t(spans.size()));
+    // Typical prompts fit in half their byte length. Size once and retry with the exact count only when denser.
+    llama_tokens tokens(text.size() / 2 + 8);
+    const auto tokenize = [&] {
+        return llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
+                tokens.data(), int32_t(tokens.size()), add_special, spans.data(), int32_t(spans.size()));
+    };
+    int32_t count = tokenize();
     if (count == INT32_MIN) throw std::invalid_argument("Invalid chat input spans");
-    llama_tokens tokens(size_t(-count));
-    count = llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
-        tokens.data(), int32_t(tokens.size()), add_special, spans.data(), int32_t(spans.size()));
+    if (count < 0) {
+        tokens.resize(size_t(-count));
+        count = tokenize();
+    }
     if (count < 0) throw std::runtime_error("Chat tokenization failed");
     tokens.resize(count);
     return tokens;
+}
+
+// The first n_chars of a chat prompt tokenized on their own, as the prompt is (its chat input spans cut there); empty
+// if they cannot be.
+llama_tokens server_prompt_head_tokens(const llama_vocab * vocab, const json & data, size_t n_chars, bool add_special) {
+    const std::string prompt = json_value(data, "prompt", std::string());
+    if (n_chars == 0 || n_chars >= prompt.size()) {
+        return {};
+    }
+
+    json prefix = json::object();
+    prefix["prompt"]           = prompt.substr(0, n_chars);
+    prefix["chat_input_spans"] = json::array();
+    for (const auto & span : data.at("chat_input_spans")) {
+        const int64_t offset = span.at(0).get<int64_t>();
+        const int64_t length = span.at(1).get<int64_t>();
+        if (offset < (int64_t) n_chars) {
+            prefix["chat_input_spans"].push_back({offset, std::min<int64_t>(length, (int64_t) n_chars - offset)});
+        }
+    }
+
+    try {
+        return tokenize_chat_prompt(vocab, prefix, add_special);
+    } catch (const std::exception &) {
+        return {};
+    }
+}
+
+// The number of tokens of a prompt prefix the chat template reported in `key` ("shared_prefix_chars",
+// "context_prefix_chars" or "conversation_prefix_chars", see oaicompat_chat_params_parse), if that prefix tokenizes
+// to a prefix of the prompt's tokens; 0 otherwise.
+int64_t server_prompt_prefix_tokens(const llama_vocab * vocab, const json & data, const llama_tokens & tokens,
+        const char * key, bool add_special) {
+    const llama_tokens prefix_tokens = server_prompt_head_tokens(vocab, data, json_value(data, key, (size_t) 0), add_special);
+    if (!prefix_tokens.empty() && prefix_tokens.size() < tokens.size() &&
+            std::equal(prefix_tokens.begin(), prefix_tokens.end(), tokens.begin())) {
+        return (int64_t) prefix_tokens.size();
+    }
+    return 0;
 }
 
 llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special) {
@@ -850,7 +896,14 @@ server_tokens process_mtmd_prompt(mtmd_context * mctx, std::string prompt, std::
     if (tokenized != 0) {
         throw std::runtime_error("Failed to tokenize prompt");
     }
-    auto result = server_tokens(chunks, true);
+    bool has_media = false;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        if (mtmd_input_chunk_get_type(chunks[i]) != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            has_media = true;
+            break;
+        }
+    }
+    auto result = server_tokens(chunks, has_media);
     return result;
 }
 
@@ -1020,19 +1073,35 @@ namespace {
 // An assistant turn as this server generated it. Clients send earlier turns back re-serialized: content trimmed,
 // tool-call arguments re-encoded (sorted keys, other spacing and escaping), reasoning left out or an empty one
 // padded. The template then renders a history that differs from the tokens in the cache, and a cache that cannot
-// roll back processes the whole conversation again. A turn is found by what survives the re-serialization: its
-// trimmed content and its tool calls with arguments compared as JSON values.
+// roll back processes the whole conversation again. A turn is found by what survives the re-serialization: the
+// messages before it (turn_context) and its trimmed content and tool calls with arguments compared as JSON values.
+// The messages before it tell apart turns alike in content and tool calls, which differ in reasoning: a model
+// that reads the same file twice in a conversation, or the same file in two conversations, thinks differently
+// each time.
 struct generated_turn {
     std::string              content;
     std::string              reasoning_content;
     std::vector<std::string> arguments; // tool-call arguments as generated, in call order
+
+    size_t bytes() const {
+        size_t n = content.size() + reasoning_content.size();
+        for (const auto & a : arguments) {
+            n += a.size();
+        }
+        return n;
+    }
 };
 
+// The turns, least recently generated or restored first: the turns of a conversation still going on are restored
+// by each of its requests and stay, however long it gets.
 struct turn_memory {
-    static constexpr size_t max_turns = 256;
-    std::mutex                                      mutex;
-    std::unordered_map<std::string, generated_turn> turns; // turn key -> turn
-    std::deque<std::string>                         order; // keys, oldest first
+    static constexpr size_t max_bytes = 64u << 20; // keys, content, reasoning and arguments of all turns
+
+    using entry = std::pair<std::string, generated_turn>; // key, turn
+    std::mutex                                                         mutex;
+    std::list<entry>                                                   turns;
+    std::unordered_map<std::string, std::list<entry>::iterator>        by_key;
+    size_t                                                             bytes = 0;
 };
 
 turn_memory g_turn_memory;
@@ -1060,38 +1129,80 @@ std::string turn_key(const std::string & content, const std::vector<std::pair<st
     return key;
 }
 
-void server_turn_memory_restore(json & messages) {
-    std::lock_guard<std::mutex> lock(g_turn_memory.mutex);
-    if (g_turn_memory.turns.empty()) {
-        return;
+std::string message_turn_key(const json & msg) {
+    const json content = msg.contains("content") ? msg.at("content") : json();
+    std::vector<std::pair<std::string, std::string>> calls;
+    for (const auto & call : json_value(msg, "tool_calls", json::array())) {
+        const json function  = json_value(call, "function", json::object());
+        const json arguments = json_value(function, "arguments", json());
+        calls.emplace_back(json_value(function, "name", std::string()),
+                           arguments.is_string() ? arguments.get<std::string>() : arguments.dump());
     }
-    for (auto & msg : messages) {
-        if (json_value(msg, "role", std::string()) != "assistant") {
-            continue;
-        }
-        const json content = msg.contains("content") ? msg.at("content") : json();
-        if (!content.is_null() && !content.is_string()) {
-            continue;
-        }
-        json tool_calls = json_value(msg, "tool_calls", json::array());
-        std::vector<std::pair<std::string, std::string>> calls;
-        for (const auto & call : tool_calls) {
-            const json function  = json_value(call, "function", json::object());
-            const json arguments = json_value(function, "arguments", json());
-            calls.emplace_back(json_value(function, "name", std::string()),
-                               arguments.is_string() ? arguments.get<std::string>() : arguments.dump());
-        }
-        const auto found = g_turn_memory.turns.find(
-            turn_key(content.is_string() ? content.get<std::string>() : std::string(), calls));
-        if (found == g_turn_memory.turns.end()) {
-            continue;
-        }
-        const generated_turn & turn = found->second;
+    return turn_key(content.is_string() ? content.get<std::string>() : std::string(), calls);
+}
 
-        if (content.is_string() || !turn.content.empty()) {
+// The history up to a message, as far as finding turns goes: each message's role, content and tool calls (with
+// arguments compared as JSON values), chained by FNV-1a. Reasoning is left out, since clients leave it out or send
+// it back changed, and so are cache_control marks, which clients move from one request to the next.
+struct turn_context {
+    uint64_t hash = 0xcbf29ce484222325ULL;
+
+    void add(const std::string & part) {
+        for (const unsigned char c : part) {
+            hash ^= c;
+            hash *= 0x100000001b3ULL;
+        }
+        hash ^= 0xff; // ends the part: "ab" + "c" differs from "a" + "bc"
+        hash *= 0x100000001b3ULL;
+    }
+
+    void add(const json & msg) {
+        add(json_value(msg, "role", std::string()));
+        add(message_turn_key(msg));
+        const json content = msg.contains("content") ? msg.at("content") : json();
+        if (content.is_array()) {
+            for (json part : content) {
+                if (part.is_object()) {
+                    part.erase("cache_control");
+                }
+                add(part.dump());
+            }
+        }
+    }
+
+    std::string str() const {
+        char buf[17];
+        std::snprintf(buf, sizeof(buf), "%016" PRIx64, hash);
+        return buf;
+    }
+};
+
+std::string turn_memory_key(const std::string & context, const std::string & message_key) {
+    return context + '\x1d' + message_key;
+}
+
+// Renders the request's assistant turns this server generated as it generated them; returns the turn_context of the
+// whole request, which the turn generated for it is recorded under.
+std::string server_turn_memory_restore(json & messages) {
+    std::lock_guard<std::mutex> lock(g_turn_memory.mutex);
+    auto & memory = g_turn_memory;
+    turn_context context;
+    for (auto & msg : messages) {
+        const bool generated = json_value(msg, "role", std::string()) == "assistant" &&
+            (!msg.contains("content") || msg.at("content").is_null() || msg.at("content").is_string());
+        const auto found = generated ? memory.by_key.find(turn_memory_key(context.str(), message_turn_key(msg)))
+                                     : memory.by_key.end();
+        context.add(msg);
+        if (found == memory.by_key.end()) {
+            continue;
+        }
+        memory.turns.splice(memory.turns.end(), memory.turns, found->second);
+        const generated_turn & turn = found->second->second;
+
+        if ((msg.contains("content") && msg.at("content").is_string()) || !turn.content.empty()) {
             msg["content"] = turn.content;
         }
-        for (size_t i = 0; i < calls.size(); ++i) {
+        for (size_t i = 0; i < turn.arguments.size(); ++i) {
             msg["tool_calls"][i]["function"]["arguments"] = turn.arguments[i];
         }
         // Reasoning the client left out, padded or sent back unchanged (up to whitespace) is the generated one;
@@ -1105,13 +1216,14 @@ void server_turn_memory_restore(json & messages) {
             }
         }
     }
+    return context.str();
 }
 
 } // namespace
 
-void server_turn_memory_record(const common_chat_msg & msg) {
+void server_turn_memory_record(const common_chat_msg & msg, const std::string & context) {
     // a turn without content and tool calls has no identity to find it by
-    if (turn_trim(msg.content).empty() && msg.tool_calls.empty()) {
+    if (context.empty() || (turn_trim(msg.content).empty() && msg.tool_calls.empty())) {
         return;
     }
     std::vector<std::pair<std::string, std::string>> calls;
@@ -1120,17 +1232,240 @@ void server_turn_memory_record(const common_chat_msg & msg) {
         calls.emplace_back(call.name, call.arguments);
         turn.arguments.push_back(call.arguments);
     }
-    std::string key = turn_key(msg.content, calls);
+    std::string key = turn_memory_key(context, turn_key(msg.content, calls));
     std::lock_guard<std::mutex> lock(g_turn_memory.mutex);
     auto & memory = g_turn_memory;
-    if (memory.turns.find(key) == memory.turns.end()) {
-        memory.order.push_back(key);
-        if (memory.order.size() > turn_memory::max_turns) {
-            memory.turns.erase(memory.order.front());
-            memory.order.pop_front();
+    // a turn generated again after the same messages (a retry) takes the place of the earlier one
+    if (const auto found = memory.by_key.find(key); found != memory.by_key.end()) {
+        memory.bytes -= found->first.size() + found->second->second.bytes();
+        memory.turns.erase(found->second);
+        memory.by_key.erase(found);
+    }
+    memory.bytes += key.size() + turn.bytes();
+    memory.turns.emplace_back(key, std::move(turn));
+    memory.by_key.emplace(std::move(key), std::prev(memory.turns.end()));
+    while (memory.bytes > turn_memory::max_bytes && memory.turns.size() > 1) {
+        const auto & [old_key, old_turn] = memory.turns.front();
+        memory.bytes -= old_key.size() + old_turn.bytes();
+        memory.by_key.erase(old_key);
+        memory.turns.pop_front();
+    }
+}
+
+// Where an effort stands among the ones clients name, least first: OpenAI's and Codex's minimal to xhigh, and max,
+// which Anthropic's and Codex's go up to. Codex's ultra and persistent ask for more than max. -1 for any other word.
+static int reasoning_effort_rank(const std::string & effort) {
+    static const std::vector<std::string> ladder = {"minimal", "low", "medium", "high", "xhigh", "max"};
+    const auto it = std::find(ladder.begin(), ladder.end(), effort);
+    if (it != ladder.end()) {
+        return (int) (it - ladder.begin());
+    }
+    return effort == "ultra" || effort == "persistent" ? (int) ladder.size() : -1;
+}
+
+// How a request runs: thinking or not, and the reasoning_effort the template gets (empty: none, its own default).
+struct reasoning_choice {
+    bool        think = false;
+    std::string effort;
+};
+
+// Fits a request's reasoning_effort to what the chat template offers, as /props reports it, so that each client's
+// own words run as the nearest the model has instead of being refused. A value the template takes is used as it is.
+// "none" turns thinking off, or, where the template cannot, takes its least effort. An effort on the ladder above
+// takes the template's highest that does not exceed it, or its least if all of them do; a template with no such
+// efforts (one that only turns thinking on and off) thinks as it does by default, as do "on" and any other word.
+// A model that does not think runs without thinking whatever is asked.
+static reasoning_choice resolve_reasoning_effort(const std::optional<common_chat_reasoning> & reasoning,
+                                                 const std::string & effort) {
+    if (!reasoning) {
+        return {false, ""};
+    }
+    const auto & offered = reasoning->efforts;
+    if (std::find(offered.begin(), offered.end(), effort) != offered.end()) {
+        return {true, effort};
+    }
+    std::vector<std::pair<int, std::string>> ladder; // the template's efforts on the ladder, least first
+    for (const auto & value : offered) {
+        const int rank = reasoning_effort_rank(value);
+        if (rank >= 0) {
+            ladder.emplace_back(rank, value);
         }
     }
-    memory.turns[key] = std::move(turn);
+    std::sort(ladder.begin(), ladder.end());
+    if (effort == "none") {
+        if (reasoning->can_turn_off) {
+            return {false, ""};
+        }
+        return {true, ladder.empty() ? std::string() : ladder.front().second};
+    }
+    const int rank = reasoning_effort_rank(effort);
+    if (rank < 0 || ladder.empty()) {
+        return {true, ""};
+    }
+    std::string chosen = ladder.front().second;
+    for (const auto & [value_rank, value] : ladder) {
+        if (value_rank <= rank) {
+            chosen = value;
+        }
+    }
+    return {true, chosen};
+}
+
+// The MCP server a tool belongs to: "mcp__<server>" for a tool named "mcp__<server>::<tool>" (a Codex namespace,
+// see server_chat_convert_responses_to_chatcmpl) or "mcp__<server>__<tool>" (Claude Code); empty for any other tool.
+static std::string server_tool_mcp_server(const json & tool) {
+    const json function = json_value(tool, "function", json::object());
+    const std::string name = function.is_object() ? json_value(function, "name", std::string()) : std::string();
+    static const std::string mcp = "mcp__";
+    if (name.compare(0, mcp.size(), mcp) != 0) {
+        return "";
+    }
+    const size_t ns = name.find("::", mcp.size());
+    if (ns != std::string::npos) {
+        return name.substr(0, ns);
+    }
+    const size_t sep = name.find("__", mcp.size());
+    return name.substr(0, sep == std::string::npos ? name.size() : sep);
+}
+
+// The set a tool belongs to: its MCP server (server_tool_mcp_server), or the namespace of a tool named
+// "<namespace>::<tool>" (a Responses namespace, such as functions or collaboration in the ChatGPT desktop app); empty
+// for any other tool.
+static std::string server_tool_set(const json & tool) {
+    const std::string server = server_tool_mcp_server(tool);
+    if (!server.empty()) {
+        return server;
+    }
+    const json function = json_value(tool, "function", json::object());
+    const std::string name = function.is_object() ? json_value(function, "name", std::string()) : std::string();
+    const size_t ns = name.find("::");
+    return ns == std::string::npos ? "" : name.substr(0, ns);
+}
+
+// Large contiguous runs of tools in one set (such as the ChatGPT desktop app's 35+ mcp__codex_app tools or Claude's
+// built-in tools) get intermediate branch points every SERVER_TOOL_SUBGROUP_CHARS serialized JSON characters when at
+// least SERVER_TOOL_SUBGROUP_TAIL_CHARS remain in the run, bounding recomputation if a tool inside the run changes.
+static constexpr size_t SERVER_TOOL_SUBGROUP_CHARS      = 18000;
+static constexpr size_t SERVER_TOOL_SUBGROUP_TAIL_CHARS = 9000;
+
+// The tools in the order every user of an app shares the most of. When canonical_tools is non-empty (from a matched
+// app profile, inferssd/app-versions.h), tools in canonical_tools whose schema contract matched (not in
+// unmatched_tools) come first in canonical_tools order, and any unknown or schema-changed tools follow them sorted
+// deterministically by (is_custom, server_tool_set, name). Without canonical_tools: the client's own tools as sent,
+// then MCP servers sorted by server name, then custom and code-mode tools as sent. Returns the end of each group and
+// subgroup in the new order.
+static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools,
+                                              const std::vector<std::string> & canonical_tools,
+                                              const std::vector<std::string> & unmatched_tools) {
+    const auto name_of = [](const json & tool) {
+        const json function = json_value(tool, "function", json::object());
+        return function.is_object() ? json_value(function, "name", std::string()) : std::string();
+    };
+    const std::unordered_set<std::string> custom_set(custom_tools.begin(), custom_tools.end());
+    const auto run_key = [&](const json & tool) -> std::pair<bool, std::string> {
+        return { custom_set.count(name_of(tool)) > 0, server_tool_set(tool) };
+    };
+
+    std::vector<size_t> ends;
+    json ordered = json::array();
+    // Emit one contiguous group of tools, recording group ends and intermediate split points for very large runs.
+    const auto emit_runs = [&](std::vector<json> & group) {
+        size_t i = 0;
+        while (i < group.size()) {
+            const auto key = run_key(group[i]);
+            size_t j = i + 1;
+            while (j < group.size() && run_key(group[j]) == key) {
+                ++j;
+            }
+            std::vector<size_t> sizes(j - i);
+            size_t remaining = 0;
+            for (size_t k = i; k < j; ++k) {
+                sizes[k - i] = group[k].dump().size();
+                remaining += sizes[k - i];
+            }
+            size_t since_split = 0;
+            for (size_t k = i; k < j; ++k) {
+                ordered.push_back(std::move(group[k]));
+                since_split += sizes[k - i];
+                remaining   -= sizes[k - i];
+                if (k + 1 == j) {
+                    ends.push_back(ordered.size());
+                } else if (since_split >= SERVER_TOOL_SUBGROUP_CHARS && remaining >= SERVER_TOOL_SUBGROUP_TAIL_CHARS) {
+                    ends.push_back(ordered.size());
+                    since_split = 0;
+                }
+            }
+            i = j;
+        }
+    };
+
+    if (!canonical_tools.empty()) {
+        std::unordered_map<std::string, size_t> canonical_pos;
+        canonical_pos.reserve(canonical_tools.size());
+        for (size_t i = 0; i < canonical_tools.size(); ++i) {
+            canonical_pos.emplace(canonical_tools[i], i);
+        }
+        const std::unordered_set<std::string> unmatched_set(unmatched_tools.begin(), unmatched_tools.end());
+        std::vector<std::pair<size_t, json>> matched_indexed;
+        std::vector<json>                    trailing;
+        for (auto & tool : tools) {
+            const std::string name = name_of(tool);
+            const auto        it   = canonical_pos.find(name);
+            if (it != canonical_pos.end() && unmatched_set.count(name) == 0) {
+                matched_indexed.emplace_back(it->second, std::move(tool));
+            } else {
+                trailing.push_back(std::move(tool));
+            }
+        }
+        std::stable_sort(matched_indexed.begin(), matched_indexed.end(),
+                         [](const auto & a, const auto & b) { return a.first < b.first; });
+        std::vector<json> matched;
+        matched.reserve(matched_indexed.size());
+        for (auto & [pos, tool] : matched_indexed) {
+            matched.push_back(std::move(tool));
+        }
+        emit_runs(matched);
+        if (!trailing.empty()) {
+            std::stable_sort(trailing.begin(), trailing.end(), [&](const json & a, const json & b) {
+                const auto ka = run_key(a);
+                const auto kb = run_key(b);
+                if (ka != kb) {
+                    return ka < kb;
+                }
+                return name_of(a) < name_of(b);
+            });
+            emit_runs(trailing);
+        }
+        tools = std::move(ordered);
+        return ends;
+    }
+
+    std::vector<json> own;
+    std::vector<std::pair<std::string, json>> servers; // (server, tool)
+    std::vector<json> custom;
+    for (auto & tool : tools) {
+        const std::string name   = name_of(tool);
+        std::string       server = server_tool_mcp_server(tool);
+        if (custom_set.count(name) > 0) {
+            custom.push_back(std::move(tool));
+        } else if (server.empty()) {
+            own.push_back(std::move(tool));
+        } else {
+            servers.emplace_back(std::move(server), std::move(tool));
+        }
+    }
+    std::stable_sort(servers.begin(), servers.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+
+    std::vector<json> server_tools;
+    server_tools.reserve(servers.size());
+    for (auto & [srv, tool] : servers) {
+        server_tools.push_back(std::move(tool));
+    }
+    emit_runs(own);
+    emit_runs(server_tools);
+    emit_runs(custom);
+    tools = std::move(ordered);
+    return ends;
 }
 
 json oaicompat_chat_params_parse(
@@ -1140,8 +1475,136 @@ json oaicompat_chat_params_parse(
 {
     json llama_params;
 
+    // The line Claude Code bills by goes, so do the time zone and the account name in the Claude desktop app's
+    // environment block and the writable root of Codex that is its cwd, and stand-ins take the place of the
+    // identifiers of the user and the session, so that the context an app starts every conversation with is the same
+    // prompt (see inferssd/identifiers.h).
+    const bool user_context_system = json_value(body, SERVER_USER_CONTEXT_SYSTEM_MESSAGE, false);
+    body.erase(SERVER_USER_CONTEXT_SYSTEM_MESSAGE);
+    size_t user_context_data_chars = user_context_system ? json_value(body, SERVER_USER_CONTEXT_DATA_CHARS, (size_t) 0) : 0;
+    body.erase(SERVER_USER_CONTEXT_DATA_CHARS);
+    const size_t user_context_mode_chars =
+        user_context_data_chars > 0 ? json_value(body, SERVER_USER_CONTEXT_MODE_DATA_CHARS, (size_t) 0) : 0;
+    body.erase(SERVER_USER_CONTEXT_MODE_DATA_CHARS);
+    size_t first_user_context_chars = json_value(body, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0);
+    body.erase(SERVER_FIRST_USER_CONTEXT_CHARS);
+    const json raw_first_user_trim = json_value(body, SERVER_FIRST_USER_TRIM_RANGES, json::array());
+    body.erase(SERVER_FIRST_USER_TRIM_RANGES);
+    const bool want_prefix_splice = json_value(body, SERVER_PINNED_PREFIX, false);
+    body.erase(SERVER_PINNED_PREFIX);
+    const bool working_directories_as_is = json_value(body, SERVER_WORKING_DIRECTORIES_AS_IS, false);
+    body.erase(SERVER_WORKING_DIRECTORIES_AS_IS);
+    const std::vector<std::string> context_tool_names = json_value(body, SERVER_CONTEXT_TOOLS, std::vector<std::string>());
+    body.erase(SERVER_CONTEXT_TOOLS);
+    const std::vector<std::string> canonical_tool_names = json_value(body, SERVER_CANONICAL_TOOLS, std::vector<std::string>());
+    body.erase(SERVER_CANONICAL_TOOLS);
+    const std::vector<std::string> unmatched_tool_names = json_value(body, SERVER_UNMATCHED_TOOLS, std::vector<std::string>());
+    body.erase(SERVER_UNMATCHED_TOOLS);
+    if (body.contains("messages")) {
+        server_strip_anthropic_billing_header(body.at("messages"));
+        server_strip_claude_env_user_lines(body.at("messages"));
+        server_drop_codex_cwd_root(body.at("messages"));
+    }
+    // the data at the end of the user's context as sent: the stand-ins may make it longer or shorter (a home folder,
+    // the version of a plugin in a skill's path), so its length is counted again in the text the model sees
+    std::string user_context_data;
+    if (user_context_data_chars > 0 && body.contains("messages") && body.at("messages").is_array() &&
+            body.at("messages").size() > 1 && body.at("messages")[1].is_object()) {
+        const std::string context = json_value(body.at("messages")[1], "content", std::string());
+        if (user_context_data_chars <= context.size()) {
+            user_context_data = context.substr(context.size() - user_context_data_chars);
+        }
+    }
+    // the same for the context that opens the first user message: its text parts in order, as sent
+    std::string first_user_context;
+    std::string first_user_trim_window;
+    std::vector<std::string> first_user_trim_pieces;
+    if (first_user_context_chars > 0 && body.contains("messages") && body.at("messages").is_array()) {
+        const json & messages = body.at("messages");
+        size_t first = 0;
+        while (first < messages.size() && json_value(messages[first], "role", std::string()) == "system") {
+            ++first;
+        }
+        std::string text;
+        if (first < messages.size() && json_value(messages[first], "role", std::string()) == "user") {
+            const json content = json_value(messages[first], "content", json());
+            if (content.is_string()) {
+                text = content.get<std::string>();
+            } else if (content.is_array()) {
+                for (const json & part : content) {
+                    if (json_value(part, "type", std::string()) == "text") {
+                        text += json_value(part, "text", std::string());
+                    }
+                }
+            }
+        }
+        if (first_user_context_chars <= text.size()) {
+            first_user_context = text.substr(0, first_user_context_chars);
+            if (want_prefix_splice && raw_first_user_trim.is_array()) {
+                size_t prev_end = first_user_context_chars;
+                for (const auto & item : raw_first_user_trim) {
+                    if (!item.is_array() || item.size() != 2) {
+                        continue;
+                    }
+                    const size_t off = item[0].get<size_t>();
+                    const size_t len = item[1].get<size_t>();
+                    if (len > 0 && off >= prev_end && off + len <= text.size()) {
+                        first_user_trim_pieces.push_back(text.substr(off, len));
+                        prev_end = off + len;
+                    }
+                }
+                if (prev_end > first_user_context_chars) {
+                    first_user_trim_window = text.substr(first_user_context_chars, prev_end - first_user_context_chars);
+                }
+            }
+        } else {
+            first_user_context_chars = 0;
+        }
+    }
+    const server_identifier_map identifiers =
+        server_identifiers_apply(body, server_identifier_env::current(), working_directories_as_is);
+    if (!identifiers.empty()) {
+        llama_params["prompt_identifiers"] = identifiers.to_json();
+        if (!user_context_data.empty()) {
+            user_context_data_chars = identifiers.to_stand_ins(user_context_data).size();
+        }
+        if (!first_user_context.empty()) {
+            first_user_context_chars = identifiers.to_stand_ins(first_user_context).size();
+        }
+        if (!first_user_trim_window.empty()) {
+            first_user_trim_window = identifiers.to_stand_ins(first_user_trim_window);
+            for (std::string & piece : first_user_trim_pieces) {
+                piece = identifiers.to_stand_ins(piece);
+            }
+        }
+    }
+
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
+    // the tools the user's context offers (SERVER_CONTEXT_TOOLS), apart from those the template offers
+    json context_tools = json::array();
+    if (has_tools && !context_tool_names.empty()) {
+        json shown = json::array();
+        for (auto & tool : tools) {
+            const json function = json_value(tool, "function", json::object());
+            const std::string name = function.is_object() ? json_value(function, "name", std::string()) : std::string();
+            const bool in_context =
+                std::find(context_tool_names.begin(), context_tool_names.end(), name) != context_tool_names.end();
+            (in_context ? context_tools : shown).push_back(std::move(tool));
+        }
+        tools = std::move(shown);
+    }
+    // the custom tools of a Responses request (SERVER_CUSTOM_TOOLS) and the tools its code-mode exec declares
+    // (SERVER_CODE_MODE), whose fields stay in the request
+    std::vector<std::string> custom_tools = json_value(body, SERVER_CUSTOM_TOOLS, std::vector<std::string>());
+    const json code_mode       = json_value(body, SERVER_CODE_MODE, json::object());
+    const json code_mode_tools = json_value(code_mode, "tools", json::object());
+    for (const auto & [name, string_input] : code_mode_tools.items()) {
+        custom_tools.push_back(name);
+    }
+    const std::vector<size_t> tool_groups =
+        has_tools ? server_order_tools(tools, custom_tools, canonical_tool_names, unmatched_tool_names)
+                  : std::vector<size_t>();
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 
@@ -1256,12 +1719,17 @@ json oaicompat_chat_params_parse(
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
 
-    // Render the assistant turns this server generated as they were generated (see server_turn_memory_record).
-    server_turn_memory_restore(messages);
+    // Render the assistant turns this server generated as they were generated (see server_turn_memory_record); the
+    // turn generated for this request is recorded under its messages.
+    llama_params["turn_context"] = server_turn_memory_restore(messages);
 
     common_chat_templates_inputs inputs;
     inputs.messages              = common_chat_msgs_parse_oaicompat(messages);
     inputs.tools                 = common_chat_tools_parse_oaicompat(tools);
+    const size_t n_shown_tools   = inputs.tools.size();
+    for (auto & tool : common_chat_tools_parse_oaicompat(context_tools)) {
+        inputs.tools.push_back(std::move(tool));
+    }
     inputs.tool_choice           = common_chat_tool_choice_parse_oaicompat(tool_choice);
     inputs.json_schema           = json_schema.is_null() ? "" : json_schema.dump();
     inputs.grammar               = grammar;
@@ -1288,17 +1756,28 @@ json oaicompat_chat_params_parse(
         inputs.chat_template_kwargs[item.key()] = item.value().dump();
     }
 
-    // reasoning_effort (the OpenAI chat-completions field): "none" turns thinking off for this request, any other
-    // effort turns it on and goes to the template as reasoning_effort, which interprets it (DeepSeek-V4.1 maps it to
-    // its 1-100 scale). Template kwargs given in the request take precedence.
+    // reasoning_effort (the OpenAI chat-completions field) switches thinking per request: it is fitted to what the
+    // template offers (resolve_reasoning_effort), so that OpenAI's, Codex's and Anthropic's efforts all run on any
+    // model, and "on" thinks as the template does with no reasoning_effort. Template kwargs given in the request take
+    // precedence.
     if (body.contains("reasoning_effort") && !body.at("reasoning_effort").is_null()) {
         const json & effort = body.at("reasoning_effort");
-        const bool   off    = effort.is_string() && effort.get<std::string>() == "none";
-        if (!chat_template_kwargs_object.contains("enable_thinking")) {
-            inputs.chat_template_kwargs["enable_thinking"] = off ? "false" : "true";
+        if (!effort.is_string()) {
+            throw std::invalid_argument("\"reasoning_effort\" must be a string");
         }
-        if (!off && !chat_template_kwargs_object.contains("reasoning_effort")) {
-            inputs.chat_template_kwargs["reasoning_effort"] = effort.dump();
+        const std::string      asked  = effort.get<std::string>();
+        const reasoning_choice choice = resolve_reasoning_effort(opt.reasoning, asked);
+        const std::string used = !choice.think         ? std::string("thinking off") :
+                                 choice.effort.empty() ? std::string("the template's default") :
+                                                         "\"" + choice.effort + "\"";
+        if (choice.effort != asked && asked != "on" && !(asked == "none" && !choice.think)) {
+            SRV_INF("reasoning_effort \"%s\" runs as %s\n", asked.c_str(), used.c_str());
+        }
+        if (!chat_template_kwargs_object.contains("enable_thinking")) {
+            inputs.chat_template_kwargs["enable_thinking"] = choice.think ? "true" : "false";
+        }
+        if (!choice.effort.empty() && !chat_template_kwargs_object.contains("reasoning_effort")) {
+            inputs.chat_template_kwargs["reasoning_effort"] = json(choice.effort).dump();
         }
     }
 
@@ -1338,26 +1817,367 @@ json oaicompat_chat_params_parse(
 
     // Apply chat template to the list of messages
     auto chat_params = common_chat_templates_apply(opt.tmpls.get(), inputs);
+    // Subsequent renders below only read the rendered prompt (and input spans for the shown-tools prompt);
+    // the parser and grammar already came from the full render above.
+    inputs.prompt_only = true;
+    // The tools the user's context offers (SERVER_CONTEXT_TOOLS) are in the grammar and the parser of the reply, which
+    // take every tool, and not in the template's list of tools: the prompt, and its prefixes below, leave them out.
+    std::optional<common_chat_params> shown_chat_params;
+    if (inputs.tools.size() > n_shown_tools) {
+        inputs.tools.resize(n_shown_tools);
+        inputs.prompt_only = !want_prefix_splice;
+        common_chat_params shown = common_chat_templates_apply(opt.tmpls.get(), inputs);
+        inputs.prompt_only = true;
+        chat_params.prompt             = std::move(shown.prompt);
+        chat_params.prompt_input_spans = std::move(shown.prompt_input_spans);
+        chat_params.untracked_content  = std::move(shown.untracked_content);
+        if (want_prefix_splice) {
+            shown_chat_params = std::move(shown);
+        }
+    }
 
     // The leading system messages with the tools: what every conversation with this setup starts with. Rendered on
     // their own they must be a prefix of the prompt; their length tells the server where to keep a reusable state.
+    // When the last of them holds the user's context (SERVER_USER_CONTEXT_SYSTEM_MESSAGE), the shared prefix is the
+    // app's own system message with the tools, which every user of the app starts with, and the context prefix is
+    // all of them, which the users with the same context start with: the server keeps a state at both. When the first
+    // user message opens with the user's context (SERVER_FIRST_USER_CONTEXT_CHARS), the context prefix runs to where
+    // the context ends: where the user's words start, or the date that ends Claude's environment.
+    // The user messages that follow them, up to the first reply, open the conversation: every later state of it
+    // starts with them, which tells the prompt cache which of its states a new one replaces.
     {
+        // the length of the first n messages rendered on their own, if that is a prefix of the prompt; 0 otherwise
+        const auto prefix_chars = [&](size_t n) -> size_t {
+            common_chat_templates_inputs prefix_inputs = inputs;
+            prefix_inputs.messages.resize(n);
+            prefix_inputs.add_generation_prompt = false;
+            try {
+                const auto prefix = common_chat_templates_apply(opt.tmpls.get(), prefix_inputs).prompt;
+                if (!prefix.empty() && chat_params.prompt.compare(0, prefix.size(), prefix) == 0) {
+                    return prefix.size();
+                }
+            } catch (const std::exception &) {
+                // a template that cannot render these messages alone: no such prefix
+            }
+            return 0;
+        };
+
+        // For templates that merge the leading system messages into one turn (Qwen3.6), where the first n messages
+        // rendered on their own end the turn that the prompt goes on with the user's context: if the text they
+        // share with the prompt holds all of the app's text, its length up to the start of its last line; 0
+        // otherwise. A line start is where tokenizers start a token, so that prefix tokenizes as in the prompt.
+        const auto merged_prefix_chars = [&](size_t n) -> size_t {
+            common_chat_templates_inputs prefix_inputs = inputs;
+            prefix_inputs.messages.resize(n);
+            prefix_inputs.add_generation_prompt = false;
+            std::string prefix;
+            try {
+                prefix = common_chat_templates_apply(opt.tmpls.get(), prefix_inputs).prompt;
+            } catch (const std::exception &) {
+                return 0;
+            }
+            const std::string & prompt = chat_params.prompt;
+            size_t common = 0;
+            while (common < prefix.size() && common < prompt.size() && prefix[common] == prompt[common]) {
+                ++common;
+            }
+            // templates may trim a message's text, so its end is looked for without trailing white space
+            const std::string & content = inputs.messages[n - 1].content;
+            const std::string text = content.substr(0, content.find_last_not_of(" \t\r\n") + 1);
+            const std::string tail = text.substr(text.size() - std::min<size_t>(text.size(), 64));
+            const size_t at = tail.empty() ? std::string::npos : prefix.rfind(tail);
+            if (at == std::string::npos || at + tail.size() > common) {
+                return 0;
+            }
+            const size_t line = prompt.rfind('\n', common - 1);
+            return line == std::string::npos ? 0 : line + 1;
+        };
+
+        // For a first user message (message n) that opens with n_text characters of the user's context: where the
+        // context ends (the user's words start, or the date that ends Claude's environment), which is where the prompt
+        // of another conversation of the same setup parts from this one: the length the prompt shares with the
+        // messages up to that one whose text after the context is other. 0 if there is none.
+        const auto words_start_chars = [&](size_t n, size_t n_text) -> size_t {
+            common_chat_templates_inputs probe_inputs = inputs;
+            probe_inputs.messages.resize(n + 1);
+            probe_inputs.add_generation_prompt = false;
+            common_chat_msg & first = probe_inputs.messages.back();
+            // the text after the context: one character that is not the words' first
+            const auto other_words = [](const std::string & text, size_t at) {
+                return text.substr(0, at) + (at < text.size() && text[at] == '-' ? "+" : "-");
+            };
+            if (first.content_parts.empty()) {
+                if (n_text > first.content.size()) {
+                    return 0;
+                }
+                first.content = other_words(first.content, n_text);
+            } else {
+                size_t i = 0;
+                for (; i < first.content_parts.size(); ++i) {
+                    const std::string & text = first.content_parts[i].text;
+                    if (first.content_parts[i].type != "text") {
+                        return 0;
+                    }
+                    if (n_text <= text.size()) {
+                        break;
+                    }
+                    n_text -= text.size();
+                }
+                if (i == first.content_parts.size()) {
+                    return 0;
+                }
+                first.content_parts[i].text = other_words(first.content_parts[i].text, n_text);
+                first.content_parts.resize(i + 1);
+            }
+            std::string probe;
+            try {
+                probe = common_chat_templates_apply(opt.tmpls.get(), probe_inputs).prompt;
+            } catch (const std::exception &) {
+                return 0;
+            }
+            const std::string & prompt = chat_params.prompt;
+            size_t common = 0;
+            while (common < probe.size() && common < prompt.size() && probe[common] == prompt[common]) {
+                ++common;
+            }
+            return common;
+        };
+
         size_t n_system = 0;
         while (n_system < inputs.messages.size() &&
                 (inputs.messages[n_system].role == "system" || inputs.messages[n_system].role == "developer")) {
             ++n_system;
         }
         if (n_system > 0 && n_system < inputs.messages.size()) {
-            common_chat_templates_inputs prefix_inputs = inputs;
-            prefix_inputs.messages.resize(n_system);
-            prefix_inputs.add_generation_prompt = false;
-            try {
-                const auto prefix = common_chat_templates_apply(opt.tmpls.get(), prefix_inputs).prompt;
-                if (!prefix.empty() && chat_params.prompt.compare(0, prefix.size(), prefix) == 0) {
-                    llama_params["shared_prefix_chars"] = prefix.size();
+            size_t n_chars = 0;
+            size_t n_context_chars = 0;
+            size_t n_system_end = 0;
+            if (user_context_system && n_system == 2) {
+                n_chars = prefix_chars(1);
+                if (n_chars == 0) {
+                    n_chars = merged_prefix_chars(1);
                 }
-            } catch (const std::exception &) {
-                // a template that cannot render the system messages alone: no shared prefix
+                n_system_end = prefix_chars(n_system);
+                n_context_chars = n_system_end;
+                // the environment that opens the conversation, up to its date (SERVER_FIRST_USER_CONTEXT_CHARS)
+                if (first_user_context_chars > 0 && inputs.messages[n_system].role == "user") {
+                    n_context_chars = std::max(n_context_chars, words_start_chars(n_system, first_user_context_chars));
+                }
+            } else {
+                n_chars = prefix_chars(n_system);
+                n_system_end = n_chars;
+                if (first_user_context_chars > 0 && inputs.messages[n_system].role == "user") {
+                    n_context_chars = words_start_chars(n_system, first_user_context_chars);
+                }
+            }
+            if (n_chars > 0) {
+                llama_params["shared_prefix_chars"] = n_chars;
+                if (n_context_chars > n_chars) {
+                    llama_params["context_prefix_chars"] = n_context_chars;
+                }
+
+                // Places inside these prefixes where the prompt of another user or setup is likely to part from
+                // this one, where the server keeps a state as well (server_prompt_points): where the tools start
+                // (a template that puts the instructions first renders them the same whatever the tools), where each
+                // group of tools ends (server_order_tools; a user with more or fewer MCP servers or plugins, or
+                // another version of the app, goes on differently there)
+                // and, in the user's context, where the data the user adds to over time starts
+                // (SERVER_USER_CONTEXT_DATA_CHARS), or would start, and where the user's own data starts after the
+                // sections of a detail mode (SERVER_USER_CONTEXT_MODE_DATA_CHARS). Each is where the leading
+                // messages with part of the tools, or of the context, and the same with one more tool, or one more
+                // line, stop being the same; the server keeps the state after the last whole token before it.
+                const size_t n_lead = user_context_system && n_system == 2 ? 1 : n_system;
+                const auto render = [&](size_t n, const std::vector<common_chat_tool> & with_tools,
+                                        const std::string * last_text) -> std::optional<std::string> {
+                    common_chat_templates_inputs part_inputs = inputs;
+                    part_inputs.messages.resize(n);
+                    if (last_text != nullptr) {
+                        part_inputs.messages.back().content = *last_text;
+                    }
+                    part_inputs.tools                 = with_tools;
+                    part_inputs.add_generation_prompt = false;
+                    try {
+                        return common_chat_templates_apply(opt.tmpls.get(), part_inputs).prompt;
+                    } catch (const std::exception &) {
+                        return std::nullopt;
+                    }
+                };
+                // where `part` and `more` part, if the prompt holds `part` up to there; 0 otherwise. Without `more`
+                // the prompt itself goes on with more.
+                const auto part_end = [&](const std::optional<std::string> & part,
+                                          const std::optional<std::string> & more) -> size_t {
+                    const std::string & other = more ? *more : chat_params.prompt;
+                    if (!part) {
+                        return 0;
+                    }
+                    size_t n = 0;
+                    while (n < part->size() && n < other.size() && (*part)[n] == other[n]) {
+                        ++n;
+                    }
+                    return chat_params.prompt.compare(0, n, *part, 0, n) == 0 ? n : 0;
+                };
+                std::vector<size_t> branch;
+                std::vector<size_t> context_branch;
+                const common_chat_tool another = {"x", "x", R"({"type": "object", "properties": {}})"};
+                std::vector<size_t> tool_ends = tool_groups;
+                if (!tool_ends.empty()) {
+                    tool_ends.insert(tool_ends.begin(), 0);
+                }
+                for (const size_t end : tool_ends) {
+                    if (end > inputs.tools.size()) {
+                        break;
+                    }
+                    const std::vector<common_chat_tool> part(inputs.tools.begin(), inputs.tools.begin() + end);
+                    std::optional<std::string> more;
+                    if (end == inputs.tools.size()) {
+                        std::vector<common_chat_tool> more_tools = part;
+                        more_tools.push_back(another);
+                        more = render(n_lead, more_tools, nullptr);
+                        if (!more) {
+                            continue;
+                        }
+                    }
+                    branch.push_back(part_end(render(n_lead, part, nullptr), more));
+                }
+                if (user_context_system && n_context_chars > n_chars && inputs.messages[1].content_parts.empty() &&
+                        user_context_data_chars <= inputs.messages[1].content.size()) {
+                    const std::string & context = inputs.messages[1].content;
+                    const std::string before = context.substr(0, context.size() - user_context_data_chars);
+                    std::optional<std::string> more;
+                    if (user_context_data_chars == 0) {
+                        const std::string more_text = before + "\n\n-";
+                        more = render(2, inputs.tools, &more_text);
+                    }
+                    if (user_context_data_chars > 0 || more) {
+                        branch.push_back(part_end(render(2, inputs.tools, &before), more));
+                        context_branch.push_back(branch.back());
+                    }
+                    // where the user's own data starts, after the sections of the detail mode that open the data
+                    // (SERVER_USER_CONTEXT_MODE_DATA_CHARS), when some follows them
+                    const size_t mode_end = before.size() + (before.empty() ? 0 : 2) + user_context_mode_chars;
+                    if (user_context_data_chars > 0 && user_context_mode_chars > 0 && mode_end + 2 < context.size() &&
+                            context.compare(mode_end, 2, "\n\n") == 0) {
+                        const std::string mode = context.substr(0, mode_end);
+                        branch.push_back(part_end(render(2, inputs.tools, &mode), std::nullopt));
+                        context_branch.push_back(branch.back());
+                    }
+                    // Where the user's system/developer context ends (after user skills, deferred tools, etc.) and
+                    // before the first user turn's <environment_context>. Keeping a branch point here avoids re-prefilling
+                    // large user-owned context (e.g. installed skills) when <cwd> or <workspace_roots> changes across
+                    // conversations on both SWA (Gemma) and hybrid/recurrent (Qwen) models.
+                    if (user_context_data_chars > 0 && n_system_end > n_chars && n_system_end < n_context_chars) {
+                        branch.push_back(n_system_end);
+                        context_branch.push_back(n_system_end);
+                    }
+                }
+                // the points inside the prefixes, each once; those in the user's context are also reported apart
+                // from the tools' (server_prompt_points::context_branch)
+                const size_t n_kept = std::max(n_chars, n_context_chars);
+                for (auto * points : { &branch, &context_branch }) {
+                    points->erase(std::remove_if(points->begin(), points->end(), [&](size_t p) {
+                        return p == 0 || p >= n_kept || p == n_chars;
+                    }), points->end());
+                    std::sort(points->begin(), points->end());
+                    points->erase(std::unique(points->begin(), points->end()), points->end());
+                }
+                if (!branch.empty()) {
+                    llama_params["branch_points_chars"] = branch;
+                }
+                if (!context_branch.empty()) {
+                    llama_params["context_branch_points_chars"] = context_branch;
+                }
+
+                size_t n_opening = n_system;
+                while (n_opening < inputs.messages.size() && inputs.messages[n_opening].role == "user") {
+                    ++n_opening;
+                }
+                const size_t n_opening_chars = n_opening > n_system ? prefix_chars(n_opening) : 0;
+                if (n_opening_chars > n_chars) {
+                    llama_params["conversation_prefix_chars"] = n_opening_chars;
+                }
+            }
+            // Generic splice boundaries derived from the same template and converter classification above,
+            // only emitted when a published prefix digest was supplied on the request.
+            if (want_prefix_splice && chat_params.untracked_content.empty() && !prefill_assistant_message) {
+                const auto & prompt = chat_params.prompt;
+                const bool has_reply = std::any_of(inputs.messages.begin() + n_system, inputs.messages.end(),
+                        [](const common_chat_msg & msg) { return msg.role == "assistant" || msg.role == "tool"; });
+                const size_t user_start = inputs.messages[n_system].role == "user" ? words_start_chars(n_system, 0) : 0;
+                const size_t sys_end    = n_system_end > 0 ? n_system_end : user_start;
+                const auto & last_sys   = inputs.messages[n_system - 1];
+                size_t sys_text_len = last_sys.content.size();
+                if (!last_sys.content_parts.empty()) {
+                    sys_text_len = 0;
+                    for (const auto & p : last_sys.content_parts) {
+                        if (p.type == "text") {
+                            sys_text_len += p.text.size();
+                        }
+                    }
+                }
+                const size_t sys_text_end = words_start_chars(n_system - 1, sys_text_len);
+                const std::string sys_close = sys_text_end > 0 && sys_text_end <= sys_end
+                        ? prompt.substr(sys_text_end, sys_end - sys_text_end)
+                        : std::string();
+                std::string user_open;
+                if (n_system_end > 0 && user_start > n_system_end) {
+                    user_open = prompt.substr(n_system_end, user_start - n_system_end);
+                    if (!sys_close.empty()) {
+                        const size_t last_close = user_open.rfind(sys_close);
+                        if (last_close != std::string::npos) {
+                            user_open = user_open.substr(last_close + sys_close.size());
+                        }
+                    }
+                }
+                json splice = {
+                    { "system_end_chars", sys_end },
+                    { "system_close",     sys_close },
+                    { "user_open",        user_open },
+                    { "has_reply",        has_reply },
+                    { "has_user_extras",  false },
+                    { "trim_ranges",      json::array() },
+                };
+                if (user_context_system && n_system == 2 && inputs.messages[1].content_parts.empty() &&
+                        user_context_data_chars <= inputs.messages[1].content.size()) {
+                    const std::string & context = inputs.messages[1].content;
+                    const std::string before    = context.substr(0, context.size() - user_context_data_chars);
+                    const size_t mode_end       = before.size() + (before.empty() ? 0 : 2) + user_context_mode_chars;
+                    const bool has_mode         = user_context_data_chars > 0 && user_context_mode_chars > 0 &&
+                                                  mode_end <= context.size() &&
+                                                  (mode_end == context.size() || context.compare(mode_end, 2, "\n\n") == 0);
+                    const size_t keep_len       = has_mode ? mode_end : before.size();
+                    const size_t p_chars        = words_start_chars(1, keep_len);
+                    if (p_chars > 0 && p_chars <= sys_end) {
+                        splice["mode"]            = "system_context";
+                        splice["prefix_chars"]    = p_chars;
+                        splice["has_user_extras"] = keep_len < context.size();
+                        llama_params["prefix_splice"] = std::move(splice);
+                    } else if (sys_end > 0 && sys_end < prompt.size()) {
+                        splice["mode"]         = "system_only";
+                        splice["prefix_chars"] = sys_end;
+                        llama_params["prefix_splice"] = std::move(splice);
+                    }
+                } else if (!user_context_system && n_context_chars > n_chars && n_context_chars <= prompt.size()) {
+                    splice["mode"]         = "user_context";
+                    splice["prefix_chars"] = n_context_chars;
+                    if (!first_user_trim_window.empty() &&
+                            prompt.compare(n_context_chars, first_user_trim_window.size(), first_user_trim_window) == 0) {
+                        const size_t win_end = n_context_chars + first_user_trim_window.size();
+                        size_t cursor = n_context_chars;
+                        for (const std::string & piece : first_user_trim_pieces) {
+                            const size_t pos = prompt.find(piece, cursor);
+                            if (pos != std::string::npos && pos + piece.size() <= win_end) {
+                                splice["trim_ranges"].push_back(json::array({ pos, piece.size() }));
+                                cursor = pos + piece.size();
+                            }
+                        }
+                        splice["has_user_extras"] = !splice["trim_ranges"].empty();
+                    }
+                    llama_params["prefix_splice"] = std::move(splice);
+                } else if (sys_end > 0 && sys_end < prompt.size()) {
+                    splice["mode"]         = "system_only";
+                    splice["prefix_chars"] = sys_end;
+                    llama_params["prefix_splice"] = std::move(splice);
+                }
             }
         }
     }
@@ -1400,11 +2220,38 @@ json oaicompat_chat_params_parse(
     llama_params["grammar_triggers"]  = grammar_triggers;
     llama_params["preserved_tokens"]  = chat_params.preserved_tokens;
     llama_params["generation_prompt"] = chat_params.generation_prompt;
+    const json base_stops = llama_params["stop"];
     for (const auto & stop : chat_params.additional_stops) {
         llama_params["stop"].push_back(stop);
     }
     if (!chat_params.parser.empty()) {
         llama_params["chat_parser"] = chat_params.parser;
+    }
+    if (shown_chat_params) {
+        json trimmed_syntax = {
+            { "chat_format",       static_cast<int>(shown_chat_params->format) },
+            { "grammar_lazy",      shown_chat_params->grammar_lazy },
+            { "preserved_tokens",  shown_chat_params->preserved_tokens },
+            { "generation_prompt", shown_chat_params->generation_prompt },
+            { "stop",              base_stops },
+        };
+        if (!shown_chat_params->grammar.empty()) {
+            trimmed_syntax["grammar"]      = shown_chat_params->grammar;
+            trimmed_syntax["grammar_type"] = std::string("tool_calls");
+        }
+        auto shown_triggers = json::array();
+        for (const auto & trigger : shown_chat_params->grammar_triggers) {
+            server_grammar_trigger ct(trigger);
+            shown_triggers.push_back(ct.to_json());
+        }
+        trimmed_syntax["grammar_triggers"] = std::move(shown_triggers);
+        for (const auto & stop : shown_chat_params->additional_stops) {
+            trimmed_syntax["stop"].push_back(stop);
+        }
+        if (!shown_chat_params->parser.empty()) {
+            trimmed_syntax["chat_parser"] = shown_chat_params->parser;
+        }
+        llama_params["trimmed_chat_syntax"] = std::move(trimmed_syntax);
     }
 
     // Reasoning budget: pass parameters through to sampling layer
@@ -1548,7 +2395,12 @@ json format_response_rerank(
 // other utils
 //
 
-std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx) {
+// Summed in descending order the softmax's total reaches 1 at its first term, the largest; a term under half an ulp of
+// the total then changes nothing, nor does any after it. Below max - 17.5 a term is expf() of less than -17.5, under
+// 2.6e-8, while half an ulp of 1 is 2^-24, about 6e-8: the total needs only the logits at or above that, sorted, and
+// the top n. Tokens of equal logit may come in another order than a sort of all of them gives.
+std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx, size_t n, llama_token token,
+                                                      float & token_p) {
     std::vector<llama_token_data> cur;
 
     const auto * logits = llama_get_logits_ith(ctx, idx);
@@ -1567,23 +2419,42 @@ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int i
         }
     }
 
-    // sort tokens by logits
-    std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
-        return a.logit > b.logit;
-    });
+    if (cur.empty()) {
+        return cur;
+    }
+    const auto by_logit = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; };
+    float max_l = cur[0].logit;
+    for (const auto & t : cur) {
+        max_l = std::max(max_l, t.logit);
+    }
+    const float floor_l = max_l - 17.5f;
+    auto head = std::partition(cur.begin(), cur.end(), [&](const llama_token_data & t) { return t.logit >= floor_l; });
+    if (size_t(head - cur.begin()) < n) {
+        head = cur.begin() + std::min(n, cur.size());
+        std::partial_sort(cur.begin(), head, cur.end(), by_logit);
+    } else {
+        std::sort(cur.begin(), head, by_logit);
+    }
 
     // apply softmax
-    float max_l = cur[0].logit;
     float cum_sum = 0.0f;
-    for (size_t i = 0; i < cur.size(); ++i) {
-        float p = expf(cur[i].logit - max_l);
-        cur[i].p = p;
+    for (auto it = cur.begin(); it != head; ++it) {
+        float p = expf(it->logit - max_l);
+        it->p = p;
         cum_sum += p;
     }
-    for (size_t i = 0; i < cur.size(); ++i) {
-        cur[i].p /= cum_sum;
+    for (auto it = cur.begin(); it != head; ++it) {
+        it->p /= cum_sum;
+    }
+    for (const auto & t : cur) {
+        if (t.id == token) {
+            float p = expf(t.logit - max_l);
+            token_p = p / cum_sum;
+            break;
+        }
     }
 
+    cur.erase(head, cur.end());
     return cur;
 }
 

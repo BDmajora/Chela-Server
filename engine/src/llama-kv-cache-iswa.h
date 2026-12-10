@@ -74,9 +74,61 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const override;
+
+    void set_commit(const commit_cb & commit) override {
+        kv_base->set_commit(commit);
+        kv_swa ->set_commit(commit);
+    }
+    bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override {
+        return kv_base->set_kv_spill(budget) &&
+               kv_swa->set_kv_spill(budget);
+    }
+    bool can_spill() const override { return kv_base->can_spill() && kv_swa->can_spill(); }
+    bool has_compressible_device_f16_layers() const override {
+        return kv_base->has_compressible_device_f16_layers() || kv_swa->has_compressible_device_f16_layers();
+    }
+    bool compress_one_device_f16_layer() override {
+        return kv_base->compress_one_device_f16_layer() || kv_swa->compress_one_device_f16_layer();
+    }
+    bool spill_one_device_layer() override {
+        return kv_base->spill_one_device_layer() || kv_swa->spill_one_device_layer();
+    }
+    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override {
+        auto result = kv_base->kv_stage_bytes();
+        for (const auto & [device, bytes] : kv_swa->kv_stage_bytes()) {
+            result[device] = std::max(result[device], bytes);
+        }
+        return result;
+    }
+    uint32_t max_context_cells() const override {
+        uint32_t limit = kv_base->max_context_cells();
+        const uint32_t swa_limit = kv_swa->max_context_cells();
+        if (swa_full || swa_limit < kv_swa->get_size_max()) {
+            limit = std::min(limit, swa_limit);
+        }
+        return limit;
+    }
+    bool cells_short(uint32_t n_tokens) const override {
+        return kv_base->cells_short(n_tokens) || kv_swa->cells_short(n_tokens);
+    }
+    bool reserve_cells(uint32_t n_tokens) override {
+        return kv_base->reserve_cells(n_tokens) && kv_swa->reserve_cells(n_tokens);
+    }
+    bool fit_cells(uint32_t n_tokens) override {
+        return kv_base->fit_cells(n_tokens) && kv_swa->fit_cells(n_tokens);
+    }
+    bool get_can_grow() const override {
+        return kv_base->get_can_grow() && kv_swa->get_can_grow();
+    }
+    uint32_t get_generation() const override {
+        return kv_base->get_generation() + kv_swa->get_generation();
+    }
 
     // state write/load
 
+    void state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const override;
+    void state_admit(const llama_state_rows & rows, llama_seq_id dest) override;
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
@@ -99,6 +151,7 @@ private:
     const llama_hparams & hparams;
 
     const bool unified;
+    const bool swa_full;
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;
@@ -142,6 +195,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    bool                 is_kv_tensor_host_pinned(const ggml_tensor * t) const override;
 
     //
     // llama_kv_cache_iswa_context specific API

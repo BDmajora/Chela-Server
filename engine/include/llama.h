@@ -320,7 +320,13 @@ extern "C" {
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool defer_experts;   // defer expert mmap residency to avoid eager host RSS growth
+        bool ssd_homes;       // an SSD context homes the layers' matrices of a model without routed experts: they
+                              // load into host memory, and the context moves into a discrete GPU those its memory
+                              // holds (the rest streamed)
         bool no_alloc;        // only load metadata and simulate memory allocations
+        bool check_tensor_split; // reject positive split weights outside the load's selected devices
+        bool mtp;             // keep the NextN block of a model that runs it as its draft head (MTP), from the file
+                              // or from a head file given as an extra file; without it NextN blocks are not loaded
     };
 
     struct llama_sampler_seq_config {
@@ -335,6 +341,7 @@ extern "C" {
         uint32_t n_batch;           // logical maximum batch size that can be submitted to llama_decode
         uint32_t n_ubatch;          // physical maximum batch size
         uint32_t n_seq_max;         // max number of sequences (i.e. distinct states for recurrent models)
+        uint32_t n_rs_seq;          // tokens a sequence's recurrent state can roll back by (a draft's rejected rows), 0 for none
         int32_t  n_threads;         // number of threads to use for generation
         int32_t  n_threads_batch;   // number of threads to use for batch processing
 
@@ -538,6 +545,7 @@ extern "C" {
     LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
+    LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 
     DEPRECATED(LLAMA_API int32_t llama_n_ctx_train(const struct llama_model * model), "use llama_model_n_ctx_train instead");
     DEPRECATED(LLAMA_API int32_t llama_n_embd     (const struct llama_model * model), "use llama_model_n_embd instead");
@@ -560,6 +568,8 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_layer    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head     (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv  (const struct llama_model * model);
+    // Whether retained sliding-window rows starting at first cover the history attended to at next.
+    LLAMA_API bool    llama_model_swa_covers (const struct llama_model * model, llama_pos first, llama_pos next);
     LLAMA_API int32_t llama_model_n_swa      (const struct llama_model * model);
 
     // Get the model's RoPE frequency scaling factor
@@ -905,6 +915,18 @@ extern "C" {
                     llama_seq_id   seq_id,
                          int32_t   n_tokens);
 
+    // For a memory that cannot rebuild an earlier state (llama_state_seq_at_align 0), such as a recurrent or hybrid
+    // model's: ask it to keep the state of the sequence after its first n_tokens tokens when the next llama_decode
+    // goes past that place, inside the ubatch that holds it, so that the prompt can be checkpointed there without
+    // ending a batch. True when the request is accepted. After decode, check llama_state_seq_can_save_at before using
+    // llama_state_seq_get_data_at. Capture requires a single-sequence ubatch that reaches the point without using
+    // rollback planes, and the sequence's first n_tokens tokens must occupy positions 0 .. n_tokens - 1.
+    // A new request replaces the last one. A change to the sequence before the requested point discards it.
+    LLAMA_API bool llama_state_seq_keep_at(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                         int32_t   n_tokens);
+
     // The first position of the sequence that its state after n_tokens tokens holds, once restored: the sequence can
     // be truncated to any position from there on.  A sliding-window cache holds the window the position before
     // n_tokens attends to; a memory that cannot be rolled back resumes only after its last position (n_tokens - 1).
@@ -941,6 +963,14 @@ extern "C" {
                     llama_seq_id   seq_id,
            llama_state_seq_flags   flags,
                          int32_t   n_tokens);
+
+    // Compare the native state at the current file position with this context. The
+    // caller supplies a validated section length. Only format metadata is read.
+    LLAMA_API bool llama_state_seq_file_compatible(
+            const struct llama_context * ctx,
+                            FILE * fp,
+                          size_t   size,
+           llama_state_seq_flags   flags);
 
     LLAMA_API size_t llama_state_seq_fread_ext(
             struct llama_context * ctx,
@@ -1023,6 +1053,13 @@ extern "C" {
     // Set whether to use causal attention or not
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
+
+    // Whether the context uses causal attention.
+    LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
+
+    // Selected LongRoPE frequency factors: 1 for long factors, 0 for short factors,
+    // and -1 when the model's RoPE factors do not depend on context length.
+    LLAMA_API int32_t llama_rope_factors_long(const struct llama_context * ctx);
 
     // Set whether the model is in warmup mode or not
     // If true, all model tensors are activated during llama_decode() to load and cache their weights.

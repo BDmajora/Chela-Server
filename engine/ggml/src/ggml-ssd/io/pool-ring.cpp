@@ -12,11 +12,44 @@
 
 namespace ssd { namespace io {
 namespace {
-// Each reader owns one read at a time; completions return through a locked queue.
+// Pre-allocated FIFO circular buffer (grows only defensively beyond initial capacity).
+template<class T>
+class ring_queue {
+public:
+    explicit ring_queue(size_t capacity) : buf_(std::max<size_t>(capacity, 1)) {}
+    bool empty() const noexcept { return count_ == 0; }
+    void push(const T & item) {
+        if (count_ == buf_.size()) { grow(); }
+        buf_[(head_ + count_) % buf_.size()] = item;
+        ++count_;
+    }
+    T pop() noexcept {
+        T item = buf_[head_];
+        head_ = (head_ + 1) % buf_.size();
+        --count_;
+        return item;
+    }
+private:
+    void grow() {
+        std::vector<T> next(buf_.size() * 2);
+        for (size_t i = 0; i < count_; ++i) {
+            next[i] = buf_[(head_ + i) % buf_.size()];
+        }
+        buf_.swap(next);
+        head_ = 0;
+    }
+    std::vector<T> buf_;
+    size_t head_ = 0;
+    size_t count_ = 0;
+};
+
+// Each reader owns one read at a time; submission and completion queues use separate locks.
 class pool_backend final : public detail::ring_backend {
 public:
-    explicit pool_backend(unsigned depth) {
-        const unsigned readers = std::min(depth, 8u);
+    explicit pool_backend(unsigned depth)
+        : work_(size_t(depth) * 2), done_(size_t(depth) * 2) {
+        batch_.reserve(depth);
+        const unsigned readers = std::min(depth, pool_ring::max_readers);
         workers_.reserve(readers);
         try {
             for (unsigned i = 0; i < readers; ++i) { workers_.emplace_back([this] { run(); }); }
@@ -31,24 +64,36 @@ public:
     void start(const detail::staged_read & read) override { batch_.push_back(read); }
     void flush() override {
         if (batch_.empty()) { return; }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            work_.insert(work_.end(), batch_.begin(), batch_.end());
-        }
         const size_t started = batch_.size();
+        size_t wake = 0;
+        bool wake_all = false;
+        {
+            std::lock_guard<std::mutex> lock(work_mutex_);
+            for (const auto & read : batch_) { work_.push(read); }
+            if (waiting_readers_ > 0) {
+                wake = std::min(started, waiting_readers_);
+                wake_all = waiting_readers_ > 1 && started >= waiting_readers_;
+            }
+        }
         batch_.clear();
-        if (started == 1) { work_cv_.notify_one(); } else { work_cv_.notify_all(); }
+        if (wake_all) {
+            work_cv_.notify_all();
+        } else {
+            for (size_t i = 0; i < wake; ++i) { work_cv_.notify_one(); }
+        }
     }
     bool collect(completion & out) override {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(done_mutex_);
         if (done_.empty()) { return false; }
-        out = done_.front();
-        done_.pop_front();
+        out = done_.pop();
         return true;
     }
     void block() override {
-        std::unique_lock<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(done_mutex_);
+        if (!done_.empty()) { return; }
+        owner_waiting_ = true;
         done_cv_.wait(lock, [this] { return !done_.empty(); });
+        owner_waiting_ = false;
     }
     // Readers take plain addresses, so registration is only the core's bounds checks.
     void register_buffers(const std::vector<buffer_span> &) override {}
@@ -57,7 +102,7 @@ public:
 private:
     void stop() noexcept {
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard<std::mutex> lock(work_mutex_);
             stopping_ = true;
         }
         work_cv_.notify_all();
@@ -83,26 +128,36 @@ private:
         // Reads gate the compute that waits on them; keep them off the efficiency cores.
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
-        std::unique_lock<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(work_mutex_);
         for (;;) {
-            work_cv_.wait(lock, [this] { return stopping_ || !work_.empty(); });
+            if (!stopping_ && work_.empty()) {
+                ++waiting_readers_;
+                work_cv_.wait(lock, [this] { return stopping_ || !work_.empty(); });
+                --waiting_readers_;
+            }
             if (stopping_) { return; }
-            const detail::staged_read read = work_.front();
-            work_.pop_front();
+            const detail::staged_read read = work_.pop();
             lock.unlock();
             const completion entry{read.tag, read_all(read), 0};
+            bool wake_owner = false;
+            {
+                std::lock_guard<std::mutex> done_lock(done_mutex_);
+                done_.push(entry);
+                wake_owner = owner_waiting_;
+            }
+            if (wake_owner) { done_cv_.notify_one(); }
             lock.lock();
-            done_.push_back(entry);
-            done_cv_.notify_one();
         }
     }
 
-    std::mutex mutex_;
+    std::mutex work_mutex_, done_mutex_;
     std::condition_variable work_cv_, done_cv_;
-    std::deque<detail::staged_read> work_;
-    std::deque<completion> done_;
+    ring_queue<detail::staged_read> work_;
+    ring_queue<completion> done_;
     std::vector<detail::staged_read> batch_; // owner thread only
     std::vector<std::thread> workers_;
+    size_t waiting_readers_ = 0;
+    bool owner_waiting_ = false;
     bool stopping_ = false;
 };
 } // namespace

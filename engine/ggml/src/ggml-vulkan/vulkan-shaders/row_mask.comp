@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+#include "types.glsl"
+#include "generic_unary_head.glsl"
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint idx = get_idx();
+
+    if (idx >= p.ne) {
+        return;
+    }
+
+    const uint row = idx / p.ne10;
+    const uint col = idx - row * p.ne10;
+    const int n_visible = data_a[get_aoffset() + row];
+
+    if (n_visible > 0 && col < uint(n_visible)) {
+        data_d[get_doffset() + idx] = D_TYPE(0.0f);
+    } else {
+        data_d[get_doffset() + idx] = D_TYPE(uintBitsToFloat(0xFF800000));
+    }
+}

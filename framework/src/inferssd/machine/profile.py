@@ -3,21 +3,28 @@
 
 CPU topology and memory size are read directly. The CPU probe measures ggml
 compute and DRAM reads; the SSD probe reads random aligned extents inside
-existing large files on each drive (never writing); on Linux with an NVIDIA GPU
-the memory probe measures transfers. Sections the saved file still describes
-correctly are reused (see ``plan_refresh``).
+existing large files on each drive, and on a drive where a given directory holds
+none, inside a test file of random data written there and removed after; on
+Linux with an NVIDIA GPU the memory probe measures transfers. Sections the
+saved file still describes correctly are reused (see ``plan_refresh``).
 
-CPU clusters follow the engine's split (``ssd::platform::topology``): Linux
-takes each CPU's ``cpu_capacity``, else ``cpuinfo_max_freq``, sorts them in
-descending order and cuts at the largest relative drop above 10%; one CPU
-without either value makes one cluster. macOS takes ``hw.perflevel0.logicalcpu``
-as the performance cluster and the remaining CPUs as efficiency.
+CPU clusters: Linux takes each CPU's ``cpu_capacity``, else
+``cpuinfo_max_freq``, sorts them in descending order and cuts at the largest
+relative drop above 10%; one CPU without either value makes one cluster. macOS
+reads ``hw.nperflevels`` and classifies each ``hw.perflevel{i}`` as efficiency
+only when ``hw.perflevel{i}.name`` names an efficiency tier (so Super +
+Performance chips stay one uniform cluster), falling back to
+``hw.perflevel0.logicalcpu`` when level names are unavailable. Windows takes
+the CPUs of the highest CPU Set efficiency class as the performance cluster;
+without a CPU Set for every logical CPU the machine is one cluster.
 """
 
 from __future__ import annotations
 
 import glob
+import ntpath
 import posixpath
+import re
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -41,10 +48,12 @@ from inferssd.machine.characteristics import (
     Storage,
 )
 from inferssd.machine.identity import (
+    TIER_BACKENDS,
     Drive,
     GPUQueryFailed,
     Host,
     drive_info,
+    is_test_file,
     live_identity,
     online_cpus,
     read,
@@ -64,10 +73,13 @@ from inferssd.machine.probes import (
     storage_entry,
 )
 from inferssd.machine.store import CPU_GROUP, Refresh, plan_refresh
-from inferssd.source.header import SHARD
 
+# A split GGUF's shard: <prefix>-00002-of-00004.gguf
+SHARD = re.compile("(.*)-\\d{5}-of-(\\d{5})\\.gguf$")
+MAX_PROBE_THREADS = 512  # GGML_MAX_N_THREADS in the native CPU probe
 MIN_FILE_BYTES = 1 << 30
 MAX_FILES = 8
+TEST_FILE_BYTES = 4 << 30  # spread over 4 GiB, reads do not stay in a drive's own cache
 # ggml's CPU feature list also names build options; they are not instruction sets.
 BUILD_OPTIONS = frozenset(("ACCELERATE", "CPU_HBM", "KLEIDIAI", "LLAMAFILE", "OPENMP", "REPACK"))
 Clock = Callable[[], float]
@@ -93,7 +105,7 @@ def section(start: float, end: float, method: str, status: str, detail: str = ""
 
 
 def split_fastest(values: Sequence[tuple[int, float]]) -> tuple[list[int], list[int]]:
-    """The engine's split: cut the descending values at the largest relative drop above 10%."""
+    """Cut the descending values at the largest relative drop above 10%."""
     ordered = sorted(values, key=lambda item: -item[1])
     cut, step = len(ordered), 0.10
     for index in range(1, len(ordered)):
@@ -153,12 +165,33 @@ def linux_topology(host: Host) -> CPU:
     }
 
 
+def _darwin_fast_cpus(host: Host, total: int) -> int:
+    """Count non-efficiency logical CPUs via hw.perflevel*.name, falling back to perflevel0."""
+    levels = _number(sysctl(host, "hw.nperflevels"))
+    if levels is not None and 0 < levels <= 64:
+        fast = 0
+        seen = 0
+        complete = True
+        for index in range(levels):
+            name = sysctl(host, f"hw.perflevel{index}.name")
+            cpus_at = _number(sysctl(host, f"hw.perflevel{index}.logicalcpu"))
+            if name is None or not name.strip() or cpus_at is None:
+                complete = False
+                break
+            seen += cpus_at
+            if "efficiency" not in name.strip().lower():
+                fast += cpus_at
+        if complete and fast > 0 and seen == total:
+            return fast
+    level0 = _number(sysctl(host, "hw.perflevel0.logicalcpu")) or 0
+    return level0 if 0 < level0 < total else total
+
+
 def darwin_topology(host: Host) -> CPU:
     """macOS has no affinity, so CPU ids only count CPUs; the engine treats them the same."""
     count = sysctl_int(host, "hw.logicalcpu")
     physical = _number(sysctl(host, "hw.physicalcpu"))
-    level0 = _number(sysctl(host, "hw.perflevel0.logicalcpu")) or 0
-    cut = level0 if 0 < level0 < count else count
+    cut = _darwin_fast_cpus(host, count)
     single = physical == count
     logical: list[LogicalCPU] = [
         {
@@ -180,13 +213,70 @@ def darwin_topology(host: Host) -> CPU:
     }
 
 
-def probe_threads(cpu: CPU) -> list[int]:
-    """1, the performance-cluster size and every logical CPU, without repeats."""
+def windows_topology(host: Host) -> CPU:
+    """Windows CPU Set efficiency classes and group-qualified logical CPU and core IDs."""
+    processors = host.windows().processors()
+    sets = {row.index: row for row in processors.sets}
+    ids = processors.ids
+    known = all(cpu in sets for cpu in ids)
+    best = max(sets[cpu].efficiency for cpu in ids) if known else None
+    fast = [cpu for cpu in ids if best is None or sets[cpu].efficiency == best]
+    siblings: dict[int, list[int]] = {}
+    for cpu in ids if known else ():
+        siblings.setdefault(sets[cpu].core, []).append(cpu)
+    logical: list[LogicalCPU] = [
+        {
+            "id": cpu,
+            "core": sets[cpu].core if known else None,
+            "package": None,
+            "smt_siblings": siblings[sets[cpu].core] if known else None,
+            "capacity": sets[cpu].efficiency if known else None,
+            "max_khz": None,
+            "cluster": 0 if cpu in fast else 1,
+        }
+        for cpu in ids
+    ]
+    return {
+        "logical": logical,
+        "clusters": clusters(fast, [cpu for cpu in ids if cpu not in fast]),
+        "affinity_supported": len(processors.counts) == 1,
+        "isa": [],
+    }
+
+
+TOPOLOGY = {
+    "linux": ("sysfs", linux_topology),
+    "darwin": ("sysctl", darwin_topology),
+    "windows": ("Win32", windows_topology),
+}
+
+
+def curve_threads(count: int) -> list[int]:
+    """1, 2, 4, ... below COUNT, then COUNT.
+
+    Decode's CPU experts stream weights from memory, which saturates before the
+    CPUs run out; the strategy takes the fewest threads at the best rate.
+    """
+    counts, n = [], 1
+    while n < count:
+        counts.append(n)
+        n *= 2
+    return counts + [count]
+
+
+def probe_threads(cpu: CPU, limit: Optional[int] = None) -> list[int]:
+    """1, 2, 4, ... up to every logical CPU, the performance-cluster size, and every CPU but one.
+
+    A prompt pass runs on the measured count that computes fastest of those that
+    leave the sink's I/O threads a CPU, so every CPU but one is measured as well.
+    """
     total = len(cpu["logical"])
+    if limit is not None:
+        total = min(total, limit, MAX_PROBE_THREADS)
     fast = next(
         (len(row["cpus"]) for row in cpu["clusters"] if row["kind"] == "performance"), total
     )
-    return sorted({1, fast, total})
+    return sorted({*curve_threads(total), min(fast, total), *([total - 1] if total > 1 else [])})
 
 
 def pinned_sets(cpu: CPU) -> list[list[int]]:
@@ -204,46 +294,77 @@ def pinned_sets(cpu: CPU) -> list[list[int]]:
 def model_files(host: Host, paths: Sequence[str]) -> list[tuple[str, int]]:
     """Regular files under PATHS (directories recursively); a split GGUF adds all its shards."""
     found: dict[str, int] = {}
+    os_path = ntpath if host.platform() == "windows" else posixpath
     for path in paths:
-        match = SHARD.match(posixpath.basename(path))
+        match = SHARD.match(os_path.basename(path))
         names = [path]
         if match:
-            directory = posixpath.dirname(path)
+            directory = os_path.dirname(path)
             pattern = f"{glob.escape(match.group(1))}-*-of-{match.group(2)}.gguf"
             if directory:
-                pattern = posixpath.join(glob.escape(directory), pattern)
+                pattern = os_path.join(glob.escape(directory), pattern)
             names = host.glob(pattern) or names
+        # An empty directory lists nothing: its drive is measured with a test file.
         listed = [row for name in names for row in host.regular_files(name)]
-        if not listed:
-            raise ValueError(f"no files under {path}")
         for real, size in listed:
+            if is_test_file(real):  # a drive test file, never a model
+                continue
             found.setdefault(real, size)
     return list(found.items())
 
 
-def model_drives(
-    host: Host, paths: Sequence[str]
-) -> dict[str, tuple[Drive, list[tuple[str, int]]]]:
+@dataclass(frozen=True)
+class ModelDrive:
+    """A drive the given paths are on: their files there and the given directories on it."""
+
+    drive: Drive
+    files: list[tuple[str, int]]
+    directories: list[str]
+
+
+def model_drives(host: Host, paths: Sequence[str]) -> dict[str, ModelDrive]:
     devices: dict[tuple[int, int], Drive] = {}
-    drives: dict[str, tuple[Drive, list[tuple[str, int]]]] = {}
-    for path, size in model_files(host, paths):
+    drives: dict[str, ModelDrive] = {}
+
+    def holding(path: str) -> ModelDrive:
         device = host.device(path)
         if device not in devices:
             devices[device] = drive_info(host, path)
         drive = devices[device]
-        drives.setdefault(drive.key, (drive, []))[1].append((path, size))
+        return drives.setdefault(drive.key, ModelDrive(drive, [], []))
+
+    seen: set[str] = set()
+    for path in paths:
+        listed = model_files(host, [path])
+        for real, size in listed:
+            if real not in seen:
+                seen.add(real)
+                holding(real).files.append((real, size))
+        # Only a directory with no file to read gets a test file: one whose files sit on
+        # another drive (a mount, links) has that drive measured from them instead.
+        if host.is_directory(path) and all(size < MIN_FILE_BYTES for _, size in listed):
+            holding(path).directories.append(path)
     return drives
+
+
+def models_drive(drives: dict[str, ModelDrive]) -> Optional[str]:
+    """The drive holding most of the given files' bytes, else the first given directory's."""
+    held = {key: sum(size for _, size in place.files) for key, place in drives.items()}
+    if any(held.values()):
+        return max(held, key=lambda key: held[key])
+    return next((key for key, place in drives.items() if place.directories), None)
 
 
 def measure_cpu(
     host: Host, identity: Identity, probes: Probes, clock: Clock, progress: Progress
 ) -> tuple[CPU, Memory, Compute, dict[str, Section]]:
     system = identity["hard"]["platform"]
+    source, topology = TOPOLOGY[system]
     start = clock()
     progress("reading CPU topology and memory size")
     topology_error = ""
     try:
-        cpu = linux_topology(host) if system == "linux" else darwin_topology(host)
+        cpu = topology(host)
     except (OSError, ValueError, RuntimeError) as error:
         topology_error = f"topology unavailable: {error}"
         count = identity["hard"]["logical_cpus"]
@@ -271,7 +392,14 @@ def measure_cpu(
         "dram_read_Bps": [],
     }
     read_end = clock()
-    threads = probe_threads(cpu)
+    if system == "windows" and not cpu["affinity_supported"]:
+        # An older Windows release or a restricted process may only use part of the machine.
+        available = host.windows().process_cpus()
+        if not available:
+            raise ValueError("no available CPUs for profiling")
+        threads = probe_threads(cpu, len(available))
+    else:
+        threads = probe_threads(cpu)
     method = f"{PROBE_SCHEMAS['cpu']} ggml_mul_mat, threads {','.join(map(str, threads))}"
     progress(f"CPU probe: ggml compute and DRAM read with {','.join(map(str, threads))} threads")
     probe_error = ""
@@ -286,10 +414,15 @@ def measure_cpu(
         cpu["isa"] = [name for name in report["ggml_features"] if name not in BUILD_OPTIONS]
         memory["dram_read_Bps"] = dram_rates(report)
         compute["cpu"] = compute_rows(report)
+        performance = next(
+            (sorted(row["cpus"]) for row in cpu["clusters"] if row["kind"] == "performance"), None
+        )
         for group in pinned_sets(cpu):
             listed = ",".join(map(str, group))
+            # Decode may run on the performance cluster alone: its curve, the first CPUs first.
+            counts = curve_threads(len(group)) if group == performance else [len(group)]
             progress(f"CPU probe: one token with a thread pinned to each of CPUs {listed}")
-            arguments = ["--cpus", listed, "--threads", str(len(group)), "--tokens", "1"]
+            arguments = ["--cpus", listed, "--threads", ",".join(map(str, counts)), "--tokens", "1"]
             try:
                 pinned = probes.run("cpu", arguments)
             except ProbeError as error:
@@ -297,9 +430,11 @@ def measure_cpu(
                 continue
             compute["cpu"] += compute_rows(pinned)
         if pinned_sets(cpu):
-            method += "; one token pinned to each cluster and to every CPU"
+            method += (
+                "; one token pinned to each cluster and to every CPU, to the performance "
+                "cluster's first 1, 2, 4, ... CPUs too"
+            )
     end = clock()
-    source = "sysfs" if system == "linux" else "sysctl"
     failed = "the CPU probe failed (see compute)" if probe_error else ""
     isa_missing = f"ISA unknown: {failed}" if failed else ""
     errors = "; ".join(filter(None, (topology_error, isa_missing)))
@@ -347,9 +482,9 @@ def measure_gpus(
         return [], section(start, clock(), "nvidia-smi", "failed", failure)
     if "memory" not in identity["soft"]["probe_versions"]:
         why = (
-            "no NVIDIA GPU found by nvidia-smi"
-            if identity["hard"]["platform"] == "linux"
-            else "the GPU transfer probe runs on Linux with CUDA only"
+            "the GPU transfer probe needs a GPU on CUDA or ROCm"
+            if identity["hard"]["platform"] == "darwin"
+            else "no GPU on CUDA (nvidia-smi) or ROCm (amdkfd) found"
         )
         return [], section(start, clock(), "none", "ok", why)
     progress("GPU probe: VRAM size and transfer rates")
@@ -360,12 +495,12 @@ def measure_gpus(
         return [], section(start, clock(), method, "failed", str(error))
     gpus = gpu_rows(report)
     if not gpus:
-        return [], section(start, clock(), method, "failed", "the probe found no CUDA device")
+        return [], section(start, clock(), method, "failed", "the probe found no GPU")
     measured = {gpu["uuid"].lower() for gpu in gpus}
     missing = [
         gpu["uuid"]
         for gpu in identity["hard"]["gpus"]
-        if gpu["backend"] == "CUDA" and gpu["uuid"].lower() not in measured
+        if gpu["backend"] in TIER_BACKENDS and gpu["uuid"].lower() not in measured
     ]
     reasons = [f"device {index}: {why}" for index, why in sorted(skipped_devices(report).items())]
     notes = []
@@ -378,36 +513,116 @@ def measure_gpus(
 
 
 def measure_drive(
+    host: Host, place: ModelDrive, probes: Probes, clock: Clock, progress: Progress
+) -> tuple[Optional[Storage], Section]:
+    """Read rates of PLACE's drive: in its largest files, else in a test file in its directory."""
+    start = clock()
+    drive = place.drive
+    for directory in place.directories:
+        host.clear_test_files(directory)
+    chosen = [
+        path
+        for path, size in sorted(place.files, key=lambda item: -item[1])
+        if size >= MIN_FILE_BYTES
+    ][:MAX_FILES]
+    if chosen:
+        progress(
+            f"SSD probe: random reads in {len(chosen)} existing files on {drive.model} "
+            f"({drive.bus})"
+        )
+        method = f"{PROBE_SCHEMAS['ssd']} read-only random extents in {len(chosen)} existing files"
+        try:
+            return _read_rates(drive, chosen, method, probes, clock, start, cached_raises=True)
+        except ProbeError:
+            # Every given file is in the page cache: a model written moments ago, on a
+            # machine with memory to spare. The probe skips cached pages on macOS, since
+            # reading them would measure memory, so the drive is measured in a test file
+            # beside the model instead. Before this the section failed, and every launch
+            # failed it again until the pages were evicted.
+            progress("SSD probe: every given file is in the page cache; measuring in a test file")
+            os_path = ntpath if host.platform() == "windows" else posixpath
+            directory = os_path.dirname(chosen[0])
+            # No given directory clears a test file a killed run left beside the model.
+            host.clear_test_files(directory)
+            return _test_file_rates(
+                host,
+                drive,
+                directory,
+                "every given file is in the page cache",
+                probes,
+                clock,
+                start,
+                progress,
+                cached=True,
+            )
+    largest = max((size for _, size in place.files), default=0)
+    reason = f"no file of at least {MIN_FILE_BYTES} bytes on this drive among the given paths"
+    if not place.directories:
+        detail = f"{reason} (largest {largest} bytes)"
+        return None, section(start, clock(), "none", "failed", detail)
+    return _test_file_rates(
+        host, drive, place.directories[0], reason, probes, clock, start, progress
+    )
+
+
+def _test_file_rates(
+    host: Host,
     drive: Drive,
-    files: Sequence[tuple[str, int]],
+    directory: str,
+    reason: str,
     probes: Probes,
     clock: Clock,
+    start: float,
     progress: Progress,
+    cached: bool = False,
 ) -> tuple[Optional[Storage], Section]:
-    start = clock()
-    chosen = [
-        path for path, size in sorted(files, key=lambda item: -item[1]) if size >= MIN_FILE_BYTES
-    ]
-    chosen = chosen[:MAX_FILES]
-    if not chosen:
-        largest = max(size for _, size in files)
+    """Read rates in a test file written to DIRECTORY, because of REASON."""
+    free = host.free_bytes(directory)
+    if free < TEST_FILE_BYTES + MIN_FILE_BYTES:
         return None, section(
             start,
             clock(),
             "none",
             "failed",
-            f"no file of at least {MIN_FILE_BYTES} bytes on this drive among the given paths "
-            f"(largest {largest} bytes)",
+            f"{reason}, and the {free} bytes free in {directory} leave no room for a "
+            f"{TEST_FILE_BYTES}-byte test file",
         )
     progress(
-        f"SSD probe: random reads in {len(chosen)} existing files on {drive.model} ({drive.bus})"
+        f"SSD probe: random reads in a {TEST_FILE_BYTES >> 30} GiB test file written to "
+        f"{directory} on {drive.model} ({drive.bus})"
     )
-    method = f"{PROBE_SCHEMAS['ssd']} read-only random extents in {len(chosen)} existing files"
+    method = (
+        f"{PROBE_SCHEMAS['ssd']} random extents in a {TEST_FILE_BYTES}-byte test file of "
+        "random data, removed after"
+    ) + (", since the given files were in the page cache" if cached else "")
+    try:
+        with host.test_file(directory, TEST_FILE_BYTES) as path:
+            return _read_rates(drive, [path], method, probes, clock, start)
+    except OSError as error:
+        return None, section(start, clock(), method, "failed", f"the test file failed: {error}")
+
+
+def _in_page_cache(error: ProbeError) -> bool:
+    """The SSD probe found no extent to read outside the page cache (ssdprobe.cpp, status 2)."""
+    return error.status == 2 and "outside the page cache" in error.reason
+
+
+def _read_rates(
+    drive: Drive,
+    paths: Sequence[str],
+    method: str,
+    probes: Probes,
+    clock: Clock,
+    start: float,
+    cached_raises: bool = False,
+) -> tuple[Optional[Storage], Section]:
     try:
         entry = storage_entry(
-            probes.run("ssd", [argument for path in chosen for argument in ("--file", path)]), drive
+            probes.run("ssd", [argument for path in paths for argument in ("--file", path)]), drive
         )
     except ProbeError as error:
+        if cached_raises and _in_page_cache(error):
+            raise
         return None, section(start, clock(), method, "failed", str(error))
     if not entry["random_read"]:
         return None, section(start, clock(), method, "failed", "the probe measured no point")
@@ -421,7 +636,7 @@ class Survey:
     identity: Identity
     gpu_failure: str  # why nvidia-smi failed, or ""
     saved_unified: bool  # the saved file's unified memory, kept while the GPUs are unknown
-    drives: dict[str, tuple[Drive, list[tuple[str, int]]]]
+    drives: dict[str, ModelDrive]
     refresh: Refresh
 
     @property
@@ -493,6 +708,16 @@ def profile(
         cpu, memory, compute = base["cpu"], base["memory"].copy(), base["compute"]
     if base is None or "gpus" in refresh:
         gpus, sections["gpus"] = measure_gpus(identity, probes, clock, progress, gpu_failure)
+        if (
+            previous is not None
+            and any(row.get("decode_compute") for row in previous["gpus"])
+            and not any(row.get("decode_compute") for row in gpus)
+        ):
+            reason = dict(refresh.sections).get("gpus", "GPU section refreshed")
+            progress(
+                f"cleared saved GPU decode_compute ({reason}); "
+                "run 'inferssd profile --estimate-compute' to measure it again"
+            )
     else:
         gpus = base["gpus"]
     storage: list[Storage] = []
@@ -507,10 +732,10 @@ def profile(
                 for entry in base["storage"]
                 if STORAGE_PREFIX + entry["drive_key"] not in refresh
             ]
-    for key, (drive, files) in drives.items():
+    for key, place in drives.items():
         if STORAGE_PREFIX + key in refresh:
             entry, sections[STORAGE_PREFIX + key] = measure_drive(
-                drive, files, probes, clock, progress
+                host, place, probes, clock, progress
             )
             if entry is not None:
                 storage.append(entry)

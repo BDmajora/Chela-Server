@@ -210,3 +210,16 @@ def test_worker_death_quarantines_controller_and_retains_lock(tmp_path):
                 pass
         if controller.poll() is None:
             controller.kill(); controller.wait()
+
+
+def test_benchmark_commands_keep_mac_memory_readings_in_c_locale(tmp_path, monkeypatch):
+    tool = tmp_path / "fake-sysctl"
+    tool.write_text(
+        '#!/bin/sh\n'
+        'case "$LC_ALL" in C) echo "used = 1.25G";; *) echo "used = 1,25G";; esac\n'
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    monkeypatch.setenv("LC_NUMERIC", "de_DE.UTF-8")
+    assert mac.parse_swap(common.command([str(tool), "-n", "vm.swapusage"])) == 1342177280
+    assert os.environ["LC_ALL"] == "de_DE.UTF-8"

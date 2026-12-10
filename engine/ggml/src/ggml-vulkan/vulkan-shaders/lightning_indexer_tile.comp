@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+#include "lightning_indexer_head.glsl"
+
+// 64 threads (8x8) compute a 32-token x 16-key tile (4x2 outputs per thread).
+// Shared memory: 16*132*4 + 32*36*4 + 4 = 13,060 bytes (< 16 KB guaranteed on all Vulkan devices).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+shared float s_k[16][132];
+shared float s_q[32][36];
+shared uint  s_active;
+
+void main() {
+    const uint off_q = p.off_qk & 0xFFFFu;
+    const uint off_k = p.off_qk >> 16;
+    const uint off_w = p.off_wm & 0xFFFFu;
+    const uint off_m = p.off_wm >> 16;
+    const uint off_d = p.off_d;
+
+    const float ninf_f = uintBitsToFloat(0xFF800000u);
+
+    const uint tx  = gl_LocalInvocationID.x; // 0..7 -> 2 keys each (16 keys)
+    const uint ty  = gl_LocalInvocationID.y; // 0..7 -> 4 tokens each (32 tokens)
+    const uint tid = ty * 8u + tx;           // 0..63
+
+    const uint n_k_blk  = (p.n_kv + 15u) / 16u;
+    const uint n_t_blk  = (p.n_tokens + 31u) / 32u;
+    const uint n_ts_blk = n_t_blk * p.n_stream;
+    const uint n_embd4  = p.n_embd >> 2;
+
+    for (uint kb = gl_WorkGroupID.x; kb < n_k_blk; kb += gl_NumWorkGroups.x) {
+        const uint ik0 = kb * 16u;
+        for (uint tsb = gl_WorkGroupID.y; tsb < n_ts_blk; tsb += gl_NumWorkGroups.y) {
+            const uint t0 = (tsb % n_t_blk) * 32u;
+            const uint s  = tsb / n_t_blk;
+            const uint sm = s % p.nem3;
+
+            float mv[4][2];
+            bool local_active = false;
+            for (uint it = 0u; it < 4u; ++it) {
+                const uint t_g = t0 + ty * 4u + it;
+                if (t_g < p.n_tokens) {
+                    const uint m_row = off_m + t_g * p.sm1 + sm * p.sm3;
+                    for (uint j = 0u; j < 2u; ++j) {
+                        const uint ik_g = ik0 + tx * 2u + j;
+                        const float v = (ik_g < p.n_kv) ? float(data_m[m_row + ik_g]) : ninf_f;
+                        mv[it][j] = v;
+                        if (v != ninf_f) {
+                            local_active = true;
+                        }
+                    }
+                } else {
+                    mv[it][0] = ninf_f;
+                    mv[it][1] = ninf_f;
+                }
+            }
+
+            if (tid == 0u) {
+                s_active = 0u;
+            }
+            barrier();
+            if (local_active) {
+                atomicOr(s_active, 1u);
+            }
+            barrier();
+
+            if (s_active == 0u) {
+                for (uint it = 0u; it < 4u; ++it) {
+                    const uint t_g = t0 + ty * 4u + it;
+                    if (t_g < p.n_tokens) {
+                        const uint d_row = off_d + t_g * p.sd1 + s * p.sd3;
+                        for (uint j = 0u; j < 2u; ++j) {
+                            const uint ik_g = ik0 + tx * 2u + j;
+                            if (ik_g < p.n_kv) {
+                                data_d[d_row + ik_g] = ninf_f;
+                            }
+                        }
+                    }
+                }
+                barrier();
+                continue;
+            }
+
+            // Cooperative load of K[16, n_embd] into s_k once for all heads
+            const uint total_k4 = 16u * n_embd4;
+            for (uint idx = tid; idx < total_k4; idx += 64u) {
+                const uint kr  = idx / n_embd4;
+                const uint kc4 = idx % n_embd4;
+                const uint d   = kc4 << 2;
+                vec4 v = vec4(0.0f);
+                if (ik0 + kr < p.n_kv) {
+                    const uint k_row = off_k + (ik0 + kr) * p.sk2 + s * p.sk3;
+                    v = li_load_k4(k_row, d);
+                }
+                s_k[kr][d]      = v.x;
+                s_k[kr][d + 1u] = v.y;
+                s_k[kr][d + 2u] = v.z;
+                s_k[kr][d + 3u] = v.w;
+            }
+            barrier();
+
+            float acc[4][2];
+            for (uint it = 0u; it < 4u; ++it) {
+                acc[it][0] = 0.0f;
+                acc[it][1] = 0.0f;
+            }
+
+            const uint q_s_base = off_q + s * p.sq3;
+            const uint w_s_base = off_w + s * p.sw3;
+
+            for (uint h = 0u; h < p.n_head; ++h) {
+                float qk[4][2];
+                for (uint it = 0u; it < 4u; ++it) {
+                    qk[it][0] = 0.0f;
+                    qk[it][1] = 0.0f;
+                }
+
+                const uint q_hs_base = q_s_base + h * p.sq1;
+
+                for (uint d0 = 0u; d0 < p.n_embd; d0 += 32u) {
+                    const uint d_len    = min(32u, p.n_embd - d0);
+                    const uint d_len4   = d_len >> 2;
+                    const uint total_q4 = 32u * d_len4;
+
+                    for (uint idx = tid; idx < total_q4; idx += 64u) {
+                        const uint qr    = idx / d_len4;
+                        const uint qc4   = idx % d_len4;
+                        const uint d_off = qc4 << 2;
+                        vec4 v = vec4(0.0f);
+                        if (t0 + qr < p.n_tokens) {
+                            const uint q_off = q_hs_base + (t0 + qr) * p.sq2 + d0 + d_off;
+                            v = vec4(data_q[q_off], data_q[q_off + 1u], data_q[q_off + 2u], data_q[q_off + 3u]);
+                        }
+                        s_q[qr][d_off]      = v.x;
+                        s_q[qr][d_off + 1u] = v.y;
+                        s_q[qr][d_off + 2u] = v.z;
+                        s_q[qr][d_off + 3u] = v.w;
+                    }
+                    barrier();
+
+                    for (uint dd = 0u; dd < d_len; dd += 4u) {
+                        const vec4 q0 = vec4(s_q[ty * 4u + 0u][dd], s_q[ty * 4u + 0u][dd + 1u], s_q[ty * 4u + 0u][dd + 2u], s_q[ty * 4u + 0u][dd + 3u]);
+                        const vec4 q1 = vec4(s_q[ty * 4u + 1u][dd], s_q[ty * 4u + 1u][dd + 1u], s_q[ty * 4u + 1u][dd + 2u], s_q[ty * 4u + 1u][dd + 3u]);
+                        const vec4 q2 = vec4(s_q[ty * 4u + 2u][dd], s_q[ty * 4u + 2u][dd + 1u], s_q[ty * 4u + 2u][dd + 2u], s_q[ty * 4u + 2u][dd + 3u]);
+                        const vec4 q3 = vec4(s_q[ty * 4u + 3u][dd], s_q[ty * 4u + 3u][dd + 1u], s_q[ty * 4u + 3u][dd + 2u], s_q[ty * 4u + 3u][dd + 3u]);
+
+                        const uint dk = d0 + dd;
+                        const vec4 k0 = vec4(s_k[tx * 2u + 0u][dk], s_k[tx * 2u + 0u][dk + 1u], s_k[tx * 2u + 0u][dk + 2u], s_k[tx * 2u + 0u][dk + 3u]);
+                        const vec4 k1 = vec4(s_k[tx * 2u + 1u][dk], s_k[tx * 2u + 1u][dk + 1u], s_k[tx * 2u + 1u][dk + 2u], s_k[tx * 2u + 1u][dk + 3u]);
+
+                        qk[0][0] += dot(q0, k0);
+                        qk[0][1] += dot(q0, k1);
+                        qk[1][0] += dot(q1, k0);
+                        qk[1][1] += dot(q1, k1);
+                        qk[2][0] += dot(q2, k0);
+                        qk[2][1] += dot(q2, k1);
+                        qk[3][0] += dot(q3, k0);
+                        qk[3][1] += dot(q3, k1);
+                    }
+                    barrier();
+                }
+
+                for (uint it = 0u; it < 4u; ++it) {
+                    const uint t_g = t0 + ty * 4u + it;
+                    if (t_g < p.n_tokens) {
+                        const float wh = data_w[w_s_base + t_g * p.sw1 + h];
+                        acc[it][0] += max(qk[it][0], 0.0f) * wh;
+                        acc[it][1] += max(qk[it][1], 0.0f) * wh;
+                    }
+                }
+            }
+
+            for (uint it = 0u; it < 4u; ++it) {
+                const uint t_g = t0 + ty * 4u + it;
+                if (t_g < p.n_tokens) {
+                    const uint d_row = off_d + t_g * p.sd1 + s * p.sd3;
+                    for (uint j = 0u; j < 2u; ++j) {
+                        const uint ik_g = ik0 + tx * 2u + j;
+                        if (ik_g < p.n_kv) {
+                            data_d[d_row + ik_g] = (mv[it][j] == ninf_f) ? ninf_f : (acc[it][j] + mv[it][j]);
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+}

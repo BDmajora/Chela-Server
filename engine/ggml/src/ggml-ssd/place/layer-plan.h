@@ -1,16 +1,16 @@
 #pragma once
 // The placement of a layer's routed experts, for any number of tokens: the per-expert fits, the layer's predicted time
-// and the choice of the experts that move to the GPU. One table of measured lines and one choice (kimi_place_layer,
-// at the end) for grouped prefill (kimi-cpu-sink-vram.inc, select_prefill_transient) and decode (kimi-cpu-sink.cpp,
-// the decode plan). Kept apart from the sink so that it is tested alone (tests/test-kimi-prefill-cost.cpp).
+// and the choice of the experts that move to the GPU. One table of measured lines and one choice (ssd_place_layer,
+// at the end) for grouped prefill (ggml-cpu/ssd/cpu-sink-vram.inc, select_prefill_transient) and decode (ggml-cpu/ssd/cpu-sink.cpp,
+// the decode plan). Kept apart from the sink so that it is tested alone (tests/ssd/test-ssd-prefill-cost.cpp).
 //
 // A layer's time has two forms, chosen by the physics of its reads:
 //   - its reads stream through the ring (more reads than ring slots): the drive and the lanes hand the reads over
-//     through the ring, kimi_prefill_time (the coupled form);
+//     through the ring, ssd_prefill_time (the coupled form);
 //   - every read is in flight at once (reads <= ring slots; decode always): each expert's bytes land at a known time,
-//     and the lanes are a list schedule over those times, kimi_place_ring_time.
+//     and the lanes are a list schedule over those times, ssd_place_ring_time.
 // The choice is the same for both: of the moves taken in their order, the fewest whose predicted time is within the
-// form's resolution of the lowest, kimi_place_best_prefix. The coupled form does not resolve below one read (the
+// form's resolution of the lowest, ssd_place_best_prefix. The coupled form does not resolve below one read (the
 // drive hands the lanes their work one expert at a time); the list schedule places every read's landing, so it keeps
 // no margin. On DGX Spark decode traces one read kept 0.1 of 33 profitable moves a token: a layer's gain is often
 // below one read, and the token is the sum of 40 layers.
@@ -21,31 +21,47 @@
 #include <vector>
 
 // Sums for a least-squares line y = fixed + slope * x: samples, x, x^2, y, x*y.
-struct kimi_prefill_fit {
+struct ssd_prefill_fit {
     double n = 0, x = 0, xx = 0, t = 0, xt = 0;
     void add(double xv, double yv) { n += 1; x += xv; xx += xv * xv; t += yv; xt += xv * yv; }
-    void add(const kimi_prefill_fit & o) { n += o.n; x += o.x; xx += o.xx; t += o.t; xt += o.xt; }
+    void add(const ssd_prefill_fit & o) { n += o.n; x += o.x; xx += o.xx; t += o.t; xt += o.xt; }
 };
 
-// The least-squares line through the samples, pulled by one pseudo-sample at their mean x toward the prior line scaled
-// to the samples' mean: a window of one x value stays solvable and keeps the prior's shape on this machine's level, and
-// against the hundreds of experts of a layer the pseudo-sample does not move the fit. Both terms stay >= 0. Without
-// samples the terms are left as they are.
-inline void kimi_prefill_fit_line(const kimi_prefill_fit & s, double prior_fixed, double prior_slope,
+// The least-squares line y = fixed + slope * x through the samples, regularized toward a prior slope when
+// x has little or no spread (such as 1-4 token tail batches). When prior_fixed > 0, the prior slope is
+// never scaled upward by a single small-x observation's high fixed latency: it is kept unscaled (capped at
+// mean_y / mean_x so the intercept stays nonnegative), and the centered ridge weight
+// lambda = max(1, s.n / (1 + var_x^2)) damps noise across narrow x spreads (e.g. x in {1, 2}) while
+// vanishing smoothly once x spans real multi-route or multi-expert variance. When prior_fixed == 0
+// (throughput lines such as drive reads), the single-x prior passes through the origin with
+// slope = mean_y / mean_x and scale-invariant weight mean^2. Both terms stay >= 0. Without samples the
+// terms are left as they are.
+inline void ssd_prefill_fit_line(const ssd_prefill_fit & s, double prior_fixed, double prior_slope,
         double & fixed, double & slope) {
     if (s.n < 1.0) { return; }
     const double mean = s.x / s.n;
-    const double prior_mean = prior_fixed + prior_slope * mean;
-    if (prior_mean > 0.0 && s.t > 0.0) {
-        const double scale = s.t / s.n / prior_mean;
-        prior_fixed *= scale; prior_slope *= scale;
+    const double mean_y = s.t / s.n;
+    const double sxx = std::max(0.0, s.xx - s.x * mean);
+    const double sxy = s.xt - s.x * mean_y;
+    const double var_x = sxx / s.n;
+    const double r_prior = mean > 0.0
+        ? (prior_fixed > 0.0
+            ? std::min(std::max(0.0, prior_slope), std::max(0.0, mean_y) / mean)
+            : std::max(0.0, mean_y) / mean)
+        : 0.0;
+    const double lambda = prior_fixed > 0.0
+        ? std::max(1.0, s.n / (1.0 + var_x * var_x))
+        : mean * mean;
+    const double denom = sxx + lambda;
+    double r = denom > 0.0 ? (sxy + lambda * r_prior) / denom : r_prior;
+    double f = mean_y - r * mean;
+    if (f < 0.0) {
+        f = 0.0;
+        r = s.xx > 0.0 ? std::max(0.0, s.xt / s.xx) : 0.0;
+    } else if (r < 0.0) {
+        r = 0.0;
+        f = std::max(0.0, mean_y);
     }
-    const double a = s.n + 1.0, b = s.x, d = s.xx + mean * mean;
-    const double y0 = s.t + prior_fixed, y1 = s.xt + mean * mean * prior_slope;
-    const double det = a * d - b * b;
-    double f = det > 0 ? (y0 * d - b * y1) / det : -1.0, r = det > 0 ? (a * y1 - b * y0) / det : -1.0;
-    if (f < 0) { f = 0; r = y1 / d; }
-    else if (r < 0) { r = 0; f = y0 / a; }
     fixed = f; slope = r;
 }
 
@@ -53,8 +69,8 @@ inline void kimi_prefill_fit_line(const kimi_prefill_fit & s, double prior_fixed
 // identify their slope: keep the transfer-geometry prior and assign the measured remainder to the fixed part.
 // With two distinct row counts, fit both terms by nonnegative least squares. No observations leave the last fit
 // alone; sample expiry/exploration is a separate placement policy.
-struct kimi_prefill_overhead_fit {
-    kimi_prefill_fit samples;
+struct ssd_prefill_overhead_fit {
+    ssd_prefill_fit samples;
     int min_tokens = 0, max_tokens = 0;
     void add(int tokens, double us) {
         if (tokens <= 0 || !std::isfinite(us) || us < 0.0) { return; }
@@ -86,7 +102,7 @@ struct kimi_prefill_overhead_fit {
 // service), as a time. It is max(a, b) when one is far shorter, rises smoothly as they approach, and is
 // max * (n + 1) / n when they are equal: each station then often waits for the other, a full ring stopping the
 // producer and an empty one the consumer.
-inline double kimi_prefill_coupled(double a, double b, double n) {
+inline double ssd_prefill_coupled(double a, double b, double n) {
     const double high = std::max(a, b), low = std::max(0.0, std::min(a, b));
     if (high <= 0.0) { return 0.0; }
     n = std::max(1.0, n);
@@ -96,7 +112,7 @@ inline double kimi_prefill_coupled(double a, double b, double n) {
 }
 
 // One grouped-prefill layer before any expert moves to the GPU (us).
-struct kimi_prefill_layer {
+struct ssd_prefill_layer {
     double cpu = 0, gpu = 0, link = 0; // the lanes' busy times: the CPU, the GPU worker, the link
     double drive = 0, fill = 0;        // the drive's time for the layer's reads, and for the first of them
     double ring = 1;                   // the reads the ring holds between the drive and the lanes
@@ -106,13 +122,13 @@ struct kimi_prefill_layer {
 // What moving one expert to the GPU takes off the CPU lane and adds to the GPU lane and the link (us). copy: its copy
 // into one of the tier's two device slots, which runs while the GPU computes another expert: DMA on the upload stream
 // from page-locked host memory, or staged by the GPU's worker from pageable memory (the worker blocks, the chains it
-// launched before run on); 0: none (in place). The GPU lane is then a two-stage pipeline (kimi_place_pipeline): the
+// launched before run on); 0: none (in place). The GPU lane is then a two-stage pipeline (ssd_place_pipeline): the
 // residents' computation, then each move's copy and computation.
-struct kimi_prefill_move { double cpu, gpu, link, copy = 0.0; };
+struct ssd_prefill_move { double cpu, gpu, link, copy = 0.0; };
 
 // The predicted layer time: the first read, the drive coupled with the slower lane, and the GPU overhead.
-inline double kimi_prefill_time(const kimi_prefill_layer & l, double cpu, double gpu, double link, bool gpu_work) {
-    return l.fill + kimi_prefill_coupled(l.drive, std::max(std::max(cpu, gpu), link), l.ring) +
+inline double ssd_prefill_time(const ssd_prefill_layer & l, double cpu, double gpu, double link, bool gpu_work) {
+    return l.fill + ssd_prefill_coupled(l.drive, std::max(std::max(cpu, gpu), link), l.ring) +
         (gpu_work ? l.gpu_overhead : 0.0);
 }
 
@@ -120,7 +136,7 @@ inline double kimi_prefill_time(const kimi_prefill_layer & l, double cpu, double
 // and for the computation that last used its slot (i - slots); computation i (c[i]) waits for the one before it and
 // for its copy. The end of the last computation. With one stage longer than the other for every pair, it is the
 // longer stage's sum plus the shorter stage of the first (c < d: d_1 + ... + d_n + c_n; c > d: d_1 + c_1 + ... + c_n).
-inline double kimi_place_pipeline(const double * c, const double * d, size_t n, size_t slots = 2) {
+inline double ssd_place_pipeline(const double * c, const double * d, size_t n, size_t slots = 2) {
     std::vector<double> copied(n), computed(n);
     for (size_t i = 0; i < n; ++i) {
         double start = i ? copied[i - 1] : 0.0;
@@ -131,34 +147,12 @@ inline double kimi_place_pipeline(const double * c, const double * d, size_t n, 
     return n ? computed[n - 1] : 0.0;
 }
 
-// The GPU lane's run order of moves (expert-level scheduling, ES-MoE, PMLR 235): Johnson's rule for the two-stage flow
-// shop of their copies (d) and computations (c): the moves whose copy is no longer than their computation first, by
-// increasing copy, then the others by decreasing computation. With unlimited buffers it gives the least makespan; the
-// tier has `slots` device slots, so the order is kept only where the pipeline over them (kimi_place_pipeline) ends no
-// later than in the given order. With one expert size every copy is equal and Johnson's order is the order by routes
-// that the moves are chosen in; it differs where copies differ (in place or page-locked against pageable sources).
-inline void kimi_place_johnson(std::vector<size_t> & order, const double * copy, const double * compute, size_t slots = 2) {
-    if (order.size() < 2) { return; }
-    std::vector<size_t> johnson = order;
-    std::stable_sort(johnson.begin(), johnson.end(), [&](size_t a, size_t b) {
-        const bool first_a = copy[a] <= compute[a], first_b = copy[b] <= compute[b];
-        if (first_a != first_b) { return first_a; }
-        return first_a ? copy[a] < copy[b] : compute[a] > compute[b];
-    });
-    auto end = [&](const std::vector<size_t> & o) {
-        std::vector<double> c(o.size()), d(o.size());
-        for (size_t j = 0; j < o.size(); ++j) { c[j] = compute[o[j]]; d[j] = copy[o[j]]; }
-        return kimi_place_pipeline(c.data(), d.data(), o.size(), slots);
-    };
-    if (end(johnson) < end(order)) { order.swap(johnson); }
-}
-
 // How many of the moves, taken in their order, to make: the fewest whose predicted time is within `fill` of the lowest
 // (the time model's resolution). time(k) is the predicted layer time with the first k moves made, for k = 0..count.
 // *chosen receives the chosen time.
 // Each time(k) is evaluated once.
 template <class Time>
-inline size_t kimi_place_best_prefix(size_t count, double fill, Time && time, double * chosen = nullptr) {
+inline size_t ssd_place_best_prefix(size_t count, double fill, Time && time, double * chosen = nullptr) {
     std::vector<double> t(count + 1);
     for (size_t k = 0; k <= count; ++k) { t[k] = time(k); }
     const double lowest = *std::min_element(t.begin(), t.end());
@@ -171,7 +165,7 @@ inline size_t kimi_place_best_prefix(size_t count, double fill, Time && time, do
 // The streamed form's lanes for every prefix of the moves: the CPU and the link accumulate in their order; the GPU
 // lane is the pipeline of the residents' computation (l.gpu) and the moves' copies and computations over two device
 // slots, which is the running sum of the computations when no move has a DMA copy (M8's lane).
-inline void kimi_prefill_prefix_lanes(const kimi_prefill_layer & l, const kimi_prefill_move * moves, size_t count,
+inline void ssd_prefill_prefix_lanes(const ssd_prefill_layer & l, const ssd_prefill_move * moves, size_t count,
         std::vector<double> & cpu, std::vector<double> & gpu, std::vector<double> & link) {
     cpu.assign(count + 1, 0.0); gpu.assign(count + 1, 0.0); link.assign(count + 1, 0.0);
     cpu[0] = l.cpu; gpu[0] = l.gpu; link[0] = l.link;
@@ -190,17 +184,17 @@ inline void kimi_prefill_prefix_lanes(const kimi_prefill_layer & l, const kimi_p
 
 // The streamed form's choice. Its resolution is one read (l.fill): a gain shorter than one expert's read does not
 // shorten the layer; it would only move work to the GPU for nothing.
-inline size_t kimi_prefill_best_prefix(const kimi_prefill_layer & l, const kimi_prefill_move * moves, size_t count,
+inline size_t ssd_prefill_best_prefix(const ssd_prefill_layer & l, const ssd_prefill_move * moves, size_t count,
         double * time = nullptr) {
     std::vector<double> cpu, gpu, link;
-    kimi_prefill_prefix_lanes(l, moves, count, cpu, gpu, link);
-    return kimi_place_best_prefix(count, l.fill, [&](size_t k) {
-        return kimi_prefill_time(l, cpu[k], gpu[k], link[k], k ? true : l.gpu_work);
+    ssd_prefill_prefix_lanes(l, moves, count, cpu, gpu, link);
+    return ssd_place_best_prefix(count, l.fill, [&](size_t k) {
+        return ssd_prefill_time(l, cpu[k], gpu[k], link[k], k ? true : l.gpu_work);
     }, time);
 }
 
 // One expert of a layer whose reads are all in flight at once (us from the layer's start).
-struct kimi_place_expert {
+struct ssd_place_expert {
     double cpu = 0;          // its CPU time
     double early = 0;        // the part of cpu the CPU may start at early_ready (decode's up/gate; 0: none)
     double early_ready = 0;  // when the bytes of that part are in host memory
@@ -210,7 +204,7 @@ struct kimi_place_expert {
     bool resident = false;   // in the tier: in the residents' call; never moves
 };
 // The rest of such a layer (us).
-struct kimi_place_lanes {
+struct ssd_place_lanes {
     double resident_call = 0; // a GPU call's own time, for the residents' call
     double host_call = 0;     // the same for a call of moved experts
     double gpu_overhead = 0;  // once when the layer has GPU work (grouped prefill's zeroing and output addition)
@@ -220,8 +214,8 @@ struct kimi_place_lanes {
                               // the GPU's reads in place) share the DRAM with the CPU (decode measures it; 1: not)
 };
 
-// The GPU lane's end of such a layer (and the link's, which feeds it), see kimi_place_ring_time.
-inline double kimi_place_gpu_end(const kimi_place_lanes & l, const kimi_place_expert * e, size_t n, const uint8_t * on_gpu) {
+// The GPU lane's end of such a layer (and the link's, which feeds it), see ssd_place_ring_time.
+inline double ssd_place_gpu_end(const ssd_place_lanes & l, const ssd_place_expert * e, size_t n, const uint8_t * on_gpu) {
     double gpu = 0.0, link = l.link_free;
     bool gpu_work = false;
     double resident = 0.0;
@@ -259,9 +253,9 @@ inline double kimi_place_gpu_end(const kimi_place_lanes & l, const kimi_place_ex
 //        their copies are done.
 //   T = max(CPU end, GPU end, last landing). With moved experts the CPU's times are scaled by cpu_moved.
 // on_gpu[i] nonzero moves expert i (ignored for residents). cpu_end and gpu_end, when given, receive the lanes' ends.
-inline double kimi_place_ring_time(const kimi_place_lanes & l, const kimi_place_expert * e, size_t n,
+inline double ssd_place_ring_time(const ssd_place_lanes & l, const ssd_place_expert * e, size_t n,
         const uint8_t * on_gpu, double * cpu_end = nullptr, double * gpu_end = nullptr) {
-    const double gpu = kimi_place_gpu_end(l, e, n, on_gpu);
+    const double gpu = ssd_place_gpu_end(l, e, n, on_gpu);
     bool moved = false;
     for (size_t i = 0; i < n && !moved; ++i) { moved = !e[i].resident && on_gpu && on_gpu[i]; }
     const double scale = moved ? l.cpu_moved : 1.0;
@@ -322,7 +316,7 @@ inline double kimi_place_ring_time(const kimi_place_lanes & l, const kimi_place_
 // prefill) has the CPU's end of any order that never idles while work is released: its busy periods follow the
 // work's arrivals. So its CPU lane is a fold over the experts by landing, sorted once for every prefix: O(n) a prefix
 // instead of the list schedule's O(n log n), for layers of up to 256 experts.
-inline size_t kimi_place_ring_best_prefix(const kimi_place_lanes & l, const kimi_place_expert * e, size_t n,
+inline size_t ssd_place_ring_best_prefix(const ssd_place_lanes & l, const ssd_place_expert * e, size_t n,
         const size_t * candidates, size_t count, double * time = nullptr) {
     std::vector<uint8_t> on_gpu(n, 0);
     size_t set = 0;
@@ -334,31 +328,32 @@ inline size_t kimi_place_ring_best_prefix(const kimi_place_lanes & l, const kimi
         order.push_back(i);
     }
     if (!early) { std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return e[a].ready < e[b].ready; }); }
-    return kimi_place_best_prefix(count, 0.0, [&](size_t k) {
+    return ssd_place_best_prefix(count, 0.0, [&](size_t k) {
         if (k < set) { std::fill(on_gpu.begin(), on_gpu.end(), 0); set = 0; }
         while (set < k) { on_gpu[candidates[set++]] = 1; }
-        if (early) { return kimi_place_ring_time(l, e, n, on_gpu.data()); }
+        if (early) { return ssd_place_ring_time(l, e, n, on_gpu.data()); }
         double cpu = 0.0;
         const double scale = k ? l.cpu_moved : 1.0;
         for (size_t i : order) { if (!on_gpu[i]) { cpu = std::max(cpu, e[i].ready) + e[i].cpu * scale; } }
-        return std::max(std::max(cpu, kimi_place_gpu_end(l, e, n, on_gpu.data())), l.reads_end);
+        return std::max(std::max(cpu, ssd_place_gpu_end(l, e, n, on_gpu.data())), l.reads_end);
     }, time);
 }
 
 // ---- One cost table and one choice for a layer of any number of tokens ----
 //
 // A layer of n tokens, decode's (n = 1) or a grouped-prefill pass's, is placed from one table of measured lines
-// (kimi_place_table) by one function (kimi_place_layer): it prices each expert with the lines of the code that runs
+// (ssd_place_table) by one function (ssd_place_layer): it prices each expert with the lines of the code that runs
 // at n, builds the lanes of the form its reads take (the list schedule when they fit the ring, the coupled streamed
 // form when they stream through it) and keeps the fewest moves within that form's resolution of the lowest time.
 // Decode and prefill fill the table from the same measurements and describe their experts the same way
-// (kimi_place_item), so a one-token prefill pass and a decode token of the same layer get the same answer.
+// (ssd_place_item), so a one-token prefill pass and a decode token of the same layer get the same answer.
 //   GPU    the tier runs a pass of at most vector_tokens tokens on its vector engine (one call for a batch of
 //          experts) and a longer one on its batched engine (one chain an expert over its tokens). Each engine has the
 //          line of experts in device memory and the line of moved ones (computed in place from host memory where
 //          the GPU reads it so, else from device memory after their copies; unmeasured: the device line).
-//   CPU    one token: the measured time of a one-token expert; longer: the grouped path's fixed + per route. At one
-//          token the CPU may start an expert's up and gate once those two roles are in (cpu_early of its time).
+//   CPU    one token: the measured time of a one-token expert per route (shared experts in multi-row decode scale
+//          linearly by routes); longer: the grouped path's fixed + per route. At one token the CPU may start an
+//          expert's up and gate once those two roles are in (cpu_early of its time).
 //   link   a copy from page-locked host memory is DMA on its own stream at the measured rate; one from pageable memory
 //          is staged by the GPU's worker at the measured pageable rate (the worker waits, the chains it launched run
 //          on). Either is the pipeline's first stage: the GPU computes another expert meanwhile. At one token the
@@ -368,27 +363,27 @@ inline size_t kimi_place_ring_best_prefix(const kimi_place_lanes & l, const kimi
 //          (route_us: the route list, or the hand engine's row a route).
 //   in place  where the GPU reads host memory in place (in_place): one token always (decode's rule); a batched pass
 //          when its moved line at the layer's mean routes off the tier is no longer than the device line plus the copy
-//          (the choice of the layer, kimi_place_result::in_place). No copy, no device slot, the moved line.
+//          (the choice of the layer, ssd_place_result::in_place). No copy, no device slot, the moved line.
 //   drive  a layer's reads land in their issue order on one line, fixed + per MB, over decode's and prefill's
 //          layers; at one token roles land role-major (every up and gate, then the downs), as decode issues them.
 //          A RAM hit an earlier read still fills (decode's prefetch, its rest read at once when the layer starts) lands
 //          on the same line ahead of them, at its bytes yet to come; it is a candidate like any expert, priced with that
 //          landing as a read is with its own, and the executor hands it to its lane once it has landed.
-struct kimi_place_line {
+struct ssd_place_line {
     double call_us = 0, expert_us = 0, route_us = 0; // a call's own time; per expert of the call: fixed + per route
     double expert(double routes) const { return expert_us + route_us * routes; }
     bool known() const { return call_us > 0 || expert_us > 0 || route_us > 0; }
 };
-struct kimi_place_engine {
-    kimi_place_line device, moved;  // moved: the vector engine's host jobs; the batched engine's chains in place
-    const kimi_place_line & of_moved() const { return moved.known() ? moved : device; }
+struct ssd_place_engine {
+    ssd_place_line device, moved;  // moved: the vector engine's host jobs; the batched engine's chains in place
+    const ssd_place_line & of_moved() const { return moved.known() ? moved : device; }
 };
-struct kimi_place_table {
+struct ssd_place_table {
     double cpu_one_us = 0;                     // CPU, an expert of a one-token layer
     double cpu_fixed_us = 0, cpu_route_us = 0; // CPU, an expert of a longer pass: fixed + per route
     double cpu_early = 0;                      // one token: the share of an expert's CPU time before its down role
     double cpu_moved = 1;                      // the CPU's time in a layer with moved experts, relative (>= 1)
-    kimi_place_engine vector, batched;
+    ssd_place_engine vector, batched;
     int vector_tokens = 1;                     // passes of at most this many tokens run the vector engine
     double overhead_fixed_us = 0;             // batched: GPU work's fixed begin/finish cost, paid once per layer
     double token_us = 0;                       // batched: row-dependent work, full layer rows as a conservative bound
@@ -398,27 +393,28 @@ struct kimi_place_table {
     double link_busy_us = 0;                   // copies already queued on the link
     double drive_fixed_us = 0, drive_us_per_mb = 0; // a layer's reads: fixed + per MB (0: not known, no read time)
     bool in_place = false;                     // this pass's engine can read host memory in place (one token: does)
+    bool in_place_only = false;                // and it has no device memory to copy to: nothing to compare with
     bool one(int ntokens) const { return ntokens <= vector_tokens; }
-    const kimi_place_engine & engine(int ntokens) const { return one(ntokens) ? vector : batched; }
-    double cpu(int ntokens, double routes) const { return one(ntokens) ? cpu_one_us : cpu_fixed_us + cpu_route_us * routes; }
+    const ssd_place_engine & engine(int ntokens) const { return one(ntokens) ? vector : batched; }
+    double cpu(int ntokens, double routes) const { return one(ntokens) ? cpu_one_us * routes : cpu_fixed_us + cpu_route_us * routes; }
 };
 // One expert of the layer as its caller has it.
-struct kimi_place_item {
+struct ssd_place_item {
     int routes = 0;                // its tokens in the layer
     double mb = 0, mb_early = 0;   // its bytes, and of them its up and gate roles (MB)
     bool resident = false;         // in the tier: the residents' call computes it; never moves
     bool read = false;             // read from the drive in this layer (reads are issued in item order)
     bool locked = false;           // its host memory (where it is, or where its read lands) is page-locked
     bool movable = false;          // the caller can hand it to the GPU (a payload that stays until the layer ends)
-    bool needs_slot = false;       // a move takes one of the tier's free device slots (kimi_place_limits::slots)
+    bool needs_slot = false;       // a move takes one of the tier's free device slots (ssd_place_limits::slots)
     double pending_mb = 0;         // not read here, still landing from an earlier read (a prefetch): its bytes yet to
                                    // come, ahead of the layer's reads on the drive's line (0: in host memory)
 };
-struct kimi_place_limits {
+struct ssd_place_limits {
     size_t slots = SIZE_MAX;       // free device slots the moves that need one can take
     size_t reads = SIZE_MAX;       // moved experts that are read in the layer
 };
-struct kimi_place_result {
+struct ssd_place_result {
     std::vector<uint8_t> gpu;      // per item: moved to the GPU
     std::vector<size_t> moved;     // the moved items in their order (the GPU's order)
     std::vector<double> start;     // per item: its predicted start on its lane (the reads' issue order follows it)
@@ -431,21 +427,21 @@ struct kimi_place_result {
 };
 
 // Places a layer of `ntokens` tokens: its items in their read order, `ring` the reads the ring holds.
-inline kimi_place_result kimi_place_layer(const kimi_place_table & t, int ntokens, size_t ring,
-        const kimi_place_item * items, size_t n, const kimi_place_limits & limits = kimi_place_limits()) {
-    kimi_place_result out;
+inline ssd_place_result ssd_place_layer(const ssd_place_table & t, int ntokens, size_t ring,
+        const ssd_place_item * items, size_t n, const ssd_place_limits & limits = ssd_place_limits()) {
+    ssd_place_result out;
     out.gpu.assign(n, 0);
     out.start.assign(n, 0.0);
     const bool one = t.one(ntokens);
-    const kimi_place_engine & engine = t.engine(ntokens);
+    const ssd_place_engine & engine = t.engine(ntokens);
     // a copy's rate by its source: page-locked at the measured rate (0: none measured, no price), else pageable
-    auto copy_rate = [&](const kimi_place_item & x) {
+    auto copy_rate = [&](const ssd_place_item & x) {
         return x.locked && t.locked_us_per_mb > 0.0 ? t.locked_us_per_mb : x.locked ? 0.0 : t.pageable_us_per_mb;
     };
     // in place: one token wherever the GPU can (decode's rule); a batched pass where its moved line at the layer's mean
     // routes off the tier is no longer than the device line plus the mean copy
     bool in_place = t.in_place;
-    if (in_place && !one) {
+    if (in_place && !one && !t.in_place_only) {
         double routes = 0.0, copy = 0.0, count = 0.0;
         for (size_t i = 0; i < n; ++i) {
             const auto & x = items[i];
@@ -460,12 +456,12 @@ inline kimi_place_result kimi_place_layer(const kimi_place_table & t, int ntoken
     out.in_place = in_place;
     // a moved expert's line: in place (or the vector engine's host jobs) the moved line, else the device line after
     // its copy
-    const kimi_place_line & moved_line = one || in_place ? engine.of_moved() : engine.device;
+    const ssd_place_line & moved_line = one || in_place ? engine.of_moved() : engine.device;
     const double r = t.drive_us_per_mb;
     const double d0 = r > 0.0 ? t.drive_fixed_us : 0.0;
     // landings: the earlier reads still landing first (whole: their rest is read at once), then the layer's reads in
     // item order (one token: role-major)
-    auto pending = [&](const kimi_place_item & x) { return !x.resident && !x.read && x.pending_mb > 0.0; };
+    auto pending = [&](const ssd_place_item & x) { return !x.resident && !x.read && x.pending_mb > 0.0; };
     std::vector<double> early_ready(n, 0.0), ready(n, 0.0);
     double read_mb = 0.0, pending_mb = 0.0, first_mb = 0.0, reads_end = 0.0;
     size_t reads = 0;
@@ -494,8 +490,8 @@ inline kimi_place_result kimi_place_layer(const kimi_place_table & t, int ntoken
         reads_end = d0 + mb * r;
     }
     // a move's terms: its computation on the GPU lane, its copy on the link (the pipeline's first stage)
-    auto compute = [&](const kimi_place_item & x) { return moved_line.expert(x.routes); };
-    auto copied = [&](const kimi_place_item & x) { return in_place ? 0.0 : x.mb * copy_rate(x); };
+    auto compute = [&](const ssd_place_item & x) { return moved_line.expert(x.routes); };
+    auto copied = [&](const ssd_place_item & x) { return in_place ? 0.0 : x.mb * copy_rate(x); };
     // the candidates: movable, priced (a page-locked copy at a measured rate; a pageable one in a longer pass at a
     // known rate; none in place), by routes (the most CPU time first), then by landing (host memory first), then in
     // order; a move that needs a device slot only while one is free, a read only while the limit allows
@@ -531,11 +527,11 @@ inline kimi_place_result kimi_place_layer(const kimi_place_table & t, int ntoken
     if (reads <= ring) {
         // every read in flight at once: the list schedule over the landings
         out.ring = true;
-        std::vector<kimi_place_expert> e(n);
+        std::vector<ssd_place_expert> e(n);
         for (size_t i = 0; i < n; ++i) {
             const auto & x = items[i];
             auto & y = e[i];
-            if (x.routes <= 0) { continue; }   // no work in this layer (decode's cache-only requests)
+            if (x.routes <= 0) { continue; }   // no work in this layer
             if (x.resident) { y.resident = true; y.gpu = engine.device.expert(x.routes); continue; }
             y.cpu = t.cpu(ntokens, x.routes);
             y.early = one ? t.cpu_early * y.cpu : 0.0;
@@ -543,7 +539,7 @@ inline kimi_place_result kimi_place_layer(const kimi_place_table & t, int ntoken
             y.gpu = compute(x);
             y.link = copied(x);
         }
-        kimi_place_lanes lanes = {};
+        ssd_place_lanes lanes = {};
         lanes.resident_call = engine.device.call_us;
         lanes.host_call = moved_line.call_us;
         lanes.gpu_overhead = overhead;
@@ -554,16 +550,16 @@ inline kimi_place_result kimi_place_layer(const kimi_place_table & t, int ntoken
         lanes.cpu_moved = one ? std::max(1.0, t.cpu_moved) : 1.0;
         std::vector<uint8_t> none(n, 0);
         double cpu_end = 0.0, gpu_end = 0.0;
-        out.time_none = kimi_place_ring_time(lanes, e.data(), n, none.data());
-        k = kimi_place_ring_best_prefix(lanes, e.data(), n, order.data(), order.size(), &out.time);
+        out.time_none = ssd_place_ring_time(lanes, e.data(), n, none.data());
+        k = ssd_place_ring_best_prefix(lanes, e.data(), n, order.data(), order.size(), &out.time);
         for (size_t j = 0; j < k; ++j) { out.gpu[order[j]] = 1; }
-        kimi_place_ring_time(lanes, e.data(), n, out.gpu.data(), &cpu_end, &gpu_end);
+        ssd_place_ring_time(lanes, e.data(), n, out.gpu.data(), &cpu_end, &gpu_end);
         out.cpu = cpu_end; out.gpu_lane = gpu_end; out.drive = reads_end;
         for (size_t j = 0; j < k; ++j) { out.link += e[order[j]].link; }
         out.overhead = k || residents ? overhead : 0.0;
     } else {
         // the reads stream through the ring: the coupled form, a move's copy on the link before its computation
-        kimi_prefill_layer l = {};
+        ssd_prefill_layer l = {};
         for (size_t i = 0; i < n; ++i) {
             const auto & x = items[i];
             if (x.routes <= 0) { continue; }
@@ -574,16 +570,16 @@ inline kimi_place_result kimi_place_layer(const kimi_place_table & t, int ntoken
         if (r > 0.0 && read_mb > 0.0) { l.drive = d0 + (read_mb + pending_mb) * r; l.fill = first_mb * r; }
         l.ring = double(std::max<size_t>(1, ring));
         l.gpu_overhead = overhead + (one ? moved_line.call_us : 0.0);
-        std::vector<kimi_prefill_move> moves;
+        std::vector<ssd_prefill_move> moves;
         for (size_t i : order) {
             const auto & x = items[i];
             const double d = copied(x);
             moves.push_back({ t.cpu(ntokens, x.routes), compute(x), d + x.routes * route_us, d });
         }
-        out.time_none = kimi_prefill_time(l, l.cpu, l.gpu, l.link, l.gpu_work);
-        k = kimi_prefill_best_prefix(l, moves.data(), moves.size(), &out.time);
+        out.time_none = ssd_prefill_time(l, l.cpu, l.gpu, l.link, l.gpu_work);
+        k = ssd_prefill_best_prefix(l, moves.data(), moves.size(), &out.time);
         std::vector<double> cpu, gpu, link;
-        kimi_prefill_prefix_lanes(l, moves.data(), moves.size(), cpu, gpu, link);
+        ssd_prefill_prefix_lanes(l, moves.data(), moves.size(), cpu, gpu, link);
         for (size_t j = 0; j < k; ++j) { out.gpu[order[j]] = 1; }
         out.cpu = cpu[k]; out.gpu_lane = gpu[k]; out.link = link[k];
         double sum = l.gpu;
@@ -593,13 +589,6 @@ inline kimi_place_result kimi_place_layer(const kimi_place_table & t, int ntoken
         out.overhead = k || l.gpu_work ? l.gpu_overhead : 0.0;
     }
     out.moved.assign(order.begin(), order.begin() + k);
-    // the streamed form's GPU pipeline runs the chosen moves in Johnson's order where that ends sooner (the list
-    // schedule's GPU lane already takes moves as their bytes land)
-    if (!out.ring && out.moved.size() > 1) {
-        std::vector<double> d(n, 0.0), c(n, 0.0);
-        for (size_t i : out.moved) { d[i] = copied(items[i]); c[i] = compute(items[i]); }
-        kimi_place_johnson(out.moved, d.data(), c.data());
-    }
     // each lane's predicted start of its experts: the GPU's moves in their order, a copy on the link before its
     // computation (the pipeline), the CPU's experts in item order
     double link = t.link_busy_us, gpu = 0.0, cpu = 0.0;

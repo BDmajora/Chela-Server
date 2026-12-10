@@ -10,7 +10,11 @@ from typing import Optional
 
 
 def run_captured(
-    argv: Sequence[str], *, timeout: float, env: Optional[Mapping[str, str]] = None
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    env: Optional[Mapping[str, str]] = None,
+    input_text: Optional[str] = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ARGV in ENV (default: this process's) and capture its output for parsing.
 
@@ -28,4 +32,5 @@ def run_captured(
         env={**(os.environ if env is None else env), "LC_ALL": "C"},
         timeout=timeout,
         check=False,
+        input=input_text,
     )

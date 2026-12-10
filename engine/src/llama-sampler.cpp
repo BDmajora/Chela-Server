@@ -993,6 +993,7 @@ static void llama_sampler_greedy_backend_apply(
     ggml_set_name(curl, "greedy_argmax");
 
     data->sampled = curl;
+    data->logits  = nullptr;
 }
 
 static struct llama_sampler_i llama_sampler_greedy_i = {

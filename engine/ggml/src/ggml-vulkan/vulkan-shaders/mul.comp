@@ -3,9 +3,52 @@
 #include "types.glsl"
 #include "generic_binary_head.glsl"
 
+layout(constant_id = 1) const uint unary_op = 0;
+layout(constant_id = 2) const bool unary_rhs = false;
+
 const uint num_threads = 256;
 
 layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE apply_unary(FLOAT_TYPE x) {
+    if (unary_op == 1) { // SILU
+        return x / (FLOAT_TYPE(1.0f) + exp(-x));
+    } else if (unary_op == 2) { // SIGMOID
+        return FLOAT_TYPE(1.0f) / (FLOAT_TYPE(1.0f) + exp(-x));
+    } else if (unary_op == 3) { // RELU
+        return max(x, FLOAT_TYPE(0.0f));
+    } else if (unary_op == 4) { // SOFTPLUS
+        return (x > FLOAT_TYPE(20.0f)) ? x : log(FLOAT_TYPE(1.0f) + exp(x));
+    } else if (unary_op == 5) { // GELU
+        const float GELU_COEF_A    = 0.044715f;
+        const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+        const float val = SQRT_2_OVER_PI * x * (1.0f + GELU_COEF_A * x * x);
+        return FLOAT_TYPE(0.5f * x * (2.0f - 2.0f / (exp(2.0f * val) + 1.0f)));
+    } else if (unary_op == 6) { // GELU_ERF
+        const float p_erf  = 0.3275911f;
+        const float a1_erf = 0.254829592f;
+        const float a2_erf = -0.284496736f;
+        const float a3_erf = 1.421413741f;
+        const float a4_erf = -1.453152027f;
+        const float a5_erf = 1.061405429f;
+        const float SQRT_2_INV = 0.70710678118654752440084436210484f;
+        const float a_div_sqr2 = x * SQRT_2_INV;
+        const float sign_x = sign(a_div_sqr2);
+        const float ax = abs(a_div_sqr2);
+        const float t = 1.0f / (1.0f + p_erf * ax);
+        const float y = 1.0f - (((((a5_erf * t + a4_erf) * t) + a3_erf) * t + a2_erf) * t + a1_erf) * t * exp(-ax * ax);
+        return FLOAT_TYPE(0.5f * x * (1.0f + sign_x * y));
+    } else if (unary_op == 7) { // GELU_QUICK
+        return FLOAT_TYPE(x * (1.0f / (1.0f + exp(-1.702f * x))));
+    } else if (unary_op == 8) { // TANH
+        return FLOAT_TYPE(1.0f - 2.0f / (exp(2.0f * x) + 1.0f));
+    } else if (unary_op == 9) { // EXP
+        return exp(x);
+    } else if (unary_op == 10) { // NEG
+        return -x;
+    }
+    return x;
+}
 
 void main() {
     uint idx = get_idx();
@@ -20,7 +63,16 @@ void main() {
         uint i00, i01, i02, i03;
         get_indices(idx, i00, i01, i02, i03);
 
-        data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] = D_TYPE(FLOAT_TYPE(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]) * FLOAT_TYPE(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]));
+        FLOAT_TYPE a = FLOAT_TYPE(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]);
+        FLOAT_TYPE b = FLOAT_TYPE(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]);
+        if (unary_op != 0) {
+            if (unary_rhs) {
+                b = apply_unary(b);
+            } else {
+                a = apply_unary(a);
+            }
+        }
+        data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] = D_TYPE(a * b);
 
         idx += num_threads;
     }

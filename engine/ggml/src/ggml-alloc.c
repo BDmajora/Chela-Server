@@ -475,12 +475,19 @@ static void ggml_vbuffer_reset(struct vbuffer * buf) {
 
 // graph allocator
 
+#define GGML_GALLOCR_WAVE_DEFER_MAX_TENSOR_BYTES (4ULL << 20)
+#define GGML_GALLOCR_WAVE_DEFER_MAX_TOTAL_BYTES  (8ULL << 20)
+
 struct hash_node {
     int n_children;
     int n_views;
     int buffer_id;
     struct buffer_address addr;
     bool allocated;
+    int min_free_node;  // defer freeing until after graph node index min_free_node
+    bool deferred_free; // refcount reached 0 while min_free_node > current node
+    bool wave_deferred; // refcount reached 0 in current wave; freed on next wave boundary
+    int write_wave;     // wave id in which this tensor's buffer was last written (0 = none)
 };
 
 struct tensor_alloc {
@@ -501,6 +508,7 @@ struct node_alloc {
 struct ggml_gallocr {
     size_t host_prefault_page_size;
     bool auto_reserve;
+    uint64_t buffer_epoch;
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
@@ -543,6 +551,11 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
 
         if (galloc->buf_tallocs[i] == NULL) {
             size_t alignment = ggml_backend_buft_get_alignment(bufts[i]);
+            if (!ggml_backend_buft_is_host(bufts[i]) && ggml_backend_buft_is_host_accessible(bufts[i]) && alignment < 128) {
+                // Separate tensors in unified-memory device compute buffers by at least one cache line
+                // so concurrent CPU/GPU split overlap cannot false-share adjacent tensors.
+                alignment = 128;
+            }
             size_t max_size = ggml_backend_buft_get_max_size(bufts[i]);
             galloc->buf_tallocs[i] = ggml_dyn_tallocr_new(alignment, max_size);
         }
@@ -648,7 +661,7 @@ static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_ten
     }
 }
 
-static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id) {
+static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id, int cur_node_idx) {
     GGML_ASSERT(buffer_id >= 0);
     struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
 
@@ -682,6 +695,12 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                 }
 
                 struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+                if ((!ggml_backend_buft_is_host(galloc->bufts[p_hn->buffer_id]) ||
+                     !ggml_backend_buft_is_host(galloc->bufts[buffer_id])) &&
+                    galloc->buf_tallocs[p_hn->buffer_id] != galloc->buf_tallocs[buffer_id]) {
+                    AT_PRINTF("not reusing parent %s for %s as buffer types are different\n", parent->name, node->name);
+                    continue;
+                }
                 if (p_hn->n_children == 1 && p_hn->n_views == 0) {
                     if (ggml_impl_is_view(parent)) {
                         struct ggml_tensor * view_src = parent->view_src;
@@ -697,10 +716,30 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                             return;
                         }
                     } else {
+                        if (p_hn->min_free_node > 0) {
+                            if (cur_node_idx < 0 || cur_node_idx == p_hn->min_free_node) {
+                                // Do not let the final node of a pinned subgraph overwrite a pinned input in place.
+                                continue;
+                            }
+                            if (cur_node_idx < p_hn->min_free_node) {
+                                // Keep the entire pinned allocation intact when an intermediate op reuses it in place.
+                                size_t parent_size = ggml_backend_buft_get_alloc_size(galloc->bufts[p_hn->buffer_id], parent);
+                                size_t node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[buffer_id], node);
+                                if (parent_size != node_size) {
+                                    continue;
+                                }
+                            }
+                        }
                         AT_PRINTF("reusing parent %s for %s\n", parent->name, node->name);
                         hn->buffer_id = p_hn->buffer_id;
                         hn->addr = p_hn->addr;
                         p_hn->allocated = false; // avoid freeing the parent
+                        if (p_hn->min_free_node > cur_node_idx) {
+                            if (hn->min_free_node < p_hn->min_free_node) {
+                                hn->min_free_node = p_hn->min_free_node;
+                            }
+                            p_hn->min_free_node = 0;
+                        }
                         ggml_gallocr_free_extra_space(galloc, node, parent);
                         return;
                     }
@@ -739,6 +778,577 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
     hn->allocated = false;
 }
 
+struct deferred_free_list {
+    struct ggml_tensor ** items;
+    int n_items;
+    int capacity;
+    struct ggml_tensor * inline_buf[16];
+};
+
+static void ggml_gallocr_deferred_init(struct deferred_free_list * list) {
+    list->items = list->inline_buf;
+    list->n_items = 0;
+    list->capacity = (int) (sizeof(list->inline_buf) / sizeof(list->inline_buf[0]));
+}
+
+static void ggml_gallocr_deferred_free(struct deferred_free_list * list) {
+    if (list->items != list->inline_buf) {
+        free(list->items);
+    }
+    list->items = list->inline_buf;
+    list->n_items = 0;
+    list->capacity = (int) (sizeof(list->inline_buf) / sizeof(list->inline_buf[0]));
+}
+
+static void ggml_gallocr_deferred_push(struct deferred_free_list * list, struct ggml_tensor * tensor) {
+    if (list->n_items >= list->capacity) {
+        int new_cap = list->capacity * 2;
+        struct ggml_tensor ** next = (struct ggml_tensor **) malloc(sizeof(struct ggml_tensor *) * (size_t) new_cap);
+        GGML_ASSERT(next != NULL);
+        memcpy(next, list->items, sizeof(struct ggml_tensor *) * (size_t) list->n_items);
+        if (list->items != list->inline_buf) {
+            free(list->items);
+        }
+        list->items = next;
+        list->capacity = new_cap;
+    }
+    list->items[list->n_items++] = tensor;
+}
+
+static void ggml_gallocr_flush_wave_deferred(
+        ggml_gallocr_t galloc,
+        struct deferred_free_list * wave_deferred,
+        size_t * wave_deferred_bytes) {
+    for (int d = 0; d < wave_deferred->n_items; d++) {
+        struct ggml_tensor * dt = wave_deferred->items[d];
+        struct hash_node * d_hn = ggml_gallocr_hash_get(galloc, dt);
+        d_hn->wave_deferred = false;
+        if (d_hn->allocated && d_hn->n_children == 0 && d_hn->n_views == 0) {
+            ggml_gallocr_free_node(galloc, dt);
+        }
+    }
+    wave_deferred->n_items = 0;
+    *wave_deferred_bytes = 0;
+}
+
+static void ggml_gallocr_maybe_wave_free_node(
+        ggml_gallocr_t galloc,
+        struct ggml_tensor * node,
+        struct deferred_free_list * wave_deferred,
+        size_t * wave_deferred_bytes) {
+    if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        AT_PRINTF("not freeing output %s\n", node->name);
+        return;
+    }
+
+    struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
+    if (!hn->allocated) {
+        return;
+    }
+
+    // Only defer frees on device (non-host) buffers where GPU backends execute
+    // independent sibling ops concurrently within a wave (e.g. Metal concurrent
+    // encoders). Host/CPU buffers execute nodes strictly sequentially.
+    if (wave_deferred != NULL && !ggml_backend_buft_is_host(galloc->bufts[hn->buffer_id])) {
+        const size_t tensor_bytes = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
+        if (tensor_bytes <= GGML_GALLOCR_WAVE_DEFER_MAX_TENSOR_BYTES &&
+            *wave_deferred_bytes + tensor_bytes <= GGML_GALLOCR_WAVE_DEFER_MAX_TOTAL_BYTES) {
+            if (!hn->wave_deferred) {
+                hn->wave_deferred = true;
+                ggml_gallocr_deferred_push(wave_deferred, node);
+                *wave_deferred_bytes += tensor_bytes;
+            }
+            return;
+        }
+    }
+
+    ggml_gallocr_free_node(galloc, node);
+}
+
+static void ggml_gallocr_maybe_free_node(
+        ggml_gallocr_t galloc,
+        struct ggml_tensor * node,
+        int cur_node_idx,
+        struct deferred_free_list * deferred,
+        struct deferred_free_list * wave_deferred,
+        size_t * wave_deferred_bytes) {
+    if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        AT_PRINTF("not freeing output %s\n", node->name);
+        return;
+    }
+
+    struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
+    if (!hn->allocated) {
+        return;
+    }
+
+    if (hn->min_free_node > cur_node_idx) {
+        if (!hn->deferred_free) {
+            hn->deferred_free = true;
+            ggml_gallocr_deferred_push(deferred, node);
+        }
+        return;
+    }
+
+    ggml_gallocr_maybe_wave_free_node(galloc, node, wave_deferred, wave_deferred_bytes);
+}
+
+static void ggml_gallocr_pin_tensor_until(ggml_gallocr_t galloc, struct ggml_tensor * tensor, int end_idx) {
+    if (tensor == NULL || end_idx <= 0) {
+        return;
+    }
+    while (tensor->view_src != NULL) {
+        tensor = tensor->view_src;
+    }
+    if (tensor->data != NULL || tensor->buffer != NULL) {
+        return;
+    }
+    struct hash_node * hn = ggml_gallocr_hash_get(galloc, tensor);
+    if (hn->min_free_node < end_idx) {
+        hn->min_free_node = end_idx;
+    }
+}
+
+// Match a fusable multi-row TOPK_MOE router subgraph starting at graph->nodes[start].
+// GPU backends (CUDA, Metal, Vulkan) fuse this subgraph into one multi-row kernel that
+// reads logits (and optional bias) across concurrent rows while writing ids and weights.
+// Pinning the subgraph inputs (and ids) until end_idx stops gallocr from freeing logits/bias
+// mid-subgraph and reusing that range for ids or weights, eliminating offset-sensitive
+// fusion-guard fallbacks across backends.
+static bool ggml_gallocr_match_topk_moe(
+        const struct ggml_cgraph * graph,
+        int start,
+        struct ggml_tensor ** out_logits,
+        struct ggml_tensor ** out_bias,
+        struct ggml_tensor ** out_ids,
+        int * out_end_idx) {
+    const int n_nodes = graph->n_nodes;
+    struct ggml_tensor * const * nodes = graph->nodes;
+    struct ggml_tensor * first = nodes[start];
+
+    bool delayed = false;
+    int cur = start;
+    struct ggml_tensor * logits = NULL;
+    struct ggml_tensor * probs = NULL;
+    struct ggml_tensor * probs_3d = NULL;
+    struct ggml_tensor * bias = NULL;
+    struct ggml_tensor * sel_probs = NULL;
+
+    if (first->op == GGML_OP_SOFT_MAX) {
+        if (first->src[1] != NULL || first->src[2] != NULL) {
+            return false;
+        }
+        logits = first->src[0];
+        probs = first;
+        cur = start + 1;
+    } else if (first->op == GGML_OP_UNARY) {
+        const enum ggml_unary_op uop = ggml_get_unary_op(first);
+        if (uop == GGML_UNARY_OP_SIGMOID) {
+            logits = first->src[0];
+            probs = first;
+            cur = start + 1;
+        } else if (uop == GGML_UNARY_OP_SOFTPLUS) {
+            if (start + 1 >= n_nodes ||
+                nodes[start + 1]->op != GGML_OP_SQRT ||
+                nodes[start + 1]->src[0] != first) {
+                return false;
+            }
+            logits = first->src[0];
+            probs = nodes[start + 1];
+            cur = start + 2;
+        } else {
+            return false;
+        }
+    } else if (first->op == GGML_OP_ARGSORT) {
+        delayed = true;
+        logits = first->src[0];
+        probs = logits;
+        sel_probs = logits;
+        cur = start;
+    } else if (first->op == GGML_OP_ADD) {
+        if (start + 1 >= n_nodes || nodes[start + 1]->op != GGML_OP_ARGSORT) {
+            return false;
+        }
+        delayed = true;
+        if (first->src[0] != NULL && ggml_nrows(first->src[0]) > 1) {
+            logits = first->src[0];
+            bias = first->src[1];
+        } else {
+            logits = first->src[1];
+            bias = first->src[0];
+        }
+        probs = logits;
+        sel_probs = first;
+        cur = start + 1;
+    } else {
+        return false;
+    }
+
+    // Single-row TOPK_MOE loads the entire row before writing outputs, so only multi-row
+    // subgraphs have cross-row aliasing hazards.
+    if (logits == NULL || ggml_nrows(logits) <= 1) {
+        return false;
+    }
+
+    if (!delayed) {
+        if (cur >= n_nodes || nodes[cur]->op != GGML_OP_RESHAPE || nodes[cur]->src[0] != probs) {
+            return false;
+        }
+        probs_3d = nodes[cur++];
+
+        sel_probs = probs;
+        if (cur < n_nodes && nodes[cur]->op == GGML_OP_ADD &&
+            (nodes[cur]->src[0] == probs || nodes[cur]->src[1] == probs)) {
+            bias = (nodes[cur]->src[0] == probs) ? nodes[cur]->src[1] : nodes[cur]->src[0];
+            sel_probs = nodes[cur++];
+        }
+    }
+
+    // ARGSORT(DESC) -> VIEW(ids) -> GET_ROWS
+    if (cur + 2 >= n_nodes) {
+        return false;
+    }
+
+    struct ggml_tensor * argsort = nodes[cur];
+    if (argsort->op != GGML_OP_ARGSORT || argsort->src[0] != sel_probs ||
+        ggml_get_op_params_i32(argsort, 0) != GGML_SORT_ORDER_DESC) {
+        return false;
+    }
+    cur++;
+
+    struct ggml_tensor * ids = nodes[cur];
+    if (ids->op != GGML_OP_VIEW || ids->src[0] != argsort) {
+        return false;
+    }
+    cur++;
+
+    struct ggml_tensor * get_rows = nodes[cur];
+    if (get_rows->op != GGML_OP_GET_ROWS || get_rows->src[1] != ids) {
+        return false;
+    }
+    if (probs_3d != NULL) {
+        if (get_rows->src[0] != probs_3d) {
+            return false;
+        }
+    } else {
+        const struct ggml_tensor * gr_src0 = get_rows->src[0];
+        if (gr_src0 == NULL || gr_src0->op != GGML_OP_RESHAPE) {
+            return false;
+        }
+        if (gr_src0->src[0] != logits) {
+            // Backend graph_optimize may move a delayed-softmax bias ADD earlier than ARGSORT.
+            if (bias == NULL && logits->op == GGML_OP_ADD &&
+                (logits->src[0] == gr_src0->src[0] || logits->src[1] == gr_src0->src[0])) {
+                bias = (logits->src[0] == gr_src0->src[0]) ? logits->src[1] : logits->src[0];
+                logits = gr_src0->src[0];
+            } else {
+                return false;
+            }
+        }
+    }
+
+    struct ggml_tensor * weights = get_rows;
+    cur++;
+
+    // Delayed softmax: RESHAPE(2D) -> SOFT_MAX -> RESHAPE(3D)
+    if (delayed) {
+        if (cur + 2 >= n_nodes) {
+            return false;
+        }
+        struct ggml_tensor * r1 = nodes[cur + 0];
+        struct ggml_tensor * sm = nodes[cur + 1];
+        struct ggml_tensor * r2 = nodes[cur + 2];
+        if (r1->op != GGML_OP_RESHAPE || r1->src[0] != weights ||
+            sm->op != GGML_OP_SOFT_MAX || sm->src[0] != r1 ||
+            sm->src[1] != NULL || sm->src[2] != NULL ||
+            r2->op != GGML_OP_RESHAPE || r2->src[0] != sm) {
+            return false;
+        }
+        weights = r2;
+        cur += 3;
+    }
+
+    // Optional normalization: RESHAPE(2D) -> SUM_ROWS -> (CLAMP | SCALE) -> DIV -> RESHAPE(3D)
+    if (cur + 4 < n_nodes && nodes[cur]->op == GGML_OP_RESHAPE && nodes[cur]->src[0] == weights) {
+        struct ggml_tensor * n0 = nodes[cur + 0];
+        struct ggml_tensor * n1 = nodes[cur + 1];
+        struct ggml_tensor * n2 = nodes[cur + 2];
+        struct ggml_tensor * n3 = nodes[cur + 3];
+        struct ggml_tensor * n4 = nodes[cur + 4];
+        if (n1->op == GGML_OP_SUM_ROWS && n1->src[0] == n0 &&
+            (n2->op == GGML_OP_CLAMP || n2->op == GGML_OP_SCALE) && n2->src[0] == n1 &&
+            n3->op == GGML_OP_DIV && n3->src[0] == n0 && n3->src[1] == n2 &&
+            n4->op == GGML_OP_RESHAPE && n4->src[0] == n3) {
+            weights = n4;
+            cur += 5;
+        }
+    }
+
+    // Optional final SCALE
+    if (cur < n_nodes && nodes[cur]->op == GGML_OP_SCALE && nodes[cur]->src[0] == weights) {
+        weights = nodes[cur];
+        cur++;
+    }
+
+    *out_logits = logits;
+    *out_bias = bias;
+    *out_ids = ids;
+    *out_end_idx = cur - 1;
+    return true;
+}
+
+static bool ggml_gallocr_match_mul_mat_id_glu(
+        const struct ggml_cgraph * graph,
+        int start,
+        struct ggml_tensor ** out_w0,
+        struct ggml_tensor ** out_w1,
+        struct ggml_tensor ** out_x,
+        struct ggml_tensor ** out_ids,
+        int * out_end_idx) {
+    const int n_nodes = graph->n_nodes;
+    struct ggml_tensor * const * nodes = graph->nodes;
+    struct ggml_tensor * first = nodes[start];
+    if (first->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+
+    struct ggml_tensor * ids = first->src[2];
+    if (ids == NULL || ids->ne[1] < 1 || ids->ne[1] >= 32) {
+        return false;
+    }
+
+    // Pattern A1: { MUL_MAT_ID, MUL_MAT_ID, GLU } in either (gate, up) or (up, gate) order.
+    if (start + 2 < n_nodes &&
+        nodes[start + 1]->op == GGML_OP_MUL_MAT_ID &&
+        nodes[start + 2]->op == GGML_OP_GLU) {
+        struct ggml_tensor * m1 = nodes[start + 1];
+        struct ggml_tensor * glu = nodes[start + 2];
+        if (first->src[1] == m1->src[1] &&
+            first->src[2] == m1->src[2] &&
+            ((glu->src[0] == first && glu->src[1] == m1) ||
+             (glu->src[0] == m1    && glu->src[1] == first))) {
+            *out_w0 = first->src[0];
+            *out_w1 = m1->src[0];
+            *out_x = first->src[1];
+            *out_ids = ids;
+            *out_end_idx = start + 2;
+            return true;
+        }
+    }
+
+    // Pattern A2: merged gate_up { MUL_MAT_ID, VIEW, VIEW, GLU }.
+    if (start + 3 < n_nodes &&
+        nodes[start + 1]->op == GGML_OP_VIEW &&
+        nodes[start + 2]->op == GGML_OP_VIEW &&
+        nodes[start + 3]->op == GGML_OP_GLU) {
+        struct ggml_tensor * v0 = nodes[start + 1];
+        struct ggml_tensor * v1 = nodes[start + 2];
+        struct ggml_tensor * glu = nodes[start + 3];
+        if (v0->src[0] == first && v1->src[0] == first &&
+            ((glu->src[0] == v0 && glu->src[1] == v1) ||
+             (glu->src[0] == v1 && glu->src[1] == v0))) {
+            *out_w0 = first->src[0];
+            *out_w1 = NULL;
+            *out_x = first->src[1];
+            *out_ids = ids;
+            *out_end_idx = start + 3;
+            return true;
+        }
+    }
+
+    // Pattern A2': merged gate_up directly into single-input GLU { MUL_MAT_ID, GLU }.
+    if (start + 1 < n_nodes && nodes[start + 1]->op == GGML_OP_GLU) {
+        struct ggml_tensor * glu = nodes[start + 1];
+        if (glu->src[0] == first && glu->src[1] == NULL) {
+            *out_w0 = first->src[0];
+            *out_w1 = NULL;
+            *out_x = first->src[1];
+            *out_ids = ids;
+            *out_end_idx = start + 1;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool ggml_gallocr_is_reduce_view(
+        const struct ggml_tensor * v,
+        const struct ggml_tensor * weighted,
+        const struct ggml_tensor * down,
+        int j) {
+    return v != NULL &&
+        v->op == GGML_OP_VIEW &&
+        v->src[0] == weighted &&
+        v->view_src == weighted &&
+        v->ne[0] == down->ne[0] &&
+        v->ne[1] == down->ne[2] &&
+        v->view_offs == (size_t) j * weighted->nb[1];
+}
+
+static bool ggml_gallocr_is_reduce_add(
+        const struct ggml_tensor * add,
+        const struct ggml_tensor * a,
+        const struct ggml_tensor * b) {
+    return add != NULL &&
+        add->op == GGML_OP_ADD &&
+        ((add->src[0] == a && add->src[1] == b) ||
+         (add->src[1] == a && add->src[0] == b));
+}
+
+static bool ggml_gallocr_match_mul_mat_id_reduce(
+        const struct ggml_cgraph * graph,
+        int start,
+        struct ggml_tensor ** out_w,
+        struct ggml_tensor ** out_act,
+        struct ggml_tensor ** out_ids,
+        struct ggml_tensor ** out_probs,
+        int * out_end_idx) {
+    const int n_nodes = graph->n_nodes;
+    struct ggml_tensor * const * nodes = graph->nodes;
+    struct ggml_tensor * down = nodes[start];
+    if (down->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+
+    struct ggml_tensor * ids = down->src[2];
+    if (ids == NULL || ids->ne[1] < 1 || ids->ne[1] >= 32) {
+        return false;
+    }
+
+    int cur = start + 1;
+    struct ggml_tensor * probs = NULL;
+    struct ggml_tensor * weighted = down;
+    if (cur < n_nodes && nodes[cur]->op == GGML_OP_MUL &&
+        (nodes[cur]->src[0] == down || nodes[cur]->src[1] == down)) {
+        struct ggml_tensor * cand = (nodes[cur]->src[0] == down) ? nodes[cur]->src[1] : nodes[cur]->src[0];
+        if (cand != NULL &&
+            cand->ne[0] == 1 &&
+            cand->ne[1] == down->ne[1] &&
+            cand->ne[2] == down->ne[2] &&
+            cand->ne[3] == 1) {
+            probs = cand;
+            weighted = nodes[cur];
+            cur++;
+        }
+    }
+
+    const int64_t k = down->ne[1];
+    bool matched_reduce = false;
+    int reduce_end = -1;
+
+    if (k >= 2 && k <= 64 && cur + (int) (2 * k - 1) <= n_nodes &&
+        ggml_gallocr_is_reduce_view(nodes[cur], weighted, down, 0) &&
+        ggml_gallocr_is_reduce_view(nodes[cur + 1], weighted, down, 1)) {
+        if (k == 2) {
+            if (ggml_gallocr_is_reduce_add(nodes[cur + 2], nodes[cur], nodes[cur + 1])) {
+                matched_reduce = true;
+                reduce_end = cur + 2;
+            }
+        } else if (nodes[cur + 2]->op == GGML_OP_VIEW) {
+            int n_views = 0;
+            while (cur + n_views < n_nodes &&
+                   nodes[cur + n_views]->op == GGML_OP_VIEW &&
+                   nodes[cur + n_views]->src[0] == weighted) {
+                n_views++;
+            }
+            if (n_views == (int) k) {
+                bool ok = true;
+                for (int j = 2; j < (int) k; j++) {
+                    if (!ggml_gallocr_is_reduce_view(nodes[cur + j], weighted, down, j)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                struct ggml_tensor * acc = nodes[cur];
+                for (int j = 1; ok && j < (int) k; j++) {
+                    struct ggml_tensor * add = nodes[cur + (int) k + j - 1];
+                    if (!ggml_gallocr_is_reduce_add(add, acc, nodes[cur + j])) {
+                        ok = false;
+                        break;
+                    }
+                    acc = add;
+                }
+                if (ok) {
+                    matched_reduce = true;
+                    reduce_end = cur + (int) (2 * k - 1) - 1;
+                }
+            }
+        } else if (nodes[cur + 2]->op == GGML_OP_ADD) {
+            if (ggml_gallocr_is_reduce_add(nodes[cur + 2], nodes[cur], nodes[cur + 1])) {
+                bool ok = true;
+                struct ggml_tensor * acc = nodes[cur + 2];
+                for (int j = 2; j < (int) k; j++) {
+                    struct ggml_tensor * vj = nodes[cur + 2 * j - 1];
+                    struct ggml_tensor * addj = nodes[cur + 2 * j];
+                    if (!ggml_gallocr_is_reduce_view(vj, weighted, down, j) ||
+                        !ggml_gallocr_is_reduce_add(addj, acc, vj)) {
+                        ok = false;
+                        break;
+                    }
+                    acc = addj;
+                }
+                if (ok) {
+                    matched_reduce = true;
+                    reduce_end = cur + (int) (2 * k - 1) - 1;
+                }
+            }
+        }
+    }
+
+    if (matched_reduce) {
+        *out_w = down->src[0];
+        *out_act = down->src[1];
+        *out_ids = ids;
+        *out_probs = probs;
+        *out_end_idx = reduce_end;
+        return true;
+    }
+
+    if (probs != NULL && ids->ne[1] >= 2) {
+        *out_w = down->src[0];
+        *out_act = down->src[1];
+        *out_ids = ids;
+        *out_probs = probs;
+        *out_end_idx = start + 1;
+        return true;
+    }
+
+    return false;
+}
+
+static bool ggml_gallocr_match_mul_mat_glu(
+        const struct ggml_cgraph * graph,
+        int start,
+        struct ggml_tensor ** out_w0,
+        struct ggml_tensor ** out_w1,
+        struct ggml_tensor ** out_x,
+        int * out_end_idx) {
+    if (start + 2 >= graph->n_nodes) {
+        return false;
+    }
+    struct ggml_tensor * m0  = graph->nodes[start + 0];
+    struct ggml_tensor * m1  = graph->nodes[start + 1];
+    struct ggml_tensor * glu = graph->nodes[start + 2];
+    if (m0->op != GGML_OP_MUL_MAT || m1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    if (m0->src[1] == NULL || m0->src[1] != m1->src[1] ||
+        m0->src[1]->ne[1] < 1 || m0->src[1]->ne[1] > 4 ||
+        m0->src[1]->ne[2] != 1 || m0->src[1]->ne[3] != 1) {
+        return false;
+    }
+    if ((glu->src[0] == m0 && glu->src[1] == m1) ||
+        (glu->src[0] == m1 && glu->src[1] == m0)) {
+        *out_w0 = m0->src[0];
+        *out_w1 = m1->src[0];
+        *out_x  = m0->src[1];
+        *out_end_idx = start + 2;
+        return true;
+    }
+    return false;
+}
+
 static int get_node_buffer_id(const int * node_buffer_ids, int i) {
     return node_buffer_ids ? node_buffer_ids[i] : 0;
 }
@@ -752,13 +1362,24 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
-        ggml_gallocr_allocate_node(galloc, leaf, get_node_buffer_id(leaf_buffer_ids, i));
+        ggml_gallocr_allocate_node(galloc, leaf, get_node_buffer_id(leaf_buffer_ids, i), -1);
     }
 
     // count number of children and views
     // allocate other graph inputs and leafs first to avoid overwriting them
+    bool enable_wave_defer = true;
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
+        int node_buf_id = get_node_buffer_id(node_buffer_ids, i);
+        if (enable_wave_defer &&
+            !ggml_op_is_empty(node->op) && !ggml_is_empty(node) &&
+            (node->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) == 0 &&
+            !ggml_backend_buft_is_host(galloc->bufts[node_buf_id]) &&
+            ggml_backend_buft_get_alloc_size(galloc->bufts[node_buf_id], node) > GGML_GALLOCR_WAVE_DEFER_MAX_TENSOR_BYTES) {
+            // Large-batch/prefill graphs saturate the GPU per op and must keep peak compute buffers minimal;
+            // disable wave-deferred free to prevent small deferred blocks from fragmenting large tensor reuse.
+            enable_wave_defer = false;
+        }
 
         // TODO: better way to add external dependencies
         // GGML_OP_NONE does not appear normally in the graph nodes, but is used by ggml-backend to add dependencies to
@@ -770,7 +1391,7 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
         }
 
         if (node->flags & GGML_TENSOR_FLAG_INPUT) {
-            ggml_gallocr_allocate_node(galloc, graph->nodes[i], get_node_buffer_id(node_buffer_ids, i));
+            ggml_gallocr_allocate_node(galloc, graph->nodes[i], get_node_buffer_id(node_buffer_ids, i), -1);
         }
 
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -783,15 +1404,85 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 
             // allocate explicit inputs
             if (src->flags & GGML_TENSOR_FLAG_INPUT) {
-                ggml_gallocr_allocate_node(galloc, src, get_node_buffer_id(node_buffer_ids, i));
+                ggml_gallocr_allocate_node(galloc, src, get_node_buffer_id(node_buffer_ids, i), -1);
             }
         }
     }
+
+    // Extend lifetimes of fusable MoE router (TOPK_MOE) and routed expert (MUL_MAT_ID+GLU,
+    // MUL_MAT_ID+reduce/MUL) subgraph inputs through the end of each fused subgraph so
+    // downstream output allocations cannot alias the subgraph's input buffers.
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * t0 = NULL;
+        struct ggml_tensor * t1 = NULL;
+        struct ggml_tensor * t2 = NULL;
+        struct ggml_tensor * t3 = NULL;
+        int end_idx = -1;
+        if (ggml_gallocr_match_topk_moe(graph, i, &t0, &t1, &t2, &end_idx)) {
+            ggml_gallocr_pin_tensor_until(galloc, t0, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t1, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t2, end_idx);
+            i = end_idx;
+        } else if (ggml_gallocr_match_mul_mat_id_glu(graph, i, &t0, &t1, &t2, &t3, &end_idx)) {
+            ggml_gallocr_pin_tensor_until(galloc, t0, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t1, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t2, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t3, end_idx);
+            i = end_idx;
+        } else if (ggml_gallocr_match_mul_mat_id_reduce(graph, i, &t0, &t1, &t2, &t3, &end_idx)) {
+            ggml_gallocr_pin_tensor_until(galloc, t0, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t1, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t2, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t3, end_idx);
+            i = end_idx;
+        } else if (ggml_gallocr_match_mul_mat_glu(graph, i, &t0, &t1, &t2, &end_idx)) {
+            ggml_gallocr_pin_tensor_until(galloc, t0, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t1, end_idx);
+            ggml_gallocr_pin_tensor_until(galloc, t2, end_idx);
+            i = end_idx;
+        }
+    }
+
+    struct deferred_free_list deferred;
+    ggml_gallocr_deferred_init(&deferred);
+
+    struct deferred_free_list wave_deferred;
+    ggml_gallocr_deferred_init(&wave_deferred);
+    size_t wave_deferred_bytes = 0;
+    int cur_wave = 1;
 
     // allocate tensors
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int buffer_id = get_node_buffer_id(node_buffer_ids, i);
+        const bool is_compute_node = !ggml_op_is_empty(node->op) && !ggml_is_empty(node);
+
+        // A real RAW dependency on any tensor written in the current wave marks a wave boundary:
+        // flush wave-deferred frees before allocating this node's output so memory is reused
+        // across waves while preventing WAR aliasing between concurrent sibling ops within a wave.
+        if (enable_wave_defer && is_compute_node) {
+            bool has_raw_dep = false;
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                struct ggml_tensor * parent = node->src[j];
+                if (parent == NULL) {
+                    continue;
+                }
+                struct ggml_tensor * base = parent;
+                while (base->view_src != NULL) {
+                    base = base->view_src;
+                }
+                if (ggml_gallocr_hash_get(galloc, base)->write_wave == cur_wave) {
+                    has_raw_dep = true;
+                    break;
+                }
+            }
+            if (has_raw_dep) {
+                if (wave_deferred.n_items > 0) {
+                    ggml_gallocr_flush_wave_deferred(galloc, &wave_deferred, &wave_deferred_bytes);
+                }
+                cur_wave++;
+            }
+        }
 
         // allocate parents (only leafs need to be allocated at this point)
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -799,11 +1490,26 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             if (parent == NULL) {
                 continue;
             }
-            ggml_gallocr_allocate_node(galloc, parent, buffer_id);
+            ggml_gallocr_allocate_node(galloc, parent, buffer_id, i);
         }
 
         // allocate node
-        ggml_gallocr_allocate_node(galloc, node, buffer_id);
+        ggml_gallocr_allocate_node(galloc, node, buffer_id, i);
+
+        if (enable_wave_defer && is_compute_node) {
+            struct ggml_tensor * dst_base = node;
+            while (dst_base->view_src != NULL) {
+                dst_base = dst_base->view_src;
+            }
+            ggml_gallocr_hash_get(galloc, dst_base)->write_wave = cur_wave;
+            if (node->op == GGML_OP_GATED_DELTA_NET && node->src[6] != NULL) {
+                struct ggml_tensor * state_base = node->src[6];
+                while (state_base->view_src != NULL) {
+                    state_base = state_base->view_src;
+                }
+                ggml_gallocr_hash_get(galloc, state_base)->write_wave = cur_wave;
+            }
+        }
 
         AT_PRINTF("exec: %s (%s) <= ", ggml_op_desc(node), node->name);
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -838,20 +1544,50 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
                     AT_PRINTF("view_src %s: %d children, %d views\n",
                         view_src->name, view_src_hn->n_children, view_src_hn->n_views);
                     if (view_src_hn->n_views == 0 && view_src_hn->n_children == 0 && view_src_hn->allocated) {
-                        ggml_gallocr_free_node(galloc, view_src);
+                        ggml_gallocr_maybe_free_node(galloc, view_src, i, &deferred,
+                            enable_wave_defer ? &wave_deferred : NULL, &wave_deferred_bytes);
                     }
                 }
                 else if (p_hn->allocated) {
-                    ggml_gallocr_free_node(galloc, parent);
+                    ggml_gallocr_maybe_free_node(galloc, parent, i, &deferred,
+                        enable_wave_defer ? &wave_deferred : NULL, &wave_deferred_bytes);
                 }
             }
             AT_PRINTF("\n");
         }
+
+        // Release any deferred frees whose pinned subgraph has now finished.
+        if (deferred.n_items > 0) {
+            int write_idx = 0;
+            for (int d = 0; d < deferred.n_items; d++) {
+                struct ggml_tensor * dt = deferred.items[d];
+                struct hash_node * d_hn = ggml_gallocr_hash_get(galloc, dt);
+                if (d_hn->min_free_node <= i) {
+                    d_hn->deferred_free = false;
+                    if (d_hn->allocated && d_hn->n_children == 0 && d_hn->n_views == 0) {
+                        ggml_gallocr_maybe_wave_free_node(galloc, dt,
+                            enable_wave_defer ? &wave_deferred : NULL, &wave_deferred_bytes);
+                    }
+                } else {
+                    deferred.items[write_idx++] = dt;
+                }
+            }
+            deferred.n_items = write_idx;
+        }
     }
+
+    if (wave_deferred.n_items > 0) {
+        ggml_gallocr_flush_wave_deferred(galloc, &wave_deferred, &wave_deferred_bytes);
+    }
+
+    GGML_ASSERT(deferred.n_items == 0);
+    GGML_ASSERT(wave_deferred.n_items == 0);
+    ggml_gallocr_deferred_free(&deferred);
+    ggml_gallocr_deferred_free(&wave_deferred);
 }
 
-static bool ggml_gallocr_reserve_n_impl(
-        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
+static void ggml_gallocr_plan_graph(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
     // add 25% margin to avoid hash collisions
     min_hash_size += min_hash_size / 4;
@@ -928,29 +1664,55 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
         }
     }
+}
 
+static bool ggml_gallocr_is_shared_buffer(ggml_gallocr_t galloc, int i) {
+    for (int j = 0; j < i; j++) {
+        if (galloc->buf_tallocs[j] == galloc->buf_tallocs[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ggml_gallocr_buffer_needs_realloc(ggml_gallocr_t galloc, int i, size_t * out_new_size) {
+    // even if there are no tensors allocated in this buffer, we still need to allocate it to initialize views
+    bool realloc = galloc->buffers[i] == NULL;
+    size_t new_size = 0;
+    for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+        size_t cur_chunk_size = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
+        size_t new_chunk_size = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+        new_size += new_chunk_size;
+        if (new_chunk_size > cur_chunk_size) {
+            realloc = true;
+        }
+    }
+    if (out_new_size) {
+        *out_new_size = new_size;
+    }
+    return realloc;
+}
+
+static bool ggml_gallocr_commit_buffers(ggml_gallocr_t galloc, bool no_alloc) {
     // reallocate buffers if needed
     for (int i = 0; i < galloc->n_buffers; i++) {
         // if the buffer type is used multiple times, we reuse the same buffer
+        bool shared = false;
         for (int j = 0; j < i; j++) {
             if (galloc->buf_tallocs[j] == galloc->buf_tallocs[i]) {
                 galloc->buffers[i] = galloc->buffers[j];
+                shared = true;
                 break;
             }
         }
-
-        // even if there are no tensors allocated in this buffer, we still need to allocate it to initialize views
-        bool realloc = galloc->buffers[i] == NULL;
-        size_t new_size = 0;
-        for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
-            size_t cur_chunk_size = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
-            size_t new_chunk_size = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
-            new_size += new_chunk_size;
-            if (new_chunk_size > cur_chunk_size) {
-                realloc = true;
-            }
+        if (shared) {
+            continue;
         }
+
+        size_t new_size = 0;
+        bool realloc = ggml_gallocr_buffer_needs_realloc(galloc, i, &new_size);
         if (realloc) {
+            galloc->buffer_epoch++;
 #ifndef NDEBUG
             {
                 size_t cur_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
@@ -966,10 +1728,15 @@ static bool ggml_gallocr_reserve_n_impl(
             } else {
                 galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i],
                         GGML_BACKEND_BUFFER_USAGE_COMPUTE, galloc->host_prefault_page_size);
-                if (galloc->buffers[i] == NULL) {
-                    GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
-                    return false;
+            }
+            for (int k = i + 1; k < galloc->n_buffers; k++) {
+                if (galloc->buf_tallocs[k] == galloc->buf_tallocs[i]) {
+                    galloc->buffers[k] = galloc->buffers[i];
                 }
+            }
+            if (!no_alloc && galloc->buffers[i] == NULL) {
+                GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
+                return false;
             }
         }
     }
@@ -977,11 +1744,49 @@ static bool ggml_gallocr_reserve_n_impl(
     return true;
 }
 
+static bool ggml_gallocr_reserve_n_impl(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
+    ggml_gallocr_plan_graph(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    return ggml_gallocr_commit_buffers(galloc, no_alloc);
+}
+
+void ggml_gallocr_probe_n_size(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids,
+        size_t * sizes, bool * needs_realloc) {
+    ggml_gallocr_plan_graph(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        sizes[i] = 0;
+        if (needs_realloc) {
+            needs_realloc[i] = false;
+        }
+        // backends of one buffer type share one buffer (the CPU and BLAS backends): its size is the first one's, as
+        // ggml_gallocr_get_buffer_size reports it, so that a caller adding the sizes asks for that buffer once
+        if (ggml_gallocr_is_shared_buffer(galloc, i)) {
+            continue;
+        }
+        size_t new_size = 0;
+        const bool realloc = ggml_gallocr_buffer_needs_realloc(galloc, i, &new_size);
+        sizes[i] = new_size;
+        if (needs_realloc) {
+            needs_realloc[i] = realloc;
+        }
+    }
+}
+
+bool ggml_gallocr_alloc_reserved(ggml_gallocr_t galloc) {
+    return ggml_gallocr_commit_buffers(galloc, /*no_alloc =*/ false);
+}
+
 void ggml_gallocr_reserve_n_size(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, size_t * sizes) {
     GGML_ASSERT(ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ true));
     for (int i = 0; i < galloc->n_buffers; i++) {
         sizes[i] = 0;
+        // backends of one buffer type share one buffer (the CPU and BLAS backends): its size is the first one's, as
+        // ggml_gallocr_get_buffer_size reports it, so that a caller adding the sizes asks for that buffer once
+        if (ggml_gallocr_is_shared_buffer(galloc, i)) {
+            continue;
+        }
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
             sizes[i] += galloc->buf_tallocs[i]->chunks[c]->max_size;
         }
@@ -1148,6 +1953,27 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     }
 
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+}
+
+uint64_t ggml_gallocr_get_buffer_epoch(ggml_gallocr_t galloc) {
+    GGML_ASSERT(galloc);
+    return galloc->buffer_epoch;
+}
+
+bool ggml_gallocr_buffers_stateless(ggml_gallocr_t galloc) {
+    GGML_ASSERT(galloc);
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        struct vbuffer * buf = galloc->buffers[i];
+        if (buf == NULL) {
+            continue;
+        }
+        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[c]; ++c) {
+            if (buf->chunks[c]->iface.init_tensor != NULL || buf->chunks[c]->iface.reset != NULL) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // utils

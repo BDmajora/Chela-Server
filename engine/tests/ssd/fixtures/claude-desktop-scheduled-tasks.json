@@ -1,0 +1,114 @@
+{
+ "2.1.330": [
+  {
+   "name": "mcp__scheduled-tasks__list_scheduled_tasks",
+   "description": "List all scheduled tasks with their current state. Use this to discover existing tasks and their IDs before updating them.\n\nReturns each task's taskId, title (when one is set), description, schedule (human-readable), cronExpression, fireAt (ISO timestamp if one-time), enabled state, nextRunAt (ISO timestamp), and lastRunAt (ISO timestamp). A long description is cut and ends in \"...\": don't send the cut text back in an update. `notRead`, where present, says why the task's file could not be read: tell the user. `waiting`, where present, means that a run is due and has not started, and names what holds it where that is known; nextRunAt is then the run after it. Two exceptions: \"last run failed; will be retried automatically\", or words that end in \"retry of a failed run\", mean that the run started and failed, and that the app will start it again by itself once nothing holds it; `not_available` alone, on a task that runs on an SSH host or in WSL, says only that this app can't start runs there right now, whether or not one is due; `not_available, run_due` means that one is. Each entry also includes a `path` to the task's SKILL.md — Read it to see the current prompt. `model`, where present, is the model the task asks for.",
+   "input_schema": {
+    "type": "object",
+    "properties": {},
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
+   "name": "mcp__scheduled-tasks__update_scheduled_task",
+   "description": "Update an existing scheduled task. taskId must be an exact ID from list_scheduled_tasks. To see the current prompt before editing it, Read the `path` returned by list_scheduled_tasks.\n\nSupports partial updates — only supply the fields you want to change:\n- title: Rename the task as shown in the task list (any characters; empty string reverts to the taskId in sentence case)\n- prompt: Replace the instructions Claude executes on each run\n- description: Replace the one-line summary shown in the sidebar\n- cronExpression: Change or set a recurring schedule (5-field cron string in LOCAL time, not UTC). Clears any one-time fireAt.\n- fireAt: Change or set a one-time run (ISO 8601 timestamp with offset, must be in the future). Clears any cron schedule and re-arms the task.\n- enabled: Pass false to pause automatic runs, true to resume them\n- notifyOnCompletion: Pass true to receive a notification each time the task finishes a run; pass false to stop\n\n**Note on timing:** Recurring tasks apply a small deterministic delay of several minutes at dispatch time to balance server load. One-time tasks fire without delay.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "taskId": {
+      "type": "string",
+      "description": "The exact ID of the task to update (from list_scheduled_tasks)."
+     },
+     "title": {
+      "description": "New display name for the task list (any characters). Empty string reverts to the taskId in sentence case.",
+      "type": "string"
+     },
+     "prompt": {
+      "description": "New prompt/instructions to replace the current ones.",
+      "type": "string"
+     },
+     "description": {
+      "description": "New one-line description for the task.",
+      "type": "string"
+     },
+     "cronExpression": {
+      "description": "New 5-field cron expression for recurring runs in LOCAL time (not UTC). For example, '0 9 * * *' means 9am in the user's local timezone. Mutually exclusive with fireAt.",
+      "type": "string"
+     },
+     "fireAt": {
+      "description": "New ISO 8601 timestamp with timezone offset for a one-time run. Mutually exclusive with cronExpression. Must be in the future. Re-arms and auto-enables the task.",
+      "type": "string"
+     },
+     "enabled": {
+      "description": "Set to false to pause automatic runs, true to resume. Does not affect manual runs.",
+      "type": "boolean"
+     },
+     "notifyOnCompletion": {
+      "description": "Pass true to have this session notified each time the task finishes a run (replaces any prior subscriber). Pass false to clear the subscription.",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "taskId"
+    ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  }
+ ],
+ "2.1.331": [
+  {
+   "name": "mcp__scheduled-tasks__list_scheduled_tasks",
+   "description": "List all scheduled tasks with their current state. Use this to discover existing tasks and their IDs before updating them.\n\nReturns each task's taskId, title (when one is set), description, schedule (human-readable), cronExpression, fireAt (ISO timestamp if one-time), enabled state, nextRunAt (ISO timestamp), and lastRunAt (ISO timestamp). A long description is cut and ends in \"...\": don't send the cut text back in an update. `notRead`, where present, says why the task's file could not be read: tell the user. `movedToCloud`, where present, says that the entry is the copy on this computer of a task that moved to the cloud. Switching a paused copy on can make the task run in both places, so do that only if the user asks. update_scheduled_task may refuse it, and its error then says why. A copy that is already on may be running in both places, and `movedToCloud` then says what to tell the user. `waiting`, where present, means that a run is due and has not started, and names what holds it where that is known; nextRunAt is then the run after it. Two exceptions: \"last run failed; will be retried automatically\", or words that end in \"retry of a failed run\", mean that the run started and failed, and that the app will start it again by itself once nothing holds it; `not_available` alone, on a task that runs on an SSH host or in WSL, says only that this app can't start runs there right now, whether or not one is due; `not_available, run_due` means that one is. Each entry also includes a `path` to the task's SKILL.md — Read it to see the current prompt. `model`, where present, is the model the task asks for.",
+   "input_schema": {
+    "type": "object",
+    "properties": {},
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
+   "name": "mcp__scheduled-tasks__update_scheduled_task",
+   "description": "Update an existing scheduled task. taskId must be an exact ID from list_scheduled_tasks. To see the current prompt before editing it, Read the `path` returned by list_scheduled_tasks.\n\nSupports partial updates — only supply the fields you want to change:\n- title: Rename the task as shown in the task list (any characters; empty string reverts to the taskId in sentence case)\n- prompt: Replace the instructions Claude executes on each run\n- description: Replace the one-line summary shown in the sidebar\n- cronExpression: Change or set a recurring schedule (5-field cron string in LOCAL time, not UTC). Clears any one-time fireAt.\n- fireAt: Change or set a one-time run (ISO 8601 timestamp with offset, must be in the future). Clears any cron schedule and re-arms the task.\n- enabled: Pass false to pause automatic runs, true to resume them (may be refused for a `movedToCloud` copy)\n- notifyOnCompletion: Pass true to receive a notification each time the task finishes a run; pass false to stop\n\n**Note on timing:** Recurring tasks apply a small deterministic delay of several minutes at dispatch time to balance server load. One-time tasks fire without delay.",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "taskId": {
+      "type": "string",
+      "description": "The exact ID of the task to update (from list_scheduled_tasks)."
+     },
+     "title": {
+      "description": "New display name for the task list (any characters). Empty string reverts to the taskId in sentence case.",
+      "type": "string"
+     },
+     "prompt": {
+      "description": "New prompt/instructions to replace the current ones.",
+      "type": "string"
+     },
+     "description": {
+      "description": "New one-line description for the task.",
+      "type": "string"
+     },
+     "cronExpression": {
+      "description": "New 5-field cron expression for recurring runs in LOCAL time (not UTC). For example, '0 9 * * *' means 9am in the user's local timezone. Mutually exclusive with fireAt.",
+      "type": "string"
+     },
+     "fireAt": {
+      "description": "New ISO 8601 timestamp with timezone offset for a one-time run. Mutually exclusive with cronExpression. Must be in the future. Re-arms and auto-enables the task.",
+      "type": "string"
+     },
+     "enabled": {
+      "description": "Set to false to pause automatic runs, true to resume. Does not affect manual runs.",
+      "type": "boolean"
+     },
+     "notifyOnCompletion": {
+      "description": "Pass true to have this session notified each time the task finishes a run (replaces any prior subscriber). Pass false to clear the subscription.",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "taskId"
+    ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  }
+ ]
+}

@@ -1,0 +1,70 @@
+#version 450
+
+layout (push_constant) uniform parameter
+{
+    uint latent;
+    uint nr;
+    float eps;
+    uint unused;
+} p;
+
+layout (binding = 0) readonly buffer Down { float down[]; };
+layout (binding = 1) readonly buffer Idx  { int   idx[];  };
+layout (binding = 2) readonly buffer W    { float w[];    };
+#if HAS_NORM
+layout (binding = 3) readonly buffer Norm { float norm[]; };
+layout (binding = 4) buffer Acc           { float acc[];  };
+#else
+layout (binding = 3) buffer Acc           { float acc[];  };
+#endif
+
+#define BLOCK_SIZE 256u
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#if HAS_NORM
+shared float sumsh[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint latent = p.latent;
+
+    for (uint row = gl_WorkGroupID.x; row < p.nr; row += gl_NumWorkGroups.x) {
+        const uint src_base = row * latent;
+        float sum = 0.0;
+        for (uint col = tid; col < latent; col += BLOCK_SIZE) {
+            const float v = down[src_base + col] * norm[col];
+            sum += v * v;
+        }
+        sumsh[tid] = sum;
+        barrier();
+        for (uint s = BLOCK_SIZE >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                sum += sumsh[tid + s];
+                sumsh[tid] = sum;
+            }
+            barrier();
+        }
+        const float scale = inversesqrt(sumsh[0] / float(latent) + p.eps) * w[row];
+        const uint dst_base = uint(idx[row]) * latent;
+        for (uint col = tid; col < latent; col += BLOCK_SIZE) {
+            acc[dst_base + col] += (down[src_base + col] * norm[col]) * scale;
+        }
+        if (p.nr > gl_NumWorkGroups.x) {
+            barrier();
+        }
+    }
+}
+#else
+void main() {
+    const uint col = gl_GlobalInvocationID.x;
+    const uint latent = p.latent;
+    if (col >= latent) {
+        return;
+    }
+
+    for (uint row = gl_WorkGroupID.y; row < p.nr; row += gl_NumWorkGroups.y) {
+        const uint dst_row = uint(idx[row]);
+        acc[dst_row * latent + col] += down[row * latent + col] * w[row];
+    }
+}
+#endif

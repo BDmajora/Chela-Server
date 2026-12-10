@@ -1,13 +1,15 @@
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
-#include "../../ggml/src/ggml-ssd/host/budget-linux.h"
-#include <cuda_runtime_api.h>
+#include "ggml-cuda/ssd/gpu-runtime.h"
 #include <cstdio>
 #include <cstdlib>
+#if defined(__linux__)
+#include "../../ggml/src/ggml-ssd/host/budget-linux.h"
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <unistd.h>
+#endif
 
 static constexpr size_t MIB = 1024 * 1024;
 static constexpr size_t RESERVE = 576 * MIB;
@@ -44,6 +46,34 @@ static int reclaim(void * userdata, size_t, size_t * freed) {
     return 1;
 }
 
+static int reclaim_later(void * userdata, size_t, size_t * freed) {
+    ++static_cast<cache_fixture *>(userdata)->calls;
+    *freed = 0;
+    return GGML_CUDA_RECLAIM_LATER;
+}
+
+struct drop_reserve_fixture {
+    void * ptr = nullptr;
+    size_t bytes = 0;
+    size_t lowered_reserve = 0;
+    int calls = 0;
+};
+
+static int reclaim_drop_reserve(void * userdata, size_t, size_t * freed) {
+    auto * f = static_cast<drop_reserve_fixture *>(userdata);
+    ++f->calls;
+    *freed = 0;
+    if (!f->ptr) {
+        return 0;
+    }
+    check(cudaFree(f->ptr) == cudaSuccess, "drop-reserve cache release failed");
+    f->ptr = nullptr;
+    *freed = f->bytes;
+    ggml_cuda_set_memory_reserve(0, f->lowered_reserve);
+    return 1;
+}
+
+#if defined(__linux__)
 static std::string slurp(const char * path) {
     std::ifstream file(path);
     std::stringstream text;
@@ -56,8 +86,8 @@ static std::string slurp(const char * path) {
 static int unified_tests() {
     const std::string meminfo = slurp("/proc/meminfo");
     uint64_t available = 0;
-    check(kimi_memory_boost::meminfo_field(meminfo, "MemAvailable", available), "MemAvailable unreadable");
-    const uint64_t headroom = kimi_memory_boost::headroom(meminfo, slurp("/proc/zoneinfo"),
+    check(ssd_memory_boost::meminfo_field(meminfo, "MemAvailable", available), "MemAvailable unreadable");
+    const uint64_t headroom = ssd_memory_boost::headroom(meminfo, slurp("/proc/zoneinfo"),
         slurp("/proc/sys/vm/watermark_boost_factor"), uint64_t(sysconf(_SC_PAGESIZE)));
     size_t free = 0, total = 0;
     ggml_backend_cuda_get_device_memory(0, &free, &total);
@@ -87,8 +117,27 @@ static int unified_tests() {
     check(ggml_cuda_admit_host_alloc(1 * MIB) && cache.calls == 1, "a small pinned allocation found no room");
     check(ggml_cuda_oom_reclaimer_unregister(0, reclaim, &cache), "unregister failed");
     std::puts("CUDA unified pinned host memory admitted before allocation: PASS");
+
+    // Reclaimer lowering the dynamic reserve (e.g. dropping host_demand when the last elastic block is freed)
+    // must be observed on the very next iteration of ggml_cuda_reserve_memory().
+    drop_reserve_fixture drop;
+    drop.bytes = 16 * MIB;
+    check(cudaMalloc(&drop.ptr, drop.bytes) == cudaSuccess, "drop-reserve allocation failed");
+    check(ggml_cuda_oom_reclaimer_register(0, reclaim_drop_reserve, &drop), "drop-reserve register failed");
+    ggml_backend_cuda_get_device_memory(0, &free, &total);
+    check(free > 1024 * MIB, "too little free memory for dynamic reserve reload test");
+    drop.lowered_reserve = free - 512 * MIB;
+    ggml_cuda_set_memory_reserve(0, free - 8 * MIB);
+    auto * reloaded = ggml_backend_buft_alloc_buffer(host_buft, 256 * MIB);
+    ggml_cuda_set_memory_reserve(0, 0);
+    check(reloaded != nullptr && drop.calls == 1 && drop.ptr == nullptr,
+        "unified reserve loop did not reload lowered dynamic reserve after reclaim");
+    ggml_backend_buffer_free(reloaded);
+    check(ggml_cuda_oom_reclaimer_unregister(0, reclaim_drop_reserve, &drop), "drop-reserve unregister failed");
+    std::puts("CUDA unified dynamic reserve reload after reclaim: PASS");
     return 0;
 }
+#endif
 
 int main() {
     int devices = 0;
@@ -99,7 +148,12 @@ int main() {
     auto * buft = ggml_backend_cuda_buffer_type(0);
     check(buft != nullptr, "CUDA device required");
     if (ggml_backend_cuda_device_is_unified(0)) {
+#if defined(__linux__)
         return unified_tests();
+#else
+        std::puts("Unified memory outside Linux; skipping reserve test");
+        return 77;
+#endif
     }
     const size_t available = free_memory();
     if (available <= RESERVE + 128 * MIB) {
@@ -127,4 +181,42 @@ int main() {
     check(ggml_cuda_oom_reclaimer_unregister(0, reclaim, &cache), "unregister failed");
     ggml_cuda_set_memory_reserve(0, 0);
     std::puts("CUDA reserve rejection and proactive cache reclaim: PASS");
+
+    // Without a reserve an allocation is admitted against the free memory all the same. Past it one fails here, but
+    // under WDDM it succeeds with the excess backed by host memory, so the cache must give its room back first.
+    cache_fixture full;
+    full.bytes = free_memory() - 512 * MIB;
+    check(cudaMalloc(&full.ptr, full.bytes) == cudaSuccess, "cache allocation failed");
+    check(ggml_cuda_oom_reclaimer_register(0, reclaim, &full), "register failed");
+    buffer = ggml_backend_buft_alloc_buffer(buft, 1024 * MIB);
+    check(buffer != nullptr && full.calls == 1 && full.ptr == nullptr,
+        "cache was not reclaimed before an allocation past the free memory");
+    ggml_backend_buffer_free(buffer);
+    check(ggml_cuda_oom_reclaimer_unregister(0, reclaim, &full), "unregister failed");
+    // A reclaimer that gives memory back only at its next quiescent point lets nothing past the free memory.
+    cache_fixture busy;
+    check(ggml_cuda_oom_reclaimer_register(0, reclaim_later, &busy), "register failed");
+    check(ggml_backend_buft_alloc_buffer(buft, free_memory() + 64 * MIB) == nullptr && busy.calls > 0,
+        "an allocation past the free memory was admitted");
+    check(ggml_cuda_oom_reclaimer_unregister(0, reclaim_later, &busy), "unregister failed");
+    std::puts("CUDA admission against the free memory without a reserve: PASS");
+
+    // Reclaimer lowering the dynamic reserve must take effect on the next loop iteration even when freed < size.
+    const size_t free_now = free_memory();
+    if (free_now > RESERVE + 128 * MIB) {
+        drop_reserve_fixture drop;
+        drop.bytes = 16 * MIB;
+        drop.lowered_reserve = RESERVE;
+        check(cudaMalloc(&drop.ptr, drop.bytes) == cudaSuccess, "drop-reserve allocation failed");
+        check(ggml_cuda_oom_reclaimer_register(0, reclaim_drop_reserve, &drop), "drop-reserve register failed");
+        const size_t after_dummy = free_memory();
+        ggml_cuda_set_memory_reserve(0, after_dummy - 8 * MIB);
+        auto * reloaded = ggml_backend_buft_alloc_buffer(buft, 64 * MIB);
+        ggml_cuda_set_memory_reserve(0, 0);
+        check(reloaded != nullptr && drop.calls == 1 && drop.ptr == nullptr,
+            "reserve loop did not reload lowered dynamic reserve after reclaim");
+        ggml_backend_buffer_free(reloaded);
+        check(ggml_cuda_oom_reclaimer_unregister(0, reclaim_drop_reserve, &drop), "drop-reserve unregister failed");
+        std::puts("CUDA discrete dynamic reserve reload after reclaim: PASS");
+    }
 }

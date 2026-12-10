@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <fstream>
 #include <list>
@@ -61,6 +62,7 @@ static std::initializer_list<enum llama_example> mmproj_examples = {
     LLAMA_EXAMPLE_MTMD,
     LLAMA_EXAMPLE_SERVER,
     LLAMA_EXAMPLE_CLI,
+    LLAMA_EXAMPLE_TTS,
 };
 
 static std::string read_file(const std::string & fname) {
@@ -342,7 +344,9 @@ struct handle_model_result {
 
 static handle_model_result common_params_handle_model(struct common_params_model & model,
                                                       const std::string          & bearer_token,
-                                                      bool                         offline) {
+                                                      bool                         offline,
+                                                      common_hf_file_role          role,
+                                                      bool                         auto_projector = false) {
     handle_model_result result;
 
     if (!model.docker_repo.empty()) {
@@ -357,7 +361,8 @@ static handle_model_result common_params_handle_model(struct common_params_model
         common_download_opts opts;
         opts.bearer_token = bearer_token;
         opts.offline = offline;
-        auto download_result = common_download_model(model, opts, true);
+        opts.hf_role = role;
+        auto download_result = common_download_model(model, opts, auto_projector);
 
         if (download_result.model_path.empty()) {
             LOG_ERR("error: failed to download model from Hugging Face\n");
@@ -548,6 +553,18 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse the first time to get -hf option (used for remote preset)
     parse_cli_args();
 
+    // the model's facts take its extra shards from the arguments and the environment, so they are answered once
+    // both are read, before anything is downloaded; with an MTP head, of the model as it loads to draft with it, the
+    // head's file one of its files as below
+    if (!params.ssd_model_facts.empty()) {
+        const bool mtp = params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+        std::vector<std::string> shards = params.model.shards;
+        if (mtp && !params.speculative.draft.mparams.path.empty()) {
+            shards.push_back(params.speculative.draft.mparams.path);
+        }
+        exit(common_ssd_print_model_facts(params.ssd_model_facts, shards, mtp) ? 0 : 1);
+    }
+
     // TODO: Remove later
     try {
         hf_cache::migrate_old_cache_to_hf_cache(params.hf_token, params.offline);
@@ -590,22 +607,32 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // handle model and download
     if (!skip_model_download) {
-        auto res = common_params_handle_model(params.model, params.hf_token, params.offline);
+        const bool auto_projector = !params.no_mmproj && params.mmproj.path.empty() &&
+                params.mmproj.url.empty() && params.mmproj.hf_repo.empty();
+        auto res = common_params_handle_model(params.model, params.hf_token, params.offline,
+                common_hf_file_role::model, auto_projector);
         if (params.no_mmproj) {
             params.mmproj = {};
-        } else if (res.found_mmproj && params.mmproj.path.empty() && params.mmproj.url.empty()) {
+        } else if (res.found_mmproj && auto_projector) {
             // optionally, handle mmproj model when -hf is specified
             params.mmproj = res.mmproj;
         }
         // only download mmproj if the current example is using it
         for (const auto & ex : mmproj_examples) {
             if (ctx_arg.ex == ex) {
-                common_params_handle_model(params.mmproj,    params.hf_token, params.offline);
+                common_params_handle_model(params.mmproj,    params.hf_token, params.offline, common_hf_file_role::projector);
                 break;
             }
         }
-        common_params_handle_model(params.speculative.draft.mparams, params.hf_token, params.offline);
-        common_params_handle_model(params.vocoder.model,             params.hf_token, params.offline);
+        common_params_handle_model(params.speculative.draft.mparams, params.hf_token, params.offline, common_hf_file_role::draft);
+        common_params_handle_model(params.vocoder.model,             params.hf_token, params.offline, common_hf_file_role::vocoder);
+    }
+
+    // An MTP head is part of the model: loaded as an extra shard via model.mtp_path so prefix-cache
+    // fingerprints can identify the base model files separately from the optional MTP head.
+    if (params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP && !params.speculative.draft.mparams.path.empty()) {
+        params.model.mtp_path = params.speculative.draft.mparams.path;
+        params.speculative.draft.mparams = {};
     }
 
     // model is required (except for server)
@@ -903,7 +930,41 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
     return true;
 }
 
+static void common_print_version() {
+    fprintf(stderr, "%s\n", inferssd_build_name());
+    fprintf(stderr, "built with %s for %s\n", llama_compiler(), llama_build_target());
+}
+
+// The queries that answer from the engine's own facts and exit (the settings schema, a model's facts from its headers,
+// the version) need no compute backend. Given alone they are answered here, before the parser loads every backend, which
+// starts each GPU's driver; given with other arguments they are parsed as usual, where one can be another option's value.
+static void common_params_answer_query(int argc, char ** argv) {
+    if (argc < 2 || argc > 3) {
+        return;
+    }
+    std::string arg = argv[1];
+    if (arg.rfind("--", 0) == 0) {
+        std::replace(arg.begin(), arg.end(), '_', '-'); // as the parser spells long options
+    }
+    if (argc == 2 && arg == "--ssd-schema") {
+        common_ssd_print_schema();
+        exit(0);
+    }
+    if (argc == 2 && arg == "--ssd-hub-plan") {
+        exit(common_print_hf_plan() ? 0 : 1);
+    }
+    // the model's extra shards may come from LLAMA_ARG_SHARD, which the parser reads
+    if (argc == 3 && arg == "--ssd-model-facts" && !getenv("LLAMA_ARG_SHARD")) {
+        exit(common_ssd_print_model_facts(argv[2]) ? 0 : 1);
+    }
+    if (argc == 2 && arg == "--version") {
+        common_print_version();
+        exit(0);
+    }
+}
+
 bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
+    common_params_answer_query(argc, argv);
     auto ctx_arg = common_params_parser_init(params, ex, print_usage);
     const common_params params_org = ctx_arg.params; // the example can modify the default params
 
@@ -1061,13 +1122,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         common_ssd_print_schema();
         exit(0);
     }));
+    add_opt(common_arg({"--ssd-model-facts"}, "FNAME",
+        "print the facts of the GGUF model FNAME, with its --shard/--ple files and, with --spec-type draft-mtp, the MTP head it drafts with (--spec-draft-model), as the engine would load it, as JSON, and exit: no weight is read, and given alone no backend starts",
+        [](common_params & p, const std::string & value) { p.ssd_model_facts = value; }));
+    add_opt(common_arg({"--ssd-decode-probe"},
+        "load the model and context as for serving, but with every routed expert run by the CPU expert sink (vram.budget=0, prefetch.depth=0), then measure and exit without serving: "
+        "after a 32-token prompt, 2 + 8 target decodes of each of 1 .. N+1 rows with logits for every row (N the longest draft the speculative decoding configured verifies, 0 without one) "
+        "and, with an MTP head, 2 + 8 of its draft steps; prints one JSON line with each one's median wall time, median sink time and median wall time less sink time (the dense time) over the 8",
+        [](common_params & p) { p.ssd_decode_probe = true; }).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg({"--ssd-settings"}, "FILE", "load versioned SSD settings and source receipts",
         [](common_params & p, const std::string & value) { p.ssd_enabled = true; p.ssd_settings_file = value; }));
     add_opt(common_arg({"--ssd-telemetry"}, "FILE", "exclusively create versioned SSD JSONL telemetry",
         [](common_params & p, const std::string & value) { p.ssd_enabled = true; p.ssd_telemetry_file = value; }));
+    add_opt(common_arg({"--ssd-no-layer-events"},
+        "leave the event for each layer and each prompt graph out of the SSD telemetry, which then holds the settings alone",
+        [](common_params & p) { p.ssd_layer_events = false; }));
     // Each block owns the spelling for common_arg's borrowed char pointers.
     // No SSD option has an environment mirror.
-#define SSD_SETTING(key, type, min, max, default_value, unit, producer, scope, description) \
+#define SSD_SETTING(key, type, min, max, default_value, unit, producer, scope, backend, description) \
     { \
         static const std::string name = common_ssd_option_name(key); \
         add_opt(common_arg({name.c_str()}, "VALUE", description, \
@@ -1089,8 +1161,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--version"},
         "show version and build info",
         [](common_params &) {
-            fprintf(stderr, "%s\n", inferssd_build_name());
-            fprintf(stderr, "built with %s for %s\n", llama_compiler(), llama_build_target());
+            common_print_version();
             exit(0);
         }
     ));
@@ -1344,6 +1415,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_EVERY_NT").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--checkpoint-branch-points"},
+        "also stop prompt batches where the prompts of other users or setups are likely to part from this one, such "
+        "as where each group of tools ends, so that a model whose memory is checkpointed only between batches "
+        "(recurrent and hybrid models) keeps a checkpoint there and the cached prompt carries it; each stop reads the "
+        "model's weights once more, so this is for a server that makes prefix caches (default: disabled)",
+        [](common_params & params) {
+            params.checkpoint_branch_points = true;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_BRANCH_POINTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -1355,7 +1436,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cache-disk"}, "PATH",
         "keep the prompt cache in this directory instead of in memory (replaces --cache-ram); cached prompts, "
         "including the shared prefix of the leading system messages and tools, outlive the server and are found "
-        "again by a server running the same model file and build (default: disabled)",
+        "again by a server running the same model file and build; one server at a time uses a directory "
+        "(default: disabled)",
         [](common_params & params, const std::string & value) {
             params.cache_disk = value;
         }
@@ -1367,6 +1449,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_disk_mib = value;
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--prefix-cache"}, "PATH",
+        "also restore from the prefix caches in this directory: cached prompts of an app's shared prefix that "
+        "another server made for this model, used whatever the build or the model's location, only read and never "
+        "removed; files added while the server runs serve the next request (default: none)",
+        [](common_params & params, const std::string & value) {
+            params.prefix_cache = value;
+        }
+    ).set_env("LLAMA_ARG_PREFIX_CACHE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
@@ -1937,9 +2028,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"-bs", "--backend-sampling"},
-        "enable backend sampling (experimental) (default: disabled)",
-        [](common_params & params) {
-            params.sampling.backend_sampling = true;
+        {"--no-backend-sampling"},
+        "enable or disable backend sampling (default: auto for pure-greedy GPU server slots)",
+        [](common_params & params, bool value) {
+            params.sampling.backend_sampling          = value;
+            params.sampling.backend_sampling_disabled = !value;
         }
     ).set_sampling().set_env("LLAMA_ARG_BACKEND_SAMPLING"));
     add_opt(common_arg(
@@ -2400,6 +2493,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "- row: split weight across GPUs by rows (parallelized)\n"
         "- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)",
         [](common_params & params, const std::string & value) {
+            params.split_mode_explicit = true;
             if (value == "none") {
                 params.split_mode = LLAMA_SPLIT_MODE_NONE;
             } else if (value == "layer") {
@@ -2433,7 +2527,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             for (size_t i = 0; i < llama_max_devices(); ++i) {
                 if (i < split_arg.size()) {
-                    params.tensor_split[i] = std::stof(split_arg[i]);
+                    size_t consumed;
+                    const float weight = std::stof(split_arg[i], &consumed);
+                    if (consumed != split_arg[i].size() || !std::isfinite(weight) || weight < 0) {
+                        throw std::invalid_argument("tensor split proportions must be finite nonnegative numbers");
+                    }
+                    params.tensor_split[i] = weight;
                 } else {
                     params.tensor_split[i] = 0.0f;
                 }
@@ -2629,6 +2728,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.model.path = value;
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}).set_env("LLAMA_ARG_MODEL"));
+    add_opt(common_arg(
+        {"--ple", "--shard"}, "FNAME,...",
+        "extra GGUF shards for the model, comma separated; may be given more than once\n"
+        "paths may live anywhere, including on different drives; --ple is an alias for --shard",
+        [](common_params & params, const std::string & value) {
+            for (const auto & item : parse_csv_row(value)) {
+                params.model.shards.push_back(item);
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}).set_env("LLAMA_ARG_SHARD"));
     add_opt(common_arg(
         {"-mu", "--model-url"}, "MODEL_URL",
         "model download url (default: unused)",
@@ -3010,6 +3119,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.timeout_write = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TIMEOUT"));
+    add_opt(common_arg(
+        {"--sse-ping-interval"}, "N",
+        string_format("server SSE ping interval in seconds (-1 = disabled, default: %d)", params.sse_ping_interval),
+        [](common_params & params, int value) {
+            params.sse_ping_interval = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SSE_PING_INTERVAL"));
     add_opt(common_arg(
         {"--threads-http"}, "N",
         string_format("number of threads used to process HTTP requests (default: %d)", params.n_threads_http),
@@ -3571,6 +3687,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("minimum speculative decoding probability (greedy) (default: %.2f)", (double)params.speculative.draft.p_min),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.p_min = std::stof(value);
+            params.speculative.draft.p_min_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
@@ -3623,7 +3740,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
-        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]",
+        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|suffix|draft-mtp|draft-dflash|draft-dflash2|draft-dspark]",
         string_format("type of speculative decoding (default: %s)\n",
             common_speculative_type_to_str(params.speculative.type).c_str()),
         [](common_params & params, const std::string & value) {
@@ -3639,6 +3756,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V;
             } else if (value == "ngram-mod") {
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_MOD;
+            } else if (value == "suffix") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_SUFFIX;
+            } else if (value == "draft-mtp") {
+                // the model's own draft head; a head published as a file of its own is given with --spec-draft-model
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            } else if (value == "draft-dflash") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            } else if (value == "draft-dflash2") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+            } else if (value == "draft-dspark") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
             } else {
                 throw std::invalid_argument("unknown speculative decoding type");
             }

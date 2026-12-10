@@ -1,4 +1,8 @@
-"""Explicit typed production launch and recorded-host preparation commands."""
+"""The typed launch behind `inferssd serve` and `cli`, and its recorded-host dry-run.
+
+`serve` and `cli` call it in-process. The device CI calls ``main`` with ``--dry-run``
+to resolve a launch from a recorded machine without starting a server.
+"""
 
 from __future__ import annotations
 
@@ -8,15 +12,25 @@ import os
 import sys
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
+from typing import Optional
 
 from inferssd.configuration.settings import PLATFORMS, cpus, host_platform
 from inferssd.launch.prepare import prepare
-from inferssd.launch.recorded import RecordedArtifacts, run_indexer
-from inferssd.launch.resources import read_resources
-from inferssd.launch.typed import BATCH, CONTEXT, PROFILES, LaunchSpec, resolve_typed
+from inferssd.launch.recorded import RecordedArtifacts
+from inferssd.launch.resources import cache_directory, read_resources
+from inferssd.launch.typed import (
+    BATCH,
+    LOOPBACK,
+    PROFILES,
+    PROMPT_CACHE_MIB,
+    LaunchSpec,
+    listen_host,
+    resolve_typed,
+)
 from inferssd.launch.types import LaunchInput, Output, Threads
 from inferssd.machine.characteristics import dumps, load
 from inferssd.platform.policy import Policy
@@ -24,9 +38,14 @@ from inferssd.platform.run_directory import reserve
 
 
 def add_command(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    launch = commands.add_parser(
-        "launch", help="launch from typed settings with explicit process ownership"
+    add_arguments(
+        commands.add_parser(
+            "launch", help="launch from typed settings with explicit process ownership"
+        )
     )
+
+
+def add_arguments(launch: argparse.ArgumentParser) -> None:
     mode = launch.add_mutually_exclusive_group(required=True)
     mode.add_argument("--execute", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
@@ -37,6 +56,24 @@ def add_command(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     launch.add_argument("--resources", type=Path, help="inferssd-engine 1 deployment descriptor")
     launch.add_argument("--template", type=Path, help="explicit chat template, overrides resources")
     launch.add_argument("--model", type=Path, required=True)
+    launch.add_argument(
+        "--ple",
+        "--shard",
+        dest="shards",
+        action="append",
+        default=[],
+        metavar="FNAME,...",
+        help="extra GGUF shards of the model, as the server takes them: comma separated, "
+        "repeatable (a per-layer embedding table kept apart from the model, say)",
+    )
+    launch.add_argument(
+        "--draft-model",
+        metavar="PATH|off",
+        help=(
+            "external paired draft GGUF (DSpark / DFlash2 / DFlash), "
+            "or 'off' to disable automatic drafting"
+        ),
+    )
     launch.add_argument("--runtime-policy", type=Path, required=True)
     launch.add_argument(
         "--output-dir",
@@ -51,25 +88,34 @@ def add_command(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
         "--set", dest="overrides", action="append", default=[], help="typed key=literal override"
     )
     launch.add_argument("--binary", type=Path)
-    launch.add_argument("--artifact-dir", type=Path)
     launch.add_argument(
         "--profile",
         choices=tuple(PROFILES),
         help="model profile (default: the one for the GGUF's general.architecture)",
     )
+    launch.add_argument(
+        "--host",
+        default=LOOPBACK,
+        help="IPv4 address the server listens on: 127.0.0.1 (default) is this machine only, "
+        "0.0.0.0 every network interface",
+    )
+    gpu_options(launch)
     launch.add_argument("--port", type=int, default=8080)
-    launch.add_argument("--context", type=int, help=f"-c (default: {CONTEXT})")
+    launch.add_argument(
+        "--context",
+        type=int,
+        help="-c (default: the largest multiple of 8192, up to the model's trained context, "
+        "that memory holds when full)",
+    )
     launch.add_argument(
         "--batch",
         type=int,
-        help=f"-b (default: the context where the strategy prefills a prompt in one pass, "
-        f"else {BATCH})",
+        help=f"-b (default: the context with the launch strategy, else {BATCH})",
     )
     launch.add_argument(
         "--ubatch",
         type=int,
-        help=f"-ub (default: --batch where the strategy prefills a prompt in one pass, "
-        f"else {BATCH})",
+        help=f"-ub (default: --batch with the launch strategy, else {BATCH})",
     )
     launch.add_argument(
         "--threads", type=int, help="decode ggml threads, -t (1..256; default: the server's)"
@@ -91,6 +137,18 @@ def add_command(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
         "(default: inferssd/prompts in this user's cache directory); off runs without one",
     )
     launch.add_argument(
+        "--prompt-cache-mib",
+        type=int,
+        metavar="N",
+        help=f"the prompt cache's size limit per model in MiB (default: {PROMPT_CACHE_MIB})",
+    )
+    launch.add_argument(
+        "--no-layer-events",
+        action="store_true",
+        help="leave the engine's event for each layer out of the run's events file, which "
+        "then holds the settings alone (the benchmarks need them; a server left running does not)",
+    )
+    launch.add_argument(
         "--reprofile",
         action="store_true",
         help="measure this machine again before launching (the first launch measures it)",
@@ -105,15 +163,28 @@ def add_command(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     launch.set_defaults(mode="server")
 
 
+def gpu_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--main-gpu", type=int, metavar="INDEX", help="run on one visible GPU (zero-based index)"
+    )
+    parser.add_argument(
+        "--split-mode",
+        choices=("none", "layer"),
+        help="use one GPU or distribute layers over visible GPUs",
+    )
+    parser.add_argument(
+        "--tensor-split", metavar="RATIOS", help="layer proportions in visible GPU order, e.g. 1,1"
+    )
+
+
 def prompt_cache_directory() -> Path:
     """This user's cache directory for inferssd prompt caches."""
-    if sys.platform == "darwin":
-        root = Path.home() / "Library" / "Caches"
-    elif sys.platform == "win32":
-        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    else:
-        root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return root / "inferssd" / "prompts"
+    return cache_directory() / "prompts"
+
+
+def prefix_cache_directory() -> Path:
+    """This user's directory of the prefix caches that came with the models, beside the prompts."""
+    return cache_directory() / "prefix-cache"
 
 
 def specification(args: argparse.Namespace, *, strategy: bool = False) -> LaunchSpec:
@@ -129,7 +200,6 @@ def specification(args: argparse.Namespace, *, strategy: bool = False) -> Launch
         str(args.settings.resolve()) if args.settings else None,
         tuple(overrides),
         str(args.binary.resolve()) if args.binary else None,
-        str(args.artifact_dir.resolve()) if args.artifact_dir else None,
         args.context,
         args.batch,
         args.ubatch,
@@ -140,6 +210,15 @@ def specification(args: argparse.Namespace, *, strategy: bool = False) -> Launch
         None
         if args.prompt_cache == "off"
         else str(Path(args.prompt_cache or prompt_cache_directory()).resolve()),
+        listen_host(args.host),
+        tuple(args.shards),
+        args.prompt_cache_mib,
+        not args.no_layer_events,
+        None if args.prompt_cache == "off" else str(prefix_cache_directory().resolve()),
+        main_gpu=args.main_gpu,
+        split_mode=args.split_mode,
+        tensor_split=args.tensor_split,
+        draft_model=args.draft_model,
     )
 
 
@@ -160,11 +239,6 @@ def default_output_directory() -> Path:
 
 
 def run(args: argparse.Namespace) -> int:
-    if args.execute and args.platform == "windows":
-        # The owned process, its lock lease and its resource sampling are POSIX.
-        raise ValueError(
-            "owned execution supports linux and darwin; prepare a windows launch with --dry-run"
-        )
     if args.machine is not None and args.reprofile:
         raise ValueError("--machine is used as it is; --reprofile measures this machine instead")
     if args.dry_run and args.reprofile:
@@ -193,9 +267,7 @@ def run(args: argparse.Namespace) -> int:
     if policy.platform != args.platform:
         raise ValueError("launch platform differs from policy")
     claim = reserve(str(args.output_dir))
-    adapter = RecordedArtifacts(
-        launch_input, host, run=run_indexer, replace=os.replace, python=sys.executable
-    )
+    adapter = RecordedArtifacts(launch_input, host)
 
     def emit(event: Output) -> None:
         (sys.stdout if event.channel == "stdout" else sys.stderr).write(event.text)
@@ -223,3 +295,17 @@ def run(args: argparse.Namespace) -> int:
             json.dump(receipt, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
     return int(result.code or 0)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run one typed launch from its own arguments."""
+    parser = argparse.ArgumentParser(
+        prog="inferssd-launch",
+        description="launch from typed settings with explicit process ownership",
+    )
+    add_arguments(parser)
+    args = parser.parse_args(argv)
+    try:
+        return run(args)
+    except (OSError, ValueError, RuntimeError) as error:
+        parser.exit(2, f"inferssd: {error}\n")

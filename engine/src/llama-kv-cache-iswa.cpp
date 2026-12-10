@@ -45,7 +45,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                  uint32_t   n_ubatch,
                  uint32_t   n_pad,
     const layer_filter_cb & filter,
-    const  layer_reuse_cb & reuse) : hparams(hparams), unified(unified) {
+    const  layer_reuse_cb & reuse) : hparams(hparams), unified(unified), swa_full(swa_full) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -139,6 +139,19 @@ llama_pos llama_kv_cache_iswa::seq_pos_max(llama_seq_id seq_id) const {
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = kv_base->memory_breakdown();
     for (const auto & buft_size : kv_swa->memory_breakdown()) {
+        mb[buft_size.first] += buft_size.second;
+    }
+    return mb;
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdown_dynamic_q8() const {
+    auto mb_base = kv_base->memory_breakdown_dynamic_q8();
+    auto mb_swa  = kv_swa->memory_breakdown_dynamic_q8();
+    if (mb_base.empty() && mb_swa.empty()) {
+        return {};
+    }
+    std::map<ggml_backend_buffer_type_t, size_t> mb = mb_base.empty() ? kv_base->memory_breakdown() : std::move(mb_base);
+    for (const auto & buft_size : (mb_swa.empty() ? kv_swa->memory_breakdown() : mb_swa)) {
         mb[buft_size.first] += buft_size.second;
     }
     return mb;
@@ -241,7 +254,19 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, 
 bool llama_kv_cache_iswa::get_can_shift() const {
     return kv_base->get_can_shift() &&
            kv_swa->get_can_shift() &&
-           kv_base->get_size() == kv_swa->get_size();
+           kv_base->get_size_max() == kv_swa->get_size_max();
+}
+
+void llama_kv_cache_iswa::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    kv_base->state_admit(rows, dest);
+    kv_swa->state_admit(rows, dest);
+}
+
+void llama_kv_cache_iswa::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        kv_base->state_check(io, flags);
+    }
+    kv_swa->state_check(io, flags);
 }
 
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
@@ -347,6 +372,11 @@ bool llama_kv_cache_iswa_context::apply() {
 
 llama_memory_status llama_kv_cache_iswa_context::get_status() const {
     return status;
+}
+
+bool llama_kv_cache_iswa_context::is_kv_tensor_host_pinned(const ggml_tensor * t) const {
+    return (ctx_base != nullptr && ctx_base->is_kv_tensor_host_pinned(t)) ||
+           (ctx_swa  != nullptr && ctx_swa->is_kv_tensor_host_pinned(t));
 }
 
 const llama_ubatch & llama_kv_cache_iswa_context::get_ubatch() const {

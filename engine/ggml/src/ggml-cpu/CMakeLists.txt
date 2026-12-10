@@ -30,8 +30,6 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
     list (APPEND GGML_CPU_SOURCES
         ggml-cpu/ggml-cpu.c
         ggml-cpu/ggml-cpu.cpp
-        ggml-cpu/ssd/cpu-cache-executor.inc
-        ggml-cpu/ssd/kernels.cpp
         ggml-cpu/ssd/cpu-sink.cpp
         ggml-cpu/ssd/cpu-sink.h
         ggml-cpu/ssd/cpu-sink-internal.h
@@ -150,24 +148,38 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 endif()
 
                 if ("${ARM_NATIVE_FLAG}" STREQUAL "")
-                    set(ARM_NATIVE_FLAG -mcpu=native)
-                    message(WARNING "ARM -march/-mcpu not found, -mcpu=native will be used")
+                    # The compiler names no CPU for -mcpu=native. Clang still takes feature
+                    # modifiers on it; GCC takes none (it rejects -mcpu=native+dotprod), so every
+                    # probe below would fail and the build would get plain Armv8-A code, as GCC 13
+                    # does on GB10 (Cortex-X925 and A725). There the features are probed on the
+                    # Armv8-A baseline, which every AArch64 CPU runs.
+                    check_cxx_compiler_flag(-mcpu=native+crc GGML_ARM_NATIVE_TAKES_FEATURES)
+                    if (GGML_ARM_NATIVE_TAKES_FEATURES)
+                        set(ARM_NATIVE_FLAG -mcpu=native)
+                    else()
+                        set(ARM_NATIVE_FLAG -march=armv8-a)
+                    endif()
+                    message(WARNING "ARM -march/-mcpu not found, ${ARM_NATIVE_FLAG} and the features probed below will be used")
                 else()
                     message(STATUS "ARM detected flags: ${ARM_NATIVE_FLAG}")
                 endif()
 
                 include(CheckCXXSourceRuns)
 
+                # A probe's cached result holds for the flag it was made with, so a build directory
+                # probes again when that flag changes.
+                string(MAKE_C_IDENTIFIER "${ARM_NATIVE_FLAG}" ARM_PROBE_KEY)
+
                 macro(check_arm_feature tag feature code)
                     set(CMAKE_REQUIRED_FLAGS_SAVE ${CMAKE_REQUIRED_FLAGS})
                     set(CMAKE_REQUIRED_FLAGS "${ARM_NATIVE_FLAG}+${tag}")
-                    check_cxx_source_runs("${code}" GGML_MACHINE_SUPPORTS_${tag})
-                    if (GGML_MACHINE_SUPPORTS_${tag})
+                    check_cxx_source_runs("${code}" GGML_MACHINE_SUPPORTS_${tag}${ARM_PROBE_KEY})
+                    if (GGML_MACHINE_SUPPORTS_${tag}${ARM_PROBE_KEY})
                         set(ARM_NATIVE_FLAG_FIX "${ARM_NATIVE_FLAG_FIX}+${tag}")
                     else()
                         set(CMAKE_REQUIRED_FLAGS "${ARM_NATIVE_FLAG}+no${tag}")
-                        check_cxx_source_compiles("int main() { return 0; }" GGML_MACHINE_SUPPORTS_no${tag})
-                        if (GGML_MACHINE_SUPPORTS_no${tag})
+                        check_cxx_source_compiles("int main() { return 0; }" GGML_MACHINE_SUPPORTS_no${tag}${ARM_PROBE_KEY})
+                        if (GGML_MACHINE_SUPPORTS_no${tag}${ARM_PROBE_KEY})
                             set(ARM_NATIVE_FLAG_FIX "${ARM_NATIVE_FLAG_FIX}+no${tag}")
                             list(APPEND ARCH_FLAGS -U__ARM_FEATURE_${feature})
                         endif()
@@ -179,6 +191,10 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 check_arm_feature(i8mm    MATMUL_INT8 "#include <arm_neon.h>\nint main() { int8x16_t _a, _b; volatile int32x4_t _s = vmmlaq_s32(_s, _a, _b); return 0; }")
                 check_arm_feature(sve     SVE         "#include <arm_sve.h>\nint main()  { svfloat32_t _a, _b; volatile svfloat32_t _c = svadd_f32_z(svptrue_b8(), _a, _b); return 0; }")
                 check_arm_feature(sme     SME         "#include <arm_sme.h>\n__arm_locally_streaming int main() { __asm__ volatile(\"smstart; smstop;\"); return 0; }")
+                if ("${ARM_NATIVE_FLAG}" STREQUAL "-march=armv8-a")
+                    # A named CPU brings its FP16 arithmetic; the baseline does not.
+                    check_arm_feature(fp16 FP16_VECTOR_ARITHMETIC "#include <arm_neon.h>\nint main() { float16x8_t _a = vdupq_n_f16(1); volatile float16x8_t _b = vaddq_f16(_a, _a); return 0; }")
+                endif()
 
                 list(APPEND ARCH_FLAGS "${ARM_NATIVE_FLAG}${ARM_NATIVE_FLAG_FIX}")
             else()

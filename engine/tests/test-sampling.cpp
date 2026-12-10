@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "llama.h"
+#include "sampling.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -305,6 +306,341 @@ static void test_perf() {
     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
 }
 
+static void test_pure_greedy_fast_path() {
+    auto make_greedy = []() {
+        common_params_sampling p;
+        p.temp  = 0.0f;
+        p.top_k = 20;
+        p.top_p = 0.95f;
+        p.min_p = 0.05f;
+        return p;
+    };
+
+    // Eligible pure greedy configurations
+    {
+        const common_params_sampling p = make_greedy();
+        GGML_ASSERT(common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.temp = -1.0f;
+        GGML_ASSERT(common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.top_k    = 1;
+        p.top_p    = 0.0f;
+        p.min_p    = 1.0f;
+        p.min_keep = 0;
+        GGML_ASSERT(common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.top_k = 0;
+        p.top_p = 1.0f;
+        p.min_p = 0.0f;
+        GGML_ASSERT(common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        // preserved_tokens only affects token-to-piece formatting, not logit sampling
+        auto p = make_greedy();
+        p.preserved_tokens = { 1, 2 };
+        GGML_ASSERT(common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.penalty_repeat = 1.2f;
+        p.penalty_last_n = 0;
+        GGML_ASSERT(common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.dry_multiplier     = 0.8f;
+        p.dry_penalty_last_n = 0;
+        GGML_ASSERT(common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.xtc_probability = 0.5f;
+        p.xtc_threshold   = 0.6f; // > 0.5 disables XTC
+        GGML_ASSERT(common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.reasoning_budget_start  = { 1 };
+        p.reasoning_budget_end    = { 2 };
+        p.reasoning_budget_tokens = -1;
+        p.grammar_lazy            = false;
+        GGML_ASSERT(common_sampler_params_is_pure_greedy(p));
+    }
+
+    // Fallback (must return false)
+    {
+        common_params_sampling p; // default temp = 0.8f
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.temp = 0.01f;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.dynatemp_range = 0.5f;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.penalty_repeat = 1.1f;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.penalty_freq = 0.1f;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.penalty_present = 0.1f;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.dry_multiplier = 0.8f;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.xtc_probability = 0.5f;
+        p.xtc_threshold   = 0.1f;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.typ_p = 0.9f;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.top_n_sigma = 1.0f;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.logit_bias.push_back({ 0, -INFINITY });
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.n_probs = 1;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.mirostat = 1;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, "root ::= \"a\"");
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.grammar_triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "call", 0 });
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.reasoning_budget_start  = { 1 };
+        p.reasoning_budget_end    = { 2 };
+        p.reasoning_budget_tokens = 32;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.reasoning_budget_start  = { 1 };
+        p.reasoning_budget_end    = { 2 };
+        p.reasoning_budget_tokens = -1;
+        p.grammar_lazy            = true;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.samplers = { COMMON_SAMPLER_TYPE_TOP_K }; // missing TEMPERATURE
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.samplers.push_back(COMMON_SAMPLER_TYPE_INFILL);
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.samplers.push_back(COMMON_SAMPLER_TYPE_ADAPTIVE_P);
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.temp = NAN;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.dynatemp_range = NAN;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.typ_p = NAN;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.xtc_probability = NAN;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.top_p = NAN;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+    {
+        auto p = make_greedy();
+        p.min_p = NAN;
+        GGML_ASSERT(!common_sampler_params_is_pure_greedy(p));
+    }
+
+    // Auto GPU greedy backend-sampling eligibility
+    {
+        const common_params_sampling p = make_greedy();
+        GGML_ASSERT(common_sampler_should_use_backend_greedy(p, /*is_speculative=*/false, /*output_dev_supports_exact_argmax=*/true));
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, /*is_speculative=*/true,  /*output_dev_supports_exact_argmax=*/true));
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, /*is_speculative=*/false, /*output_dev_supports_exact_argmax=*/false));
+    }
+    {
+        // Explicit opt-out (--no-backend-sampling / {"backend_sampling": false}) disables auto-enable
+        auto p = make_greedy();
+        p.backend_sampling          = false;
+        p.backend_sampling_disabled = true;
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, false, true));
+    }
+    {
+        // Explicit --backend-sampling on pure-greedy still prefers the 1-node greedy chain
+        auto p = make_greedy();
+        p.backend_sampling          = true;
+        p.backend_sampling_disabled = false;
+        GGML_ASSERT(common_sampler_should_use_backend_greedy(p, false, true));
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, true, true));
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, false, false));
+    }
+    {
+        // Non-greedy, n_probs, grammar, logit bias, and active penalties stay ineligible
+        common_params_sampling p_stoch;
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p_stoch, false, true));
+
+        auto p_probs = make_greedy();
+        p_probs.n_probs = 5;
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p_probs, false, true));
+
+        auto p_bias = make_greedy();
+        p_bias.logit_bias.push_back({ 2, -INFINITY });
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p_bias, false, true));
+
+        auto p_grmr = make_greedy();
+        p_grmr.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, "root ::= \"x\"");
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p_grmr, false, true));
+
+        auto p_pen = make_greedy();
+        p_pen.penalty_present = 0.2f;
+        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p_pen, false, true));
+    }
+    GGML_ASSERT(!common_sampler_is_pure_greedy(nullptr));
+
+    // Argmax edge cases: tie-breaking, negative logits, +/-0.0, +/-inf, NaN, all modulo-4 tails
+    auto run_greedy_ref = [](const std::vector<float> & logits) -> llama_token {
+        std::vector<llama_token_data> cur(logits.size());
+        for (size_t i = 0; i < logits.size(); ++i) {
+            cur[i] = { (llama_token) i, logits[i], 0.0f };
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler * g = llama_sampler_init_greedy();
+        llama_sampler_apply(g, &cur_p);
+        const llama_token id = cur_p.data[cur_p.selected].id;
+        llama_sampler_free(g);
+        return id;
+    };
+
+    auto run_chain_ref = [](const std::vector<float> & logits) -> llama_token {
+        std::vector<llama_token_data> cur(logits.size());
+        for (size_t i = 0; i < logits.size(); ++i) {
+            cur[i] = { (llama_token) i, logits[i], 0.0f };
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(chain, llama_sampler_init_top_k(20));
+        llama_sampler_chain_add(chain, llama_sampler_init_top_p(0.95f, 0));
+        llama_sampler_chain_add(chain, llama_sampler_init_min_p(0.05f, 0));
+        llama_sampler_chain_add(chain, llama_sampler_init_temp_ext(0.0f, 0.0f, 1.0f));
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(0));
+        llama_sampler_apply(chain, &cur_p);
+        const llama_token id = cur_p.data[cur_p.selected].id;
+        llama_sampler_free(chain);
+        return id;
+    };
+
+    const std::vector<std::vector<float>> edge_cases = {
+        { 42.0f },
+        { -100.0f, -5.5f, -5.25f, -99.0f, -5.25f, -10.0f },
+        { 3.0f, 3.0f, 3.0f, 3.0f, 3.0f, 3.0f, 3.0f },
+        { -1.0f, 2.0f, 2.0f, -1.0f, -1.0f, 2.0f },
+        { -1.0f, -1.0f, -1.0f, 5.0f, 5.0f, -1.0f, 5.0f },
+        { -1.0f, -0.0f, +0.0f, -1.0f, -1.0f },
+        { -1.0f, +0.0f, -0.0f, -1.0f, -1.0f },
+        { -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY },
+        { -INFINITY, 1.0f, INFINITY, INFINITY, 2.0f, INFINITY },
+        { NAN, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f },
+        { -1.0f, NAN, NAN, NAN, NAN, 7.0f, 6.0f, 5.0f, 4.0f },
+        { -1.0f, NAN, 2.0f, NAN, 3.0f, NAN, 9.0f, NAN, 8.0f },
+    };
+    for (const auto & v : edge_cases) {
+        const llama_token got = common_sampler_argmax(v.data(), (int) v.size());
+        const llama_token exp = run_greedy_ref(v);
+        GGML_ASSERT(got == exp);
+    }
+
+    // Distinct-max equivalence across block boundaries and > 1024 adaptive top_p bucket sort
+    const int sizes[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 63, 64, 65, 127, 128, 129, 2048 };
+    for (int n : sizes) {
+        for (int peak : { 0, n / 2, n - 1 }) {
+            std::vector<float> logits(n);
+            for (int i = 0; i < n; ++i) {
+                logits[i] = -20.0f + 0.001f * (float) ((i * 37) % n);
+            }
+            logits[peak] = -2.5f; // unique max, still negative
+            const llama_token got = common_sampler_argmax(logits.data(), n);
+            GGML_ASSERT(got == peak);
+            GGML_ASSERT(got == run_greedy_ref(logits));
+            GGML_ASSERT(got == run_chain_ref(logits));
+        }
+    }
+
+    // Multi-block NaN + tie-breaking across block boundaries (block size = 64)
+    {
+        std::vector<float> logits(200, -10.0f);
+        logits[63]  = NAN;
+        logits[64]  = NAN;
+        logits[65]  = 4.0f;
+        logits[128] = 4.0f;
+        logits[199] = 4.0f;
+        GGML_ASSERT(common_sampler_argmax(logits.data(), (int) logits.size()) == 65);
+        logits[0] = NAN;
+        GGML_ASSERT(common_sampler_argmax(logits.data(), (int) logits.size()) == 0);
+    }
+
+    printf("Pure greedy fast-path OK\n");
+}
+
 int main(void) {
     ggml_time_init();
 
@@ -391,6 +727,8 @@ int main(void) {
     test_sampler_queue(10000, "pmk", 100, 0.8f, 0.1f);
     test_sampler_queue(10000, "mkp", 100, 0.8f, 0.1f);
     test_sampler_queue(10000, "mpk", 100, 0.8f, 0.1f);
+
+    test_pure_greedy_fast_path();
 
     printf("OK\n");
 

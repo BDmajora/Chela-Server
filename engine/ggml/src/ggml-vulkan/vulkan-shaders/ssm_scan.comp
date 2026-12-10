@@ -33,6 +33,8 @@ layout(push_constant) uniform PushConstants {
     uint d_head;
     uint n_group;
     uint n_tok;
+    uint t_begin;
+    uint t_end;
 };
 
 float softplus(float x) {
@@ -76,12 +78,14 @@ void main() {
     float state[c_factor];
 
     [[unroll]] for (uint j = 0; j < c_factor; j++) {
-        state[j] = s0[s0_base_idx + SUBGROUP_SIZE * j + lane];
+        state[j] = t_begin != 0u
+            ? d[s_base_idx + SUBGROUP_SIZE * j + lane]
+            : s0[s0_base_idx + SUBGROUP_SIZE * j + lane];
     }
 
     float a = A[A_base_idx];
 
-    for (uint i = 0; i < n_tok; i++) {
+    for (uint i = t_begin; i < t_end; i++) {
         float dt_soft_plus = softplus(dt[dt_base_idx + i * stride_dt]);
 
         float state_sum = 0.0f;

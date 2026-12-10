@@ -59,6 +59,8 @@ extern "C" {
         void         (*clear)        (ggml_backend_buffer_t buffer, uint8_t value);
         // (optional) reset any internal state due to tensor initialization, such as tensor extras
         void         (*reset)        (ggml_backend_buffer_t buffer);
+        // (optional) notify the buffer when its usage changes
+        void         (*set_usage)    (ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage);
     };
 
     struct ggml_backend_buffer {
@@ -233,6 +235,76 @@ extern "C" {
         struct ggml_backend_reg_i iface;
         void * context;
     };
+
+    //
+    // Optional async KV-cache streaming interface (queried via get_proc_address)
+    //
+
+    #define GGML_BACKEND_KV_STREAM_PROC_NAME "ggml_backend_kv_stream_v1"
+    #define GGML_BACKEND_KV_PIN_HOST_PROC_NAME "ggml_backend_kv_pin_host_rw"
+    #define GGML_BACKEND_KV_UNPIN_HOST_PROC_NAME "ggml_backend_kv_unpin_host_rw"
+    #define GGML_BACKEND_KV_STREAM_VERSION 1
+    // Set when copy_h2d/patch_h2d write directly into host-accessible shared GPU memory
+    // from the CPU (e.g., unified-memory Metal/iGPU) rather than via a GPU compute stream.
+    #define GGML_BACKEND_KV_STREAM_FLAG_HOST_DIRECT (1u << 0)
+
+    struct ggml_backend_kv_stream_i {
+        uint32_t version;
+        uint32_t size;
+        uint32_t flags;
+
+        void * (*create)(ggml_backend_t compute_backend, ggml_backend_buffer_type_t buft);
+        void   (*destroy)(void * stream_ctx);
+
+        // Main thread: mark that work on compute_backend reading a ring slot has been queued.
+        // Returns a non-zero release token, or 0 on failure.
+        uint64_t (*record_release)(void * stream_ctx, ggml_backend_t compute_backend);
+
+        // Worker thread: order subsequent copy_h2d calls after the release token's GPU work.
+        bool (*wait_release)(void * stream_ctx, uint64_t release_token);
+
+        // Worker thread: copy [src, src + nbytes) into dst at byte offset dst_off.
+        // If wait_host_read is NULL, src must no longer be accessed after copy_h2d returns true.
+        bool (*copy_h2d)(void * stream_ctx, struct ggml_tensor * dst, size_t dst_off,
+                         const void * src, size_t nbytes);
+
+        // Worker thread: mark completion of preceding copy_h2d calls. Returns non-zero token or 0.
+        uint64_t (*record_ready)(void * stream_ctx);
+
+        // Main thread: order compute_backend after the ready token's copies.
+        bool (*wait_ready)(void * stream_ctx, ggml_backend_t compute_backend, uint64_t ready_token);
+
+        // Main thread (optional): wait until host source reads for ready_token have completed so
+        // the CPU may safely mutate host KV rows (e.g. SET_ROWS). No-op when copy_h2d staged via
+        // a bounce buffer or copied synchronously.
+        bool (*wait_host_read)(void * stream_ctx, uint64_t ready_token);
+
+        // Main thread: copy [src, src + nbytes) into dst at byte offset dst_off, ordered on
+        // compute_backend before subsequent compute work.
+        bool (*patch_h2d)(void * stream_ctx, ggml_backend_t compute_backend,
+                          struct ggml_tensor * dst, size_t dst_off,
+                          const void * src, size_t nbytes);
+
+        // Main thread (while worker is idle): drain internal copy stream and reset tokens.
+        void (*synchronize)(void * stream_ctx);
+    };
+
+    typedef const struct ggml_backend_kv_stream_i * (*ggml_backend_kv_stream_get_fn)(void);
+    typedef bool (*ggml_backend_kv_pin_host_fn)(ggml_backend_dev_t dev, void * buffer, size_t size);
+    typedef void (*ggml_backend_kv_unpin_host_fn)(ggml_backend_dev_t dev, void * buffer);
+
+    // Optional eager host-staged async H2D copy ordered on backend's compute stream.
+    // Implementations must copy [src, src + nbytes) out before returning true so the caller may
+    // immediately overwrite or free src, and must order the device write on backend's compute
+    // stream after prior work and before subsequent work. Returns false without modifying dst if
+    // the backend declines the transfer (e.g. size exceeds staging cap or unsupported buffer).
+    #define GGML_BACKEND_STAGE_H2D_PROC_NAME "ggml_backend_stage_h2d"
+    typedef bool (*ggml_backend_stage_h2d_fn)(
+        ggml_backend_t backend, struct ggml_tensor * dst, size_t dst_off,
+        const void * src, size_t nbytes);
+
+    // Internal helper implemented by ggml-backend-meta.cpp for querying tensor limits on meta devices.
+    bool ggml_backend_meta_dev_shader_tensor_limit(ggml_backend_dev_t device, size_t * limit);
 
     // Add backend dynamic loading support to the backend
 

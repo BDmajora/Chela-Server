@@ -105,6 +105,7 @@ class ServerProcess:
     no_cache_idle_slots: bool = False
     log_path: str | None = None
     webui_mcp_proxy: bool = False
+    extra_args: tuple[str, ...] = ()
 
     # session variables
     process: subprocess.Popen | None = None
@@ -244,6 +245,7 @@ class ServerProcess:
         if self.webui_mcp_proxy:
             server_args.append("--webui-mcp-proxy")
 
+        server_args.extend(self.extra_args)
         args = [str(arg) for arg in [server_path, *server_args]]
         print(f"tests: starting server with: {' '.join(args)}")
 

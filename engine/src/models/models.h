@@ -74,6 +74,66 @@ struct llm_build_delta_net_base : public llm_graph_context {
                 ggml_tensor * b,
                 ggml_tensor * s,
                         int   il);
+
+    // Whether the ubatch leaves the rollback planes of its states behind: a decode step of 2 .. 1 + n_rs_seq tokens of
+    // a sequence (a draft's verification), as llama_memory_recurrent::keeps_planes counts them.
+    bool keeps_planes() const;
+
+    // The conv states after the ubatch's earlier tokens, into planes 1 .. n - 1 of `states_all` (plane j: j tokens
+    // back from its end); the caller writes plane 0. A row of `states_all` is state_cols x channels of conv_input.
+    void build_conv_planes(
+        llm_graph_input_rs * inp,
+               ggml_tensor * states_all,
+               ggml_tensor * conv_input,
+                   int64_t   state_cols,
+                   int64_t   channels) const;
+
+    // The states after the ubatch's tokens into planes n - 1 .. 0 of `states_all` (plane j: j tokens back from its
+    // end), written in place by one ggml_gated_delta_net_planes call, which runs each token as a one-token call of the
+    // op does: the output, and no new state (nullptr), as the planes hold it. Where the op cannot write the cache in
+    // place, build_delta_net one token at a time with the states after the earlier tokens copied into planes
+    // 1 .. n - 1, the new state returned for the caller to write into plane 0.
+    std::pair<ggml_tensor *, ggml_tensor *> build_delta_net_planes(
+        llm_graph_input_rs * inp,
+               ggml_tensor * states_all,
+               ggml_tensor * q,
+               ggml_tensor * k,
+               ggml_tensor * v,
+               ggml_tensor * g,
+               ggml_tensor * b,
+               ggml_tensor * s,
+                       int   il);
+
+    // For a ubatch that keeps a requested state (llm_graph_input_rs::keep, the number k of its tokens before the
+    // requested place, see llama_state_seq_keep_at): the delta net on tokens [0, k) from the state the ubatch starts
+    // with, the state after them copied into the memory's kept row, and the delta net on [k, n) from that state, the
+    // outputs joined. The layers around it take the whole ubatch, so its experts are read once. Otherwise
+    // build_delta_net. The ubatch holds one sequence.
+    std::pair<ggml_tensor *, ggml_tensor *> build_delta_net_keep(
+        llm_graph_input_rs * inp,
+               ggml_tensor * q,
+               ggml_tensor * k,
+               ggml_tensor * v,
+               ggml_tensor * g,
+               ggml_tensor * b,
+               ggml_tensor * s,
+                       int   il);
+
+    // For such a ubatch, the conv history after its first k tokens, the last state_cols inputs before token k (columns
+    // k .. k + state_cols - 1 of conv_input), copied into dst_keep (or the memory's kept r_keep row).
+    void build_conv_keep_at(
+        llm_graph_input_rs * inp,
+               ggml_tensor * dst_keep,
+               ggml_tensor * conv_input,
+                   int64_t   state_cols,
+                   int64_t   channels) const;
+
+    void build_conv_keep(
+        llm_graph_input_rs * inp,
+               ggml_tensor * conv_input,
+                   int64_t   state_cols,
+                   int64_t   channels,
+                       int   il) const;
 };
 
 struct llm_build_rwkv6_base : public llm_graph_context {
@@ -238,12 +298,14 @@ private:
     ggml_tensor * build_attention_tail(ggml_tensor * out, ggml_tensor * inp_pos, int64_t nt, int il) const;
     ggml_tensor * build_indexer_mask(llm_graph_input_dsv4 * inp_dsv4, const llm_graph_input_dsv4::comp_input & inp_comp,
                                      ggml_tensor * qr, ggml_tensor * cur, ggml_tensor * inp_pos, int64_t * n_top_k,
-                                     int il) const;
+                                     bool use_sparse_idx, int il) const;
     ggml_tensor * build_attention_v41(llm_graph_input_dsv4 * inp_dsv4, ggml_tensor * cur, ggml_tensor * inp_pos, int il) const;
 
-    // top-k masks published by the index sources of this graph, for the layers that read them
+    // top-k masks (dense F16 or compact I32 sparse indices) published by index sources for reader layers
     mutable std::array<ggml_tensor *, LLAMA_MAX_LAYERS> top_k_masks = {};
     mutable std::array<int64_t, LLAMA_MAX_LAYERS>       top_k_counts = {};
+    // true for index source layers whose entire source+reader group supports direct I32 sparse indices
+    std::array<bool, LLAMA_MAX_LAYERS>                  sparse_idx_sources = {};
     // the candidate source's block scores for all queries of the ubatch, and the candidate blocks picked from them
     mutable ggml_tensor * candidate_scores = nullptr;
     mutable ggml_tensor * candidate_blocks = nullptr;
@@ -253,6 +315,20 @@ private:
 
 struct llm_build_deepseek : public llm_graph_context {
     llm_build_deepseek(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_dflash : public llm_graph_context {
+    llm_build_dflash(const llama_model & model, const llm_graph_params & params);
+private:
+    ggml_tensor * draft_output_rows(ggml_tensor * hidden);
+    ggml_tensor * build_dspark_input(const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings);
+    void          build_dspark_output(
+            const llama_model & model,
+            ggml_tensor * tokens,
+            ggml_tensor * hidden,
+            ggml_tensor * base,
+            ggml_tensor * confidence_hidden = nullptr,
+            ggml_tensor * recurrent_input = nullptr);
 };
 
 struct llm_build_dots1 : public llm_graph_context {
@@ -421,6 +497,47 @@ struct llm_build_jais2 : public llm_graph_context {
 
 struct llm_build_jamba : public llm_build_mamba_base {
     llm_build_jamba(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_kimi_k3 : public llm_build_delta_net_base {
+    llm_build_kimi_k3(const llama_model & model, const llm_graph_params & params);
+
+    const llama_model & model;
+
+    ggml_tensor * resi_stack = nullptr;
+
+    void res_push(ggml_tensor * cur, int64_t n_embd, int64_t n_tokens);
+    ggml_tensor * res_mix(ggml_tensor * cur, ggml_tensor * score_w, int64_t n_tokens, int il);
+
+    ggml_tensor * build_kda_layer(
+            ggml_tensor * cur,
+      const llama_layer & layer,
+    llm_graph_input_rs * inp_rs,
+                int64_t   d_conv,
+                int64_t   head_dim,
+                int64_t   n_head_kda,
+                int64_t   d_inner,
+                int64_t   n_seq_tokens,
+                int64_t   n_seqs,
+                    int   il);
+
+    ggml_tensor * build_mla_layer(
+            ggml_tensor * cur,
+      const llama_layer & layer,
+    llm_graph_input_attn_k * inp_attn_k,
+    llm_graph_input_attn_kv * inp_attn_kv,
+                int64_t   n_embd_head_k_mla,
+                int64_t   n_embd_head_v_mla,
+                int64_t   kv_lora_rank,
+                int64_t   n_embd_head_qk_rope,
+                int64_t   n_embd_head_qk_nope,
+                  float   kq_scale,
+                    int   il);
+
+    ggml_tensor * build_latent_moe(
+            ggml_tensor * cur,
+      const llama_layer & layer,
+                    int   il);
 };
 
 struct llm_build_kimi_linear : public llm_build_delta_net_base {
@@ -801,6 +918,7 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
                     ggml_tensor * w_down,
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
+                    ggml_tensor * w_down_inject,
                     ggml_tensor ** inject,
                             int   il);
 
@@ -864,6 +982,7 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
         ggml_tensor * build_conv_state_at(
              llm_graph_input_rs * inp,
                     ggml_tensor * conv_states_all,
+                    ggml_tensor * conv_keep,
                     ggml_tensor * x,
                         int64_t   state_cols,
                         int64_t   channels,
@@ -875,6 +994,31 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
                     ggml_tensor * hidden,
                             int   il);
 
+        // the MTP head's block input from the tokens' embeddings and the hidden states before them, [n_embd, hc, T]
+        ggml_tensor * build_mtp_input(
+                    ggml_tensor * embd,
+                    ggml_tensor * h,
+                            int   il);
+
+        // the hidden state of each token's previous position, [n_embd_h, T], from the model's rows of the ubatch
+        ggml_tensor * build_mtp_h_prev(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * h_all,
+                            int   il);
+
+        // the MTP head's attention cache rows of the ubatch's tokens
+        void build_mtp_cache(
+     llm_graph_input_mem_hybrid * inp,
+                    ggml_tensor * embd,
+                    ggml_tensor * h_all,
+                    ggml_tensor * inp_pos,
+                            int * sections);
+
+        // an MTP draft step (LLM_GRAPH_TYPE_DECODER_MTP)
+        void build_mtp_draft(
+                    ggml_tensor * embd,
+                            int * sections);
+
         // returns pair of qkv, z
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
                     ggml_tensor * input,
@@ -882,4 +1026,345 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
 
         const llama_model & model;
 
+};
+
+struct llm_build_ergo : public llm_graph_context {
+    llm_build_ergo(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_kimi_k31 : public llm_build_delta_net_base {
+    llm_build_kimi_k31(const llama_model & model, const llm_graph_params & params);
+
+    const llama_model & model;
+
+    ggml_tensor * resi_stack = nullptr;
+
+    void res_push(ggml_tensor * cur, int64_t n_embd, int64_t n_tokens);
+    ggml_tensor * res_mix(ggml_tensor * cur, ggml_tensor * score_w, int64_t n_tokens, int il);
+
+    ggml_tensor * build_kda_conv1d(
+        llm_graph_input_rs * inp_rs,
+              ggml_tensor * conv_states_all,
+              ggml_tensor * conv_state_all,
+                  int64_t   qkv,
+              ggml_tensor * projected,
+              ggml_tensor * conv_w,
+                  int64_t   d_conv,
+                  int64_t   head_dim,
+                  int64_t   n_head_kda,
+                  int64_t   n_seq_tokens,
+                  int64_t   n_seqs);
+
+    ggml_tensor * build_kda_layer(
+              ggml_tensor * cur,
+        const llama_layer & layer,
+        llm_graph_input_rs * inp_rs,
+                  int64_t   d_conv,
+                  int64_t   head_dim,
+                  int64_t   n_head_kda,
+                  int64_t   d_inner,
+                  int64_t   n_seq_tokens,
+                  int64_t   n_seqs,
+                      int   il);
+
+    struct dsa_out {
+        ggml_tensor * out;
+        ggml_tensor * sel;
+    };
+
+    ggml_tensor * build_top_k_mask(
+              ggml_tensor * kq_mask,
+              ggml_tensor * top_k,
+                      int   il) const;
+
+    dsa_out build_dsa_layer(
+              ggml_tensor * cur,
+        const llama_layer & layer,
+        const llama_kv_cache_context * mctx_idx,
+        llm_graph_input_attn_k * inp_attn,
+              ggml_tensor * prev_sel,
+                  int64_t   n_embd_head_k_mla,
+                  int64_t   kv_lora_rank,
+                  int64_t   n_embd_head_qk_rope,
+                  int64_t   n_embd_head_qk_nope,
+                    float   kq_scale,
+                      int   il);
+
+    ggml_tensor * build_latent_moe(
+              ggml_tensor * cur,
+        const llama_layer & layer,
+                  int64_t   n_embd_latent,
+                      int   il);
+};
+
+struct llm_build_bailingmoe3 : public llm_build_delta_net_base {
+    llm_build_bailingmoe3(const llama_model & model, const llm_graph_params & params);
+
+    const llama_model & model;
+
+    ggml_tensor * build_causal_conv1d(
+        llm_graph_input_rs * inp_rs,
+              ggml_tensor * conv_states_all,
+              ggml_tensor * conv_state_all,
+                  int64_t   qkv,
+              ggml_tensor * projected,
+              ggml_tensor * conv_w,
+                  int64_t   d_conv,
+                  int64_t   head_dim,
+                  int64_t   n_head,
+                  int64_t   n_seq_tokens,
+                  int64_t   n_seqs);
+};
+
+struct llm_build_cohere2moe : public llm_graph_context {
+    llm_build_cohere2moe(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_minicpm5_moe : public llm_graph_context {
+    llm_build_minicpm5_moe(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_hy_v3 : public llm_graph_context {
+    llm_build_hy_v3(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_deepseek32 : public llm_graph_context {
+    llm_build_deepseek32(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_mistral_large4 : public llm_graph_context {
+    llm_build_mistral_large4(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_hy_v4 : public llm_graph_context {
+    llm_build_hy_v4(const llama_model & model, const llm_graph_params & params);
+
+    const llama_model & model;
+
+    struct hc_pre {
+        ggml_tensor * cur;
+        ggml_tensor * post;
+    };
+
+    hc_pre build_hc_pre(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base,
+            int il) const;
+
+    ggml_tensor * build_hc_post(
+            ggml_tensor * x,
+            ggml_tensor * residual,
+            ggml_tensor * post,
+            int il) const;
+
+    ggml_tensor * build_hc_head(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base) const;
+
+    ggml_tensor * build_attention(
+            llm_graph_input_attn_k * inp_attn,
+            ggml_tensor * cur,
+            ggml_tensor * inp_pos,
+            float kq_scale,
+            int il) const;
+
+    ggml_tensor * build_indexer_top_k(
+            llm_graph_input_attn_k_dsa * inp_attn_dsa,
+            ggml_tensor * cur,
+            ggml_tensor * qr,
+            ggml_tensor * inp_pos,
+            int il) const;
+
+    struct attn_dsa {
+        ggml_tensor * cur;
+        ggml_tensor * top_k;
+    };
+
+    attn_dsa build_attention_dsa(
+            llm_graph_input_attn_k_dsa * inp_attn_dsa,
+            ggml_tensor * cur,
+            ggml_tensor * inp_pos,
+            ggml_tensor * last_top_k,
+            float kq_scale,
+            int il) const;
+};
+
+struct llm_build_deepseek4 : public llm_graph_context {
+    llm_build_deepseek4(const llama_model & model, const llm_graph_params & params);
+
+    const llama_model & model;
+
+private:
+    struct hc_pre {
+        ggml_tensor * cur;
+        ggml_tensor * post;
+        ggml_tensor * comb;
+    };
+
+    struct hc_mixes {
+        ggml_tensor * pre;
+        ggml_tensor * post;
+        ggml_tensor * comb;
+    };
+
+    ggml_tensor * build_hc_mean(ggml_tensor * x) const;
+    ggml_tensor * build_hc_pre(ggml_tensor * x, ggml_tensor * weights, int il) const;
+    ggml_tensor * build_hc_sinkhorn(ggml_tensor * comb, int il) const;
+    hc_pre        build_hc_pre(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale, ggml_tensor * hc_base, int il) const;
+    hc_mixes      build_hc_mixes(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale, ggml_tensor * hc_base, int il) const;
+    ggml_tensor * build_hc_post(ggml_tensor * x, ggml_tensor * residual, ggml_tensor * post, ggml_tensor * comb, int il) const;
+    ggml_tensor * build_hc_head(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale, ggml_tensor * hc_base) const;
+
+    ggml_tensor * build_hca_compressed_kv_from_state(
+            ggml_tensor * kv_state,
+            ggml_tensor * score_state,
+            ggml_tensor * state_read_idxs,
+            ggml_tensor * comp_pos,
+            ggml_tensor * norm,
+            int64_t n_embd_head,
+            const char * name,
+            int il) const;
+
+    ggml_tensor * build_overlap_compressed_kv_from_state(
+            ggml_tensor * kv_state,
+            ggml_tensor * score_state,
+            ggml_tensor * state_read_idxs,
+            ggml_tensor * comp_pos,
+            ggml_tensor * norm,
+            int64_t ratio,
+            int64_t n_embd_head,
+            const char * name,
+            int il) const;
+
+    ggml_tensor * build_lid_top_k(
+            llm_graph_input_dsv4 * inp_dsv4,
+            ggml_tensor * qr,
+            ggml_tensor * cur,
+            ggml_tensor * inp_pos,
+            int il) const;
+
+    ggml_tensor * build_top_k_mask(
+            ggml_tensor * kq_mask,
+            ggml_tensor * top_k,
+            const char * name,
+            int il) const;
+
+    ggml_tensor * build_csa_lid_attention(
+            llm_graph_input_dsv4 * inp_dsv4,
+            llm_graph_input_dsv4_raw * inp_attn,
+            ggml_tensor * q,
+            ggml_tensor * kv,
+            ggml_tensor * qr,
+            ggml_tensor * cur,
+            ggml_tensor * inp_pos,
+            ggml_tensor * sinks,
+            float kq_scale,
+            int il) const;
+
+    ggml_tensor * build_hca_attention(
+            llm_graph_input_dsv4 * inp_dsv4,
+            llm_graph_input_dsv4_raw * inp_attn,
+            ggml_tensor * q,
+            ggml_tensor * kv,
+            ggml_tensor * sinks,
+            float kq_scale,
+            int il) const;
+
+    ggml_tensor * build_raw_attention(
+            llm_graph_input_dsv4_raw * inp_attn,
+            ggml_tensor * q,
+            ggml_tensor * kv,
+            ggml_tensor * sinks,
+            float kq_scale,
+            int il) const;
+
+    ggml_tensor * build_attention(
+            llm_graph_input_dsv4 * inp_dsv4,
+            ggml_tensor * cur,
+            ggml_tensor * inp_pos,
+            int il) const;
+
+    ggml_tensor * build_hash_moe_ffn(
+            ggml_tensor * cur,
+            const llama_layer & layer,
+            ggml_tensor * selected_experts,
+            int il) const;
+};
+
+class llama_memory_hybrid_idx_context;
+
+struct llm_build_glm5_next : public llm_build_delta_net_base {
+    llm_build_glm5_next(const llama_model & model, const llm_graph_params & params);
+
+    const llama_model & model;
+
+    class llm_graph_input_kpool;
+
+private:
+    struct hc_pre {
+        ggml_tensor * cur;
+        ggml_tensor * post;
+        ggml_tensor * comb;
+    };
+
+    struct dsa_out {
+        ggml_tensor * cur;
+        ggml_tensor * sel;
+    };
+
+    bool can_use_fused_top_k_mask(int64_t n_kv, int64_t n_pool, int64_t n_top_pool) const;
+
+    ggml_tensor * build_hc_mean(ggml_tensor * x) const;
+    ggml_tensor * build_hc_pre(ggml_tensor * x, ggml_tensor * weights, int il) const;
+    ggml_tensor * build_hc_sinkhorn(ggml_tensor * comb, int il) const;
+    hc_pre        build_hc_pre(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale, ggml_tensor * hc_base, int il) const;
+    ggml_tensor * build_hc_post(ggml_tensor * x, ggml_tensor * residual, ggml_tensor * post, ggml_tensor * comb, int il) const;
+
+    llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+
+    ggml_tensor * build_kda_conv1d(
+            llm_graph_input_rs * inp_rs,
+            ggml_tensor * conv_states_all,
+            ggml_tensor * conv_state_all,
+            int64_t qkv,
+            ggml_tensor * projected,
+            ggml_tensor * conv_w,
+            int64_t d_conv,
+            int64_t head_dim,
+            int64_t n_head_kda,
+            int64_t n_seq_tokens,
+            int64_t n_seqs);
+
+    ggml_tensor * build_kda_layer(
+            ggml_tensor * cur,
+            const llama_layer & layer,
+            llm_graph_input_rs * inp_rs,
+            int64_t d_conv,
+            int64_t head_dim,
+            int64_t n_head_kda,
+            int64_t d_inner,
+            int64_t n_seq_tokens,
+            int64_t n_seqs,
+            int il);
+
+    ggml_tensor * build_kpool_select(
+            ggml_tensor * cur,
+            ggml_tensor * qr,
+            const llama_layer & layer,
+            const llama_memory_hybrid_idx_context * mctx_hyb,
+            llm_graph_input_kpool * inp_kpool,
+            int il);
+
+    dsa_out build_dsa_layer(
+            ggml_tensor * cur,
+            const llama_layer & layer,
+            const llama_memory_hybrid_idx_context * mctx_hyb,
+            llm_graph_input_attn_k * inp_attn,
+            llm_graph_input_kpool * inp_kpool,
+            ggml_tensor * prev_sel,
+            int il);
 };

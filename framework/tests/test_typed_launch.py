@@ -1,26 +1,33 @@
 """Typed preparation/ownership contracts; synthetic metadata is not GPU evidence."""
 
+import argparse
 import json
+import os
+import re
+import sys
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from test_engine_runtime import Effects, Owner, policy
-from test_gguf_alias import fixture as gguf_fixture
-from test_strategy_inputs import Q8_0, deepseek_like, moe, muse_like, write_gguf
+from test_strategy_inputs import F32, Q8_0, deepseek_like, moe, muse_like, recorded_facts
 
-from inferssd.cli import main
-from inferssd.configuration.derive import Selection, SelectionConflict, selection
 from inferssd.configuration.settings import parse
 from inferssd.engine import runtime
+from inferssd.launch import typed_command
 from inferssd.launch.prepare import prepare
 from inferssd.launch.recorded import RecordedArtifacts
 from inferssd.launch.typed import LaunchSpec, reject_legacy_environment, resolve_typed
+from inferssd.launch.typed_command import main
 from inferssd.launch.types import LaunchInput, Threads
-from inferssd.loop.typed_controller import TypedController
-from inferssd.source import gguf_alias
+
+
+def model_file(path, host, tensors, kv):
+    """PATH, a model file whose facts, the engine's of TENSORS and KV, HOST records."""
+    path.write_bytes(b"GGUF")
+    host["model_facts"] = recorded_facts(tensors, kv, path=str(path))
+    return str(path)
 
 
 def setup(tmp_path, platform="linux", automatic=False):
@@ -32,12 +39,6 @@ def setup(tmp_path, platform="linux", automatic=False):
     binary.parent.mkdir()
     binary.write_text("must never execute")
     binary.chmod(0o755)
-    model = root / "model.gguf"
-    tensors = [
-        (f"blk.0.ffn_{role}_exps.weight", (32, 32, 256), 8, i * 278528)
-        for i, role in enumerate(("up", "gate", "down"))
-    ]
-    gguf_fixture(model, tensors=tensors, payload=3 * 278528)
     settings = root / "input.ssd"
     source = root / "provided.tsv"
     source.write_text("explicit source fixture; resolver does not validate payloads")
@@ -45,29 +46,32 @@ def setup(tmp_path, platform="linux", automatic=False):
     if not automatic:
         text += "expert.source=" + json.dumps([str(source)]) + " # provided index\n"
     settings.write_text(text)
-    spec = LaunchSpec(str(model), 8080, str(settings), (("prefetch.depth", "2"),), str(binary))
     host = {
-        "platform_system": "Linux" if platform == "linux" else "Darwin",
+        "platform_system": {"linux": "Linux", "darwin": "Darwin", "windows": "Windows"}[platform],
         "platform_machine": "arm64",
         "euid": 0,
         "cgroup_v2": True,
         "gpu_available": True,
         "gpu_processes": "",
+        "engine_gpu_backends": ["Metal"] if platform == "darwin" else ["CUDA"],
     }
+    tensors = [(f"blk.0.ffn_{r}_exps.weight", (32, 32, 256), Q8_0) for r in ("up", "gate", "down")]
+    tensors.append(("blk.0.attn_norm.weight", (32,), F32))
+    model = model_file(root / "model.gguf", host, tensors, {})
+    spec = LaunchSpec(model, 8080, str(settings), (("prefetch.depth", "2"),), str(binary))
     inputs = LaunchInput(str(root), (("PATH", "/bin"), ("PRIVATE_TOKEN", "never-persist")))
     out = tmp_path / "run"
     out.mkdir()
-    seen = []
+    adapter = RecordedArtifacts(inputs, host)
+    return inputs, spec, host, adapter, out
 
-    def indexer(command):
-        assert command[:4] == ["metadata-python", "-I", "-m", "inferssd.source.gguf_alias"]
-        seen.append(command)
-        assert gguf_alias.main(command[4:]) == 0
 
-    adapter = RecordedArtifacts(
-        inputs, host, run=indexer, replace=lambda a, b: Path(a).replace(b), python="metadata-python"
-    )
-    return inputs, spec, host, adapter, out, seen
+def session(variables, home):
+    """VARIABLES as this process's whole environment, for a user whose home is HOME.
+
+    POSIX finds the home directory without the environment; Windows reads USERPROFILE.
+    """
+    return {**dict(variables), "USERPROFILE": str(home)}
 
 
 def resolve(inputs, spec, adapter, out, platform="linux", configured=None):
@@ -88,7 +92,7 @@ def resolve(inputs, spec, adapter, out, platform="linux", configured=None):
 
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
 def test_settings_file_and_cli_provenance_reach_native_argv(tmp_path, platform):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path, platform)
+    inputs, spec, _, adapter, out = setup(tmp_path, platform)
     result = resolve(inputs, spec, adapter, out, platform)
     assert result.code == 0 and not result.assigned_environment
     assert "--ssd-settings" in result.argv and "--ssd-telemetry" in result.argv
@@ -122,7 +126,7 @@ def test_settings_file_and_cli_provenance_reach_native_argv(tmp_path, platform):
     ],
 )
 def test_repo_adapter_prefers_preset_build_directories(tmp_path, platform, present, chosen):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path, platform)
+    inputs, spec, _, adapter, out = setup(tmp_path, platform)
     for name in present:
         binary = Path(inputs.repo) / name / "bin/inferssd-server"
         binary.parent.mkdir(parents=True)
@@ -137,23 +141,77 @@ def test_repo_adapter_prefers_preset_build_directories(tmp_path, platform, prese
     "platform,first", [("linux", "build-linux-cuda"), ("darwin", "build-macos-metal")]
 )
 def test_repo_adapter_reports_the_preset_build_when_none_exists(tmp_path, platform, first):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path, platform)
-    missing = "missing server executable: .*/" + first + "/bin/inferssd-server"
+    inputs, spec, _, adapter, out = setup(tmp_path, platform)
+    missing = "missing server executable: .*" + re.escape(
+        os.sep + os.path.join(first, "bin", "inferssd-server")
+    )
     with pytest.raises(ValueError, match=missing):
         resolve(inputs, replace(spec, binary=None), adapter, out, platform)
 
 
-def test_auto_alias_uses_real_strict_header_indexer(tmp_path):
-    inputs, spec, _, adapter, out, calls = setup(tmp_path, automatic=True)
+def test_the_engine_reads_the_experts_from_the_model_files_by_default(tmp_path):
+    inputs, spec, _, adapter, out = setup(tmp_path, automatic=True)
     result = resolve(inputs, spec, adapter, out)
-    assert result.code == 0 and len(calls) == 1
+    assert result.code == 0
     value = parse((out / "settings.ssd").read_text(), str(out / "settings.ssd"))
-    alias = Path(value.at("expert.source").value[0])
-    rows = alias.read_text().splitlines()
-    assert "--n-experts" not in calls[0]  # the expert count comes from the model
-    assert len(rows) == 1 + 3 * 256 and "source_path" in rows[0]
-    assert str(Path(spec.model)) in rows[-1]
-    assert "source=generated" in value.at("expert.source").receipt
+    assert value.at("expert.source").value == (str(Path(spec.model).resolve()),)
+    assert "source=model" in value.at("expert.source").receipt
+    assert not (out / "artifacts").exists()  # no index is built
+
+
+def test_extra_shards_reach_the_facts_and_the_server(tmp_path):
+    # A model whose per-layer embedding table lies apart from it: the engine, given the table as
+    # a --shard, names it among the files the model loads from, and so does the launch.
+    inputs, spec, host, adapter, out = setup(tmp_path, automatic=True)
+    table = tmp_path / "tables" / "engram table.gguf"
+    table.parent.mkdir()
+    table.write_bytes(b"GGUF")
+    facts = dict(host["model_facts"], paths=[spec.model, str(table)])
+    host["model_facts"] = facts
+    asked = []
+
+    def observe(fact):
+        asked.append(fact)
+        return adapter(fact)
+
+    values = (str(table), "a.gguf,b.gguf")
+    result = resolve(inputs, replace(spec, shards=values), observe, out)
+    assert result.code == 0
+    binary = next(fact.arguments[0] for fact in asked if fact.name == "model_facts")
+    assert [fact.arguments for fact in asked if fact.name == "model_facts"] == [
+        (binary, spec.model, *values)
+    ]
+    start = result.argv.index("-m")
+    assert list(result.argv[start : start + 6]) == ["-m", spec.model] + [
+        "--shard",
+        values[0],
+        "--shard",
+        values[1],
+    ]
+    value = parse((out / "settings.ssd").read_text(), str(out / "settings.ssd"))
+    assert value.at("expert.source").value == (spec.model, str(table))
+
+    table.unlink()
+    with pytest.raises(ValueError, match="missing GGUF file: .*engram table.gguf"):
+        resolve(inputs, replace(spec, shards=values), adapter, tmp_path / "other")
+
+
+@pytest.mark.parametrize("option", ["--shard", "--ple", "--ple=t.gguf", "--shard=t.gguf"])
+def test_extra_shards_are_a_typed_launch_option(tmp_path, option):
+    inputs, spec, _, adapter, out = setup(tmp_path)
+    with pytest.raises(ValueError, match="explicit typed launch options"):
+        resolve(replace(inputs, extra=(option, "t.gguf")), spec, adapter, out)
+
+
+def test_the_launch_command_takes_extra_shards_as_given():
+    parser = argparse.ArgumentParser()
+    typed_command.add_arguments(parser)
+    args = parser.parse_args(
+        ["--dry-run", "--model", "m.gguf", "--runtime-policy", "p.json"]
+        + ["--ple", "t.gguf", "--shard", 'a.gguf,"b,c.gguf"']
+    )
+    assert args.shards == ["t.gguf", 'a.gguf,"b,c.gguf"']
+    assert typed_command.specification(args).shards == ("t.gguf", 'a.gguf,"b,c.gguf"')
 
 
 @pytest.mark.parametrize(
@@ -180,7 +238,7 @@ def test_retired_inputs_fail_by_name_without_value(name):
     ],
 )
 def test_cannot_override_index_model_or_owned_listener(tmp_path, extra):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
+    inputs, spec, _, adapter, out = setup(tmp_path)
     with pytest.raises(ValueError, match="explicit typed"):
         resolve(replace(inputs, extra=extra), spec, adapter, out)
     assert not (out / "settings.ssd").exists()
@@ -189,33 +247,79 @@ def test_cannot_override_index_model_or_owned_listener(tmp_path, extra):
 @pytest.mark.parametrize(
     "fact,value,message",
     [
-        ("systemd", False, "systemd is required"),
         ("cgroup_v2", False, "cgroup v2"),
         ("gpu_available", False, "nvidia-smi"),
     ],
 )
 def test_resource_preparation_refuses_before_materialized_settings(tmp_path, fact, value, message):
-    inputs, spec, host, _, out, _ = setup(tmp_path)
+    inputs, spec, host, _, out = setup(tmp_path)
     host[fact] = value
-    adapter = RecordedArtifacts(
-        inputs,
-        host,
-        run=lambda _: pytest.fail("no index"),
-        replace=lambda *_: None,
-        python="unused",
-    )
+    adapter = RecordedArtifacts(inputs, host)
     with pytest.raises(ValueError, match=message):
         resolve(inputs, spec, adapter, out)
     assert not (out / "settings.ssd").exists()
 
 
-def test_runtime_uses_typed_resolution_and_keeps_owned_process_port(tmp_path, monkeypatch):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
+def test_without_systemd_the_bounded_cgroup_is_the_scope(tmp_path):
+    inputs, spec, host, _, out = setup(tmp_path)
+    host.update(systemd=False, scope_memory=[str(4 << 30), "0"])
+    result = resolve(inputs, spec, RecordedArtifacts(inputs, host), out)
+    assert result.code == 0 and result.scope == () and result.argv
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        ["max", "0"],  # no --memory
+        [str(4 << 30), "max"],  # --memory-swap -1
+        [str(4 << 30), str(4 << 30)],  # --memory without --memory-swap
+        [str(2 << 30), "0"],  # a budget the container does not hold
+        ["", ""],  # cgroup v1, or no memory controller
+    ],
+)
+def test_without_systemd_an_unbounded_cgroup_is_refused(tmp_path, limits):
+    inputs, spec, host, _, out = setup(tmp_path)
+    host.update(systemd=False, scope_memory=limits)
+    with pytest.raises(ValueError, match="set --memory and --memory-swap to the same size"):
+        resolve(inputs, spec, RecordedArtifacts(inputs, host), out)
+    assert not (out / "settings.ssd").exists()
+
+
+def test_an_unbounded_cgroup_is_refused_before_the_strategy_runs(tmp_path):
+    # The strategy may run the engine (a decode probe loads the model): refuse first.
+    inputs, spec, host, _, out = setup(tmp_path)
+    host.update(systemd=False, scope_memory=["max", "0"])
+    recorded, asked = RecordedArtifacts(inputs, host), []
+
+    def observe(fact):
+        asked.append(fact.name)
+        return recorded(fact)
+
+    with pytest.raises(ValueError, match="--memory-swap"):
+        resolve(inputs, replace(spec, strategy=True), observe, out)
+    assert not {"machine_characteristics", "runtime_facts", "decode_probe"} & set(asked)
+
+
+@pytest.mark.parametrize(
+    "host,address",
+    [("127.0.0.1", "127.0.0.1"), ("0.0.0.0", "127.0.0.1"), ("127.0.0.2", "127.0.0.2")],
+)
+def test_runtime_uses_typed_resolution_and_keeps_owned_process_port(
+    tmp_path, monkeypatch, host, address
+):
+    inputs, spec, _, adapter, out = setup(tmp_path)
+    spec = replace(spec, host=host)
     effects = Effects()
     owner = Owner(effects)
     captured = {}
     monkeypatch.setattr(runtime, "LiveArtifacts", lambda *a, **kw: adapter)
-    monkeypatch.setattr(runtime, "NativeEffects", lambda: effects)
+
+    def native(at, *, bind_address=None):
+        captured["address"] = at
+        captured["bind_address"] = bind_address
+        return effects
+
+    monkeypatch.setattr(runtime, "NativeEffects", native)
 
     def owned(result, directory, execution_policy, *, reservation):
         assert execution_policy.platform == "linux"
@@ -239,6 +343,12 @@ def test_runtime_uses_typed_resolution_and_keeps_owned_process_port(tmp_path, mo
         configured=parse(Path(spec.settings_file).read_text(), spec.settings_file),
     )
     assert engine.ok and captured["result"].argv[1:3] == ("-m", spec.model)
+    argv = captured["result"].argv
+    assert (
+        argv[argv.index("--host") + 1] == host
+        and captured["address"] == address
+        and captured["bind_address"] == host
+    )
     env = dict(captured["result"].effective_environment)
     assert "INFERSSD_DEBUG" not in env  # controller observes JSONL without debug logging
     assert "GGML_KIMI_CPU_SINK_TRACE" not in env and "LLAMA_SERVER_PORT" not in env
@@ -246,9 +356,16 @@ def test_runtime_uses_typed_resolution_and_keeps_owned_process_port(tmp_path, mo
     assert effects.events[-1] == ("busy", 8080)
 
 
+@pytest.mark.parametrize("host", ["localhost", "::1", "127.0.1"])
+def test_launch_refuses_a_host_that_is_not_an_ipv4_address(tmp_path, host):
+    inputs, spec, _, adapter, out = setup(tmp_path)
+    with pytest.raises(ValueError, match="IPv4 address"):
+        resolve(inputs, replace(spec, host=host), adapter, out)
+
+
 def test_busy_port_refuses_before_claim_or_owner(tmp_path, monkeypatch):
     effects = Effects(busy=True)
-    monkeypatch.setattr(runtime, "NativeEffects", lambda: effects)
+    monkeypatch.setattr(runtime, "NativeEffects", lambda _address, **_kw: effects)
     value = runtime.Runtime(
         LaunchInput("/unused", ()),
         policy(tmp_path),
@@ -261,103 +378,19 @@ def test_busy_port_refuses_before_claim_or_owner(tmp_path, monkeypatch):
     assert effects.events == [("busy", 8080)]
 
 
-def test_measured_selection_changes_actual_typed_values_without_env_bridge():
-    model = SimpleNamespace(
-        P={"split": {"pf_k": 3, "tier_slot_bytes": 1024, "tier_base_bytes": 8192}},
-        caps={"split": 8},
-        ref="split",
-        dev={
-            "default_threads": 4,
-            "coresets": {"g1": {"cpus": [0, 1, 2]}, "g2": {"cpus": [3, 4]}},
-            "lanes": {"cpu": {"fixed_us": 12, "per_route_us": 3}, "copy_gbps": 7},
-        },
-        PF={"memory": {}},
-    )
-    base = parse()
-    chosen = selection(model, 4, "split", base, lambda: pytest.fail("measured count exists"))
-    # Decode takes the first two ggml threads, strictly placed on the fast CPUs 0 and 1.
-    assert chosen.threads == Threads(3, 3, (0, 1, 3))
-    settings = chosen.settings
-    assert settings.at("cpu.io_cpus").value == (2,)
-    assert settings.at("cpu.decode_participants").value == 2
-    assert settings.at("vram.max_slots").value == 4
-    assert settings.at("vram.budget").value == 4096
-    assert settings.at("prefetch.depth").value == 3
-    assert "source=planner" in settings.at("cpu.io_cpus").receipt
-    assert base.at("cpu.io_cpus").value == ()
-
-
-@pytest.mark.parametrize(
-    "placement,threads,io,participants",
-    [
-        ("all", Threads(3, 3), (), 0),
-        ("pin", Threads(2, 2, (0, 1)), (2,), 2),
-        ("split", Threads(3, 3, (0, 1, 3)), (2,), 2),
-    ],
-)
-def test_placements_choose_ggml_threadpools_beside_the_io_cpu(placement, threads, io, participants):
-    model = SimpleNamespace(
-        P={placement: {}},
-        caps={placement: 8},
-        ref=placement,
-        dev={"default_threads": 4, "coresets": {"g1": {"cpus": [0, 1, 2]}, "g2": {"cpus": [3, 4]}}},
-        PF={"memory": {}},
-    )
-    chosen = selection(model, 0, placement, parse(), lambda: 4)
-    assert chosen.threads == threads
-    assert chosen.settings.at("cpu.io_cpus").value == io
-    assert chosen.settings.at("cpu.decode_participants").value == participants
-
-
-def test_split_refuses_a_fast_group_above_the_lowest_compute_cpus():
-    model = SimpleNamespace(
-        P={"split": {}},
-        caps={"split": 8},
-        ref="split",
-        dev={"default_threads": 5, "coresets": {"g1": {"cpus": [2, 3, 4]}, "g2": {"cpus": [0, 1]}}},
-        PF={"memory": {}},
-    )
-    with pytest.raises(ValueError, match="lowest compute CPU IDs"):
-        selection(model, 0, "split", parse(), lambda: 5)
-
-
-def test_typed_controller_never_calls_machine_env():
-    snapshot = Selection(parse(), Threads(3, 3, (0, 1, 2)))
-    model = SimpleNamespace(env=lambda *_: pytest.fail("historical env path"))
-    controller = object.__new__(TypedController)
-    captured = {}
-    controller.m, controller.out, controller.port = model, "/run", 8080
-    controller.insts, controller.args = [], []
-    controller._configuration = lambda *_: snapshot
-    controller._typed_engine = lambda *args: (
-        captured.update(args=args) or SimpleNamespace(ok=True, start_s=0)
-    )
-    controller.note = lambda record: captured.update(record=record)
-    controller._start(4, "all")
-    assert captured["args"][-1] is snapshot and "settings" in captured["record"]
-    assert captured["record"]["threads"] == {
-        "decode": 3,
-        "batch": 3,
-        "cpus": (0, 1, 2),
-        "decode_cpus": (),
-    }
-    assert "env" not in captured["record"]
-
-
 def test_typed_command_prepares_native_file_without_executing_or_recording_secrets(
     tmp_path, monkeypatch
 ):
-    inputs, spec, host, _, out, _ = setup(tmp_path)
+    inputs, spec, host, _, out = setup(tmp_path)
     contract = tmp_path / "policy.json"
     contract.write_text(json.dumps(asdict(policy(tmp_path, "linux"))))
     facts = tmp_path / "facts.json"
     facts.write_text(json.dumps(host))
     receipt = tmp_path / "resolution.json"
-    monkeypatch.setattr("os.environ", dict(inputs.environment))
+    monkeypatch.setattr("os.environ", session(inputs.environment, tmp_path))
     assert (
         main(
             [
-                "launch",
                 "--dry-run",
                 "--platform",
                 "linux",
@@ -400,7 +433,7 @@ def test_typed_command_prepares_native_file_without_executing_or_recording_secre
 
 
 def test_omitted_output_directory_creates_a_new_run_directory(tmp_path, monkeypatch, capsys):
-    inputs, spec, host, _, _, _ = setup(tmp_path)
+    inputs, spec, host, _, _ = setup(tmp_path)
     contract = tmp_path / "policy.json"
     contract.write_text(json.dumps(asdict(policy(tmp_path, "linux"))))
     facts = tmp_path / "facts.json"
@@ -408,9 +441,8 @@ def test_omitted_output_directory_creates_a_new_run_directory(tmp_path, monkeypa
     work = tmp_path / "work"
     work.mkdir()
     monkeypatch.chdir(work)
-    monkeypatch.setattr("os.environ", dict(inputs.environment))
+    monkeypatch.setattr("os.environ", session(inputs.environment, tmp_path))
     command = [
-        "launch",
         "--dry-run",
         "--platform",
         "linux",
@@ -427,117 +459,16 @@ def test_omitted_output_directory_creates_a_new_run_directory(tmp_path, monkeypa
     assert str(runs[0]) in capsys.readouterr().err
 
 
-def test_historical_entry_cannot_execute(tmp_path):
-    with pytest.raises(SystemExit) as error:
-        main(["launch-recorded", "--execute", "--platform", "linux", "--repo", str(tmp_path)])
-    assert error.value.code == 2 and not list(tmp_path.iterdir())
-
-
-def test_measured_selection_respects_explicit_cli_and_preserves_matching_receipt():
-    model = SimpleNamespace(
-        P={"all": {}},
-        caps={"all": 8},
-        ref="all",
-        dev={"default_threads": 4},
-        PF={"memory": {}},
-    )
-    matching = parse(overrides=[("cpu.decode_participants", "0")])
-    chosen = selection(model, 4, "all", matching, lambda: 4, threads=Threads(3, 12))
-    key = "cpu.decode_participants"
-    assert chosen.settings.at(key) is matching.at(key)
-    assert chosen.threads == Threads(3, 12)  # an explicit batch count is kept
-    conflicting = parse(overrides=[("cpu.decode_participants", "1")])
-    with pytest.raises(SelectionConflict, match="cpu.decode_participants"):
-        selection(model, 4, "all", conflicting, lambda: 4)
-    for threads in (Threads(2), Threads(cpus=(0, 1, 2))):
-        with pytest.raises(SelectionConflict, match="explicit launch threads"):
-            selection(model, 4, "all", matching, lambda: 4, threads=threads)
-
-
-def test_explicit_strict_cpus_select_only_the_matching_pinned_placement():
-    model = SimpleNamespace(
-        P={"pin": {}},
-        caps={"pin": 8},
-        ref="pin",
-        dev={"coresets": {"g1": {"cpus": [0, 1, 2]}, "g2": {"cpus": [3, 4]}}},
-        PF={"memory": {}},
-    )
-    chosen = selection(model, 0, "pin", parse(), lambda: 4, threads=Threads(cpus=(1, 0)))
-    assert chosen.threads == Threads(2, 2, (0, 1))
-    for threads in (Threads(cpus=(0, 3)), Threads(batch=3)):
-        with pytest.raises(SelectionConflict, match="explicit launch threads"):
-            selection(model, 0, "pin", parse(), lambda: 4, threads=threads)
-
-
-def test_controller_filters_conflicting_measurements_before_start(tmp_path, monkeypatch):
-    captured = {}
-    model = SimpleNamespace(
-        P={"all": {}, "pin": {}},
-        caps={"all": 8, "pin": 8},
-        ref="all",
-        configs=[(4, "all"), (4, "pin")],
-        dev={"default_threads": 4, "coresets": {"g1": {"cpus": [0, 1, 2]}, "g2": {"cpus": [3, 4]}}},
-        PF={"memory": {}},
-    )
-
-    def load(self, *a, **kw):
-        self.__dict__.update(model.__dict__)
-
-    monkeypatch.setattr("inferssd.model.machine.Machine.__init__", load)
-    monkeypatch.setattr(runtime, "TypedController", lambda *a, **kw: captured.update(kw) or kw)
-    value = runtime.Runtime(
-        LaunchInput("/fixture/repo", ()),
-        policy(tmp_path, "linux"),
-        host=object(),
-        emit=lambda _: None,
-        configuration=LaunchSpec("/fixture/model.gguf", 8080, threads=Threads(3)),
-    )
-    value.controller(
-        "/recorded", "/output", 8080, (4, "all"), [], host_threads=lambda: 4, stdout=None
-    )
-    selected = captured["machine_factory"]("/recorded")
-    assert selected.configs == [(4, "all")]
-    assert selected.selected(4, "all").threads == Threads(3, 3)
-    assert selected.ubatch("all") == 512
-    assert selected.route("all") is None
-    value.controller(
-        "/recorded", "/output", 8080, (4, "pin"), [], host_threads=lambda: 4, stdout=None
-    )
-    with pytest.raises(ValueError, match="start configuration"):
-        captured["machine_factory"]("/recorded")
-
-
 def test_owned_snapshot_does_not_reread_mutated_settings_file(tmp_path):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
+    inputs, spec, _, adapter, out = setup(tmp_path)
     configured = parse(Path(spec.settings_file).read_text(), spec.settings_file)
     Path(spec.settings_file).unlink()
     assert resolve(inputs, spec, adapter, out, configured=configured).code == 0
 
 
-def test_controller_rejects_unconfigured_history_persistence(tmp_path):
-    value = runtime.Runtime(
-        LaunchInput("/unused", ()),
-        policy(tmp_path, "linux"),
-        host=object(),
-        emit=lambda _: None,
-        configuration=LaunchSpec("/unused", 8080),
-    )
-    with pytest.raises(ValueError, match="prompt persistence"):
-        value.controller(
-            "/unused",
-            "/unused",
-            8080,
-            (4, "all"),
-            [],
-            host_threads=lambda: 4,
-            stdout=None,
-            keeps_history=True,
-        )
-
-
 @pytest.mark.parametrize("threads", [4, 8])
 def test_mac_measured_prefill_threads_are_explicit_and_preserved(tmp_path, threads):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path, "darwin")
+    inputs, spec, _, adapter, out = setup(tmp_path, "darwin")
     spec = replace(spec, threads=Threads(threads, 12))
     result = resolve(inputs, spec, adapter, out, "darwin")
     assert result.argv[result.argv.index("-t") + 1] == str(threads)
@@ -559,7 +490,7 @@ def test_mac_measured_prefill_threads_are_explicit_and_preserved(tmp_path, threa
 def test_threadpool_counts_and_strict_cpu_masks_reach_native_argv(
     tmp_path, threads, decode, batch, mask
 ):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
+    inputs, spec, _, adapter, out = setup(tmp_path)
     # Decode participants bound only the decode pool, the one that runs decode.
     spec = replace(spec, overrides=spec.overrides + (("cpu.decode_participants", "2"),))
     result = resolve(inputs, replace(spec, threads=threads), adapter, out)
@@ -600,7 +531,7 @@ def test_threadpool_counts_and_strict_cpu_masks_reach_native_argv(
 def test_bad_explicit_threads_refused_before_native_file(
     tmp_path, platform, threads, overrides, message
 ):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path, platform)
+    inputs, spec, _, adapter, out = setup(tmp_path, platform)
     spec = replace(spec, threads=threads, overrides=spec.overrides + overrides)
     with pytest.raises(ValueError, match=message):
         resolve(inputs, spec, adapter, out, platform)
@@ -608,7 +539,7 @@ def test_bad_explicit_threads_refused_before_native_file(
 
 
 def test_decode_cpus_pin_only_the_decode_pool(tmp_path):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
+    inputs, spec, _, adapter, out = setup(tmp_path)
     threads = Threads(None, 19, (), (5, 6, 7, 8, 9, 15, 16, 17, 18, 19))
     result = resolve(inputs, replace(spec, threads=threads), adapter, out)
     argv = list(result.argv)
@@ -622,17 +553,84 @@ def test_decode_cpus_pin_only_the_decode_pool(tmp_path):
 
 
 def test_prompt_cache_on_disk_per_model(tmp_path):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
-    result = resolve(inputs, spec, adapter, out)
+    # The cache is named from the model's path, which follows this host's conventions.
+    platform = "windows" if sys.platform == "win32" else "linux"
+    inputs, spec, _, adapter, out = setup(tmp_path, platform)
+    result = resolve(inputs, spec, adapter, out, platform)
     assert result.argv[result.argv.index("--cache-ram") + 1] == "0"
     assert "--cache-disk" not in result.argv
     second = tmp_path / "second"
     second.mkdir()
     cache = str(tmp_path / "prompts")
-    result = resolve(inputs, replace(spec, prompt_cache=cache), adapter, second)
+    result = resolve(inputs, replace(spec, prompt_cache=cache), adapter, second, platform)
     argv = list(result.argv)
     assert argv[argv.index("--cache-disk") + 1] == str(Path(cache) / "model")
-    assert argv[argv.index("--cache-disk-mib") + 1] == "16384" and "--cache-ram" not in argv
+    assert argv[argv.index("--cache-disk-mib") + 1] == "4096" and "--cache-ram" not in argv
+    # a launch may name its own limit
+    third = tmp_path / "third"
+    third.mkdir()
+    limited = replace(spec, prompt_cache=cache, prompt_cache_mib=1024)
+    argv = list(resolve(inputs, limited, adapter, third, platform).argv)
+    assert argv[argv.index("--cache-disk-mib") + 1] == "1024"
+    # a launch records the engine's per-layer events unless it says not to
+    assert "--ssd-no-layer-events" not in argv
+    fourth = tmp_path / "fourth"
+    fourth.mkdir()
+    quiet = replace(spec, prompt_cache=cache, layer_events=False)
+    argv = list(resolve(inputs, quiet, adapter, fourth, platform).argv)
+    assert argv[argv.index("--ssd-telemetry") + 2] == "--ssd-no-layer-events"
+    # the prefix caches that came with the model, in a directory named as its prompt cache's
+    assert "--prefix-cache" not in argv
+    fifth = tmp_path / "fifth"
+    fifth.mkdir()
+    prefixes = str(tmp_path / "prefix-cache")
+    with_prefixes = replace(spec, prompt_cache=cache, prefix_cache=prefixes)
+    argv = list(resolve(inputs, with_prefixes, adapter, fifth, platform).argv)
+    assert argv[argv.index("--prefix-cache") + 1] == str(Path(prefixes) / "model")
+
+
+def test_explicit_main_gpu_selects_one_visible_device(tmp_path):
+    inputs, spec, _, adapter, out = setup(tmp_path)
+    result = resolve(inputs, replace(spec, main_gpu=1), adapter, out)
+    assert result.code == 0
+    start = result.argv.index("--split-mode")
+    assert list(result.argv[start : start + 4]) == ["--split-mode", "none", "--main-gpu", "1"]
+
+
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_explicit_ratios_select_layer_mode(tmp_path, platform):
+    inputs, spec, _, adapter, out = setup(tmp_path, platform)
+    template = str(Path(inputs.repo) / "engine/models/templates/muse-spark.jinja")
+    result = resolve(
+        inputs, replace(spec, template=template, tensor_split="0,2,1"), adapter, out, platform
+    )
+    start = result.argv.index("--split-mode")
+    assert list(result.argv[start : start + 4]) == [
+        "--split-mode",
+        "layer",
+        "--tensor-split",
+        "0,2,1",
+    ]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"tensor_split": "0,0"},
+        {"tensor_split": "NaN,1"},
+        {"tensor_split": "inf,0"},
+        {"tensor_split": "-1,1"},
+        {"tensor_split": "1,,2"},
+        {"tensor_split": "1,1", "main_gpu": 0},
+        {"tensor_split": "1", "split_mode": "none"},
+        {"main_gpu": -1},
+        {"main_gpu": 1, "split_mode": "layer"},
+    ],
+)
+def test_invalid_gpu_placement_is_refused(tmp_path, options):
+    inputs, spec, _, adapter, out = setup(tmp_path)
+    with pytest.raises(ValueError, match="--(main-gpu|tensor-split)"):
+        resolve(inputs, replace(spec, **options), adapter, out)
 
 
 def test_sizes_default_to_the_context_and_batch():
@@ -646,6 +644,7 @@ def test_sizes_default_to_the_context_and_batch():
         ("--chat-template-file", "other"),
         ("--chat-template-kwargs", "{}"),
         ("--cache-disk", "/tmp/x"),
+        ("--prefix-cache", "/tmp/x"),
         ("--cache-ram", "8192"),
         ("-ngl0",),
         ("--cpu-moe",),
@@ -660,7 +659,7 @@ def test_sizes_default_to_the_context_and_batch():
     ],
 )
 def test_extra_cannot_replace_selected_native_placement(tmp_path, extra):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
+    inputs, spec, _, adapter, out = setup(tmp_path)
     with pytest.raises(ValueError, match="explicit typed"):
         resolve(replace(inputs, extra=extra), spec, adapter, out)
 
@@ -669,7 +668,7 @@ def test_extra_cannot_replace_selected_native_placement(tmp_path, extra):
 def test_deepseek_profile_materializes_model_policy_and_preserves_explicit_values(
     tmp_path, explicit, expected
 ):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
+    inputs, spec, _, adapter, out = setup(tmp_path)
     inputs = replace(inputs, profile="dsv")
     (Path(inputs.repo) / "engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja").write_text(
         "template"
@@ -690,9 +689,10 @@ def test_deepseek_profile_materializes_model_policy_and_preserves_explicit_value
     assert argv.index("--chat-template-kwargs") == argv.index("--chat-template-file") + 2
 
 
-def test_qwen4exp_launches_with_the_template_in_its_gguf(tmp_path):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
-    inputs = replace(inputs, profile="qwen4exp")
+@pytest.mark.parametrize("profile", ["qwen4exp", "qwen35moe"])
+def test_qwen_profiles_launch_with_the_template_in_their_gguf(tmp_path, profile):
+    inputs, spec, _, adapter, out = setup(tmp_path)
+    inputs = replace(inputs, profile=profile)
     result = resolve(inputs, spec, adapter, out)
     assert result.code == 0 and "--chat-template-file" not in result.argv
     explicit = tmp_path / "chosen.jinja"
@@ -704,15 +704,15 @@ def test_qwen4exp_launches_with_the_template_in_its_gguf(tmp_path):
 
 
 def test_unknown_profile_refused_before_native_file(tmp_path):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
-    with pytest.raises(ValueError, match="dsv, muse, qwen4exp"):
+    inputs, spec, _, adapter, out = setup(tmp_path)
+    with pytest.raises(ValueError, match="dsv, muse, kimi-k3, qwen4exp, qwen35moe"):
         resolve(replace(inputs, profile="qwen"), spec, adapter, out)
     assert not (out / "settings.ssd").exists()
 
 
-def qwen_like():
+def qwen_like(arch="qwen4exp"):
     return moe(
-        "qwen4exp",
+        arch,
         layers=2,
         experts=8,
         used=2,
@@ -726,15 +726,23 @@ def qwen_like():
 
 @pytest.mark.parametrize(
     "layout, profile",
-    [(deepseek_like, "dsv"), (muse_like, "muse"), (qwen_like, "qwen4exp")],
+    [
+        (deepseek_like, "dsv"),
+        (muse_like, "muse"),
+        (qwen_like, "qwen4exp"),
+        (partial(qwen_like, "qwen35moe"), "qwen35moe"),
+        (partial(qwen_like, "kimi-k3"), "kimi-k3"),
+    ],
 )
 def test_the_profile_follows_the_gguf_architecture(tmp_path, layout, profile):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
-    model = str(write_gguf(tmp_path / "model.gguf", *layout()))
+    inputs, spec, host, adapter, out = setup(tmp_path)
+    model = model_file(tmp_path / "model.gguf", host, *layout())
     (Path(inputs.repo) / "engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja").write_text("t")
     result = resolve(replace(inputs, profile=""), replace(spec, model=model), adapter, out)
     assert json.loads(result.outputs[-1].text)["profile"] == profile
     argv = list(result.argv)
+    assert argv[argv.index("--fit") + 1] == ("on" if profile == "kimi-k3" else "off")
+    assert argv[argv.index("-ngl") + 1] == ("auto" if profile == "kimi-k3" else "99")
     templates = {"dsv": "deepseek-ai-DeepSeek-V4.1.jinja", "muse": "muse-spark.jinja"}
     if profile in templates:
         assert argv[argv.index("--chat-template-file") + 1].endswith(templates[profile])
@@ -749,8 +757,8 @@ def test_the_profile_follows_the_gguf_architecture(tmp_path, layout, profile):
 
 
 def test_an_explicit_profile_overrides_the_architecture_and_an_unknown_one_is_refused(tmp_path):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
-    model = str(write_gguf(tmp_path / "model.gguf", *deepseek_like()))
+    inputs, spec, host, adapter, out = setup(tmp_path)
+    model = model_file(tmp_path / "model.gguf", host, *deepseek_like())
     result = resolve(replace(inputs, profile="muse"), replace(spec, model=model), adapter, out)
     assert json.loads(result.outputs[-1].text)["profile"] == "muse" and "--temp" not in result.argv
     tensors, kv = moe(
@@ -764,7 +772,7 @@ def test_an_explicit_profile_overrides_the_architecture_and_an_unknown_one_is_re
         up=Q8_0,
         down=Q8_0,
     )
-    other = str(write_gguf(tmp_path / "other.gguf", tensors, kv))
+    other = model_file(tmp_path / "other.gguf", host, tensors, kv)
     second = tmp_path / "second"
     second.mkdir()
     with pytest.raises(ValueError, match="no model profile for the GGUF architecture mystery"):
@@ -772,8 +780,8 @@ def test_an_explicit_profile_overrides_the_architecture_and_an_unknown_one_is_re
 
 
 def test_the_users_sampling_wins(tmp_path):
-    inputs, spec, _, adapter, out, _ = setup(tmp_path)
-    model = str(write_gguf(tmp_path / "model.gguf", *deepseek_like()))
+    inputs, spec, host, adapter, out = setup(tmp_path)
+    model = model_file(tmp_path / "model.gguf", host, *deepseek_like())
     (Path(inputs.repo) / "engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja").write_text("t")
     inputs = replace(inputs, profile="", extra=("--temp", "0.6", "--top-k=40"))
     argv = list(resolve(inputs, replace(spec, model=model), adapter, out).argv)

@@ -183,7 +183,8 @@ static void dsv4_state_write_k_cache(
 
     for (uint32_t il : layer_ids) {
         io.write(&il, sizeof(il));
-        dsv4_state_write_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows, s0, ns);
+        ggml_tensor * k = kv->get_k_storage(il);
+        dsv4_state_write_tensor_streams(io, k, (uint32_t) k->ne[1], n_rows, s0, ns);
     }
 }
 
@@ -206,6 +207,11 @@ static void dsv4_state_read_k_cache(
 
     if (version != 1 && version != DSV4_K_CACHE_STATE_VER) {
         throw std::runtime_error("DSV4 K-cache state version mismatch");
+    }
+
+    // the rows read, and the one past them a plan parks padding blocks in, where the cache grows as it is used
+    if (!kv->grow_cells(n_rows_ref + 1, true)) {
+        throw llama_state_capacity_error("DSV4 K-cache state: no memory for its rows");
     }
 
     const uint32_t kv_size = kv->get_size();
@@ -233,7 +239,8 @@ static void dsv4_state_read_k_cache(
             throw std::runtime_error("DSV4 K-cache layer id mismatch");
         }
 
-        dsv4_state_read_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows_ref, s0, ns);
+        ggml_tensor * k = kv->get_k_storage(il);
+        dsv4_state_read_tensor_streams(io, k, (uint32_t) k->ne[1], n_rows_ref, s0, ns);
     }
 }
 
@@ -314,6 +321,47 @@ void llama_dsv4_comp_state::state_read(llama_io_read_i & io, llama_seq_id seq_id
 
         dsv4_state_read_tensor_streams(io, layer.kv,    state_size, state_size, s0, ns);
         dsv4_state_read_tensor_streams(io, layer.score, state_size, state_size, s0, ns);
+    }
+}
+
+void llama_kv_cache_dsv4::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    kv_raw->state_admit(rows, dest);
+    for (auto * kv : { kv_csa.get(), kv_hca.get(), kv_lid.get() }) {
+        const auto it = rows.find(kv);
+        if (it != rows.end() && !kv->grow_cells(it->second + 1, true)) {
+            throw llama_state_capacity_error("no memory for compressed K-cache rows");
+        }
+    }
+}
+
+void llama_kv_cache_dsv4::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    io.write(&DSV4_STATE_MAGIC, sizeof(DSV4_STATE_MAGIC));
+    io.write(&DSV4_STATE_VERSION, sizeof(DSV4_STATE_VERSION));
+    const uint32_t mode = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ? DSV4_STATE_MODE_PARTIAL : DSV4_STATE_MODE_FULL;
+    io.write(&mode, sizeof(mode));
+    kv_raw->state_check(io, flags);
+    if (mode == DSV4_STATE_MODE_FULL) {
+        for (const auto * kv : { kv_csa.get(), kv_hca.get(), kv_lid.get() }) {
+            const uint32_t version = io.next_u32();
+            const uint32_t rows = io.next_u32();
+            io.note_rows(kv, rows);
+            if ((version != 1 && version != DSV4_K_CACHE_STATE_VER) || rows > kv->get_size_max() ||
+                (version == 1 && rows != kv->get_size_max())) {
+                throw std::runtime_error("incompatible compressed K-cache state");
+            }
+            const uint32_t streams = 1;
+            const auto layers = kv->get_layer_ids();
+            const uint32_t count = layers.size();
+            io.write(&streams, sizeof(streams));
+            io.write(&count, sizeof(count));
+            for (uint32_t il : layers) {
+                io.write(&il, sizeof(il));
+                dsv4_state_write_tensor_streams(io, kv->get_k_storage(il), kv->get_size_max(), rows, 0, streams);
+            }
+        }
+    }
+    for (const auto * compressor : { csa_state.get(), hca_state.get(), lid_state.get() }) {
+        compressor->state_write(io, 0, flags, { 0 });
     }
 }
 

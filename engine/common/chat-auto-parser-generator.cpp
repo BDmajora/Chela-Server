@@ -134,12 +134,20 @@ common_peg_parser analyze_reasoning::build_parser(parser_build_context & ctx) co
 
     if (mode == reasoning_mode::TAG_BASED || mode == reasoning_mode::TOOLS_ONLY) {
         if (!end.empty()) {
+            // The end as the template writes it, with the white space around the tag (Qwen3.6: "\n</think>\n\n"),
+            // first; else the tag alone with any white space around it, as a model may close its reasoning in another
+            // layout ("...\n</think>25", or "</think>" right after the generation prompt's "<think>\n"), whose words
+            // would otherwise stay in the reasoning.
+            const std::string tag     = trim_whitespace(end);
+            const auto        until   = tag.empty() || tag == end ? p.until(end) : p.until_one_of({ end, tag });
+            const auto        closing = tag.empty() || tag == end ? p.literal(end)
+                                                                  : p.choice({ p.literal(end), p.space() + p.literal(tag) });
             if (!start.empty()) {
                 // Standard tag-based: optional(<think>reasoning</think>)
-                return p.optional(start + p.reasoning(p.until(end)) + end + p.space());
+                return p.optional(start + p.reasoning(until) + closing + p.space());
             }
             // Delimiter-style (empty start)
-            return p.optional(p.reasoning(p.until(end)) + end + p.space());
+            return p.optional(p.reasoning(until) + closing + p.space());
         }
     }
 

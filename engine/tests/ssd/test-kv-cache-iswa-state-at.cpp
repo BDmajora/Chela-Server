@@ -154,7 +154,8 @@ struct fixture {
     llama_vocab vocab;
     std::unique_ptr<llama_kv_cache_iswa> kv;
 
-    explicit fixture(llama_swa_type swa_type = LLAMA_SWA_TYPE_STANDARD) {
+    explicit fixture(llama_swa_type swa_type = LLAMA_SWA_TYPE_STANDARD,
+                     ggml_type type_k = GGML_TYPE_F32, ggml_type type_v = GGML_TYPE_F32, bool v_trans = false) {
         auto & hp = model.hparams;
         hp.n_layer = 2;
         hp.n_embd = N_EMBD;
@@ -167,7 +168,7 @@ struct fixture {
         hp.n_swa = N_SWA;
         hp.swa_layers.fill(0);
         hp.swa_layers[L_SWA] = 1;
-        kv = std::make_unique<llama_kv_cache_iswa>(model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans*/ false,
+        kv = std::make_unique<llama_kv_cache_iswa>(model, type_k, type_v, v_trans,
             /*offload*/ false, /*swa_full*/ false, /*unified*/ true, KV_SIZE, /*n_seq_max*/ 1, N_BATCH, /*n_pad*/ 1,
             nullptr, nullptr);
     }
@@ -298,7 +299,43 @@ int check_states(llama_swa_type swa_type) {
     return checked;
 }
 
+bool format_matches(const fixture & target, const std::vector<uint8_t> & bytes, llama_state_seq_flags flags) {
+    struct file_closer { void operator()(FILE * f) const { if (f) { std::fclose(f); } } };
+    std::unique_ptr<FILE, file_closer> file(std::tmpfile());
+    require(file && std::fwrite(bytes.data(), 1, bytes.size(), file.get()) == bytes.size(), "write state fixture");
+    std::rewind(file.get());
+    llama_state_format_reader reader(file.get(), bytes.size());
+    try {
+        target.kv->state_check(reader, flags);
+        return reader.n_bytes() == bytes.size();
+    } catch (const std::runtime_error &) {
+        return false;
+    }
+}
+
+void check_format() {
+    fixture source, live;
+    source.decode(0, 16);
+    live.decode(0, 8);
+    const auto before = live.save_at(8, 0);
+    const fixture different_k(LLAMA_SWA_TYPE_STANDARD, GGML_TYPE_F16);
+    const fixture different_v(LLAMA_SWA_TYPE_STANDARD, GGML_TYPE_F32, GGML_TYPE_F16);
+    const fixture transposed(LLAMA_SWA_TYPE_STANDARD, GGML_TYPE_F32, GGML_TYPE_F32, true);
+    for (const auto flags : { llama_state_seq_flags(0), PARTIAL }) {
+        auto state = source.save_at(16, flags);
+        require(format_matches(live, state, flags), "matching native state format");
+        require(!format_matches(different_k, state, flags), "different K type");
+        require(!format_matches(different_v, state, flags), "different V type");
+        require(!format_matches(transposed, state, flags), "different V layout");
+        require(!format_matches(live, state, flags ^ PARTIAL), "different section format");
+        state.pop_back();
+        require(!format_matches(live, state, flags), "truncated final tensor");
+    }
+    require(live.save_at(8, 0) == before, "format checks leave an occupied sequence and tensors unchanged");
+}
+
 void run() {
+    check_format();
     require(fixture(LLAMA_SWA_TYPE_STANDARD).kv->state_write_at_align() == 1, "standard window: no earlier states");
     require(fixture(LLAMA_SWA_TYPE_CHUNKED).kv->state_write_at_align() == 1, "chunked window: no earlier states");
     require(fixture(LLAMA_SWA_TYPE_SYMMETRIC).kv->state_write_at_align() == 0,

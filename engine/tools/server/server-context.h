@@ -67,9 +67,24 @@ struct server_context {
     // terminate main loop (will unblock start_loop)
     void terminate();
 
+    // write the final usage of every request still open, as it stands; call after start_loop() has returned
+    void finish_usage();
+
+    // save the slots' states in the prompt cache on disk, where a server started later finds them; call after
+    // start_loop() has returned
+    void keep_states();
+
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
+
+    // get the initialized speculative decoder of slot SLOT_ID, or nullptr
+    // not thread-safe, should only be used from the main thread
+    struct common_speculative * get_speculative(int slot_id = 0) const;
+
+    // get the adaptive speculative length estimator of slot SLOT_ID, or nullptr when inactive
+    // not thread-safe, should only be used from the main thread
+    const struct common_speculative_adapt * get_speculative_adapt(int slot_id = 0) const;
 
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();
@@ -86,6 +101,7 @@ struct server_context {
 
 // forward declarations
 struct server_res_generator;
+struct server_messages_admission;
 
 struct server_routes {
     server_routes(const common_params & params, server_context & ctx_server);
@@ -114,6 +130,7 @@ struct server_routes {
     server_http_context::handler_t post_anthropic_messages;
     server_http_context::handler_t post_anthropic_count_tokens;
     server_http_context::handler_t post_apply_template;
+    server_http_context::handler_t post_prewarm;
     server_http_context::handler_t get_models;
     server_http_context::handler_t post_tokenize;
     server_http_context::handler_t post_detokenize;
@@ -128,7 +145,25 @@ private:
             server_task_type type,
             const json & data,
             const std::vector<raw_buffer> & files,
-            task_response_type res_type);
+            task_response_type res_type,
+            server_usage_request_ptr usage = nullptr,
+            server_messages_admission * admission = nullptr);
+    // the usage record of a request to a counted route, or nullptr when usage events are off
+    server_usage_request_ptr begin_usage(const server_http_req & req) const;
+    // Runs a counted route with its usage record. A reason it throws is kept on the record before it goes on
+    // to the caller, which answers with it.
+    template <typename F>
+    auto counted(const server_http_req & req, F && route) const {
+        const server_usage_request_ptr usage = begin_usage(req);
+        try {
+            return route(usage);
+        } catch (const std::exception & e) {
+            if (usage) {
+                usage->set_error(e.what());
+            }
+            throw;
+        }
+    }
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);

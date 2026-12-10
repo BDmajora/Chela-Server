@@ -77,7 +77,7 @@ void topk(const uint row) {
                 ivec2 a = dst_row[tid];
                 ivec2 b = dst_row[tid + s];
                 if (a.x >= p.orig_ncols ||
-                    b.x < p.orig_ncols && b.y > a.y) {
+                    (b.x < p.orig_ncols && intBitsToFloat(b.y) > intBitsToFloat(a.y))) {
                     dst_row[tid] = b;
                 }
             }
@@ -93,14 +93,15 @@ void topk(const uint row) {
 
         // Mask is the current set of bits we're searching. Shift is the LSB index.
         int shift = 32 - SUBGROUP_SIZE_LOG2;
-        uint mask = ((1 << SUBGROUP_SIZE_LOG2) - 1) << shift;
+        uint mask = ((1u << SUBGROUP_SIZE_LOG2) - 1u) << shift;
 
-        // The current range.
-        uint range_min = 0;
-        uint range_max = 0xFF800000;
+        // Inclusive range over f2ui(float), covering [-inf (0x007FFFFF), +inf (0xFF800000)].
+        uint range_min = 0u;
+        uint range_max = 0xFF800000u;
         // How many are above the current range, and how many we need to find.
         uint total = 0;
         uint limit = min(p.k, p.ncols_input - gl_WorkGroupID.x * BLOCK_SIZE);
+        const bool in_bounds = gl_GlobalInvocationID.x < p.ncols_input;
 
         while (mask != 0) {
             barrier();
@@ -110,10 +111,10 @@ void topk(const uint row) {
             }
             barrier();
             // Count how many values are in each bucket.
-            if (tid < p.ncols_input) {
+            if (in_bounds) {
                 float y = intBitsToFloat(dst_row[tid].y);
                 uint fy = f2ui(y);
-                if (fy >= range_min && fy < range_max) {
+                if (fy >= range_min && fy <= range_max) {
                     uint bucket = (fy & mask) >> shift;
                     atomicAdd(counts[bucket], 1);
                 }
@@ -138,10 +139,12 @@ void topk(const uint row) {
             total = sh_total;
 
             // Update the range, and break if we've found the K-th largest.
-            range_max = range_min + ((min_idx + 1) << shift);
-            range_min = range_min + (min_idx << shift);
+            const uint bucket_min = range_min + (uint(min_idx) << shift);
+            const uint bucket_max = bucket_min | ((1u << shift) - 1u);
+            range_max = min(range_max, bucket_max);
+            range_min = bucket_min;
 
-            if (total == p.k) {
+            if (total == limit) {
                 break;
             }
             total -= counts[min_idx];
@@ -160,9 +163,10 @@ void topk(const uint row) {
         // Values strictly greater than range_min must be stored. For values equal
         // to range_min, there can be ties and it's possible we'll need to store
         // an arbitrary subset of them.
-        // If total == p.k, have a fast path where we don't need to handle ties.
-        if (total == p.k) {
-            bool top = f2ui(intBitsToFloat(v.y)) >= range_min;
+        // If total == limit, have a fast path where we don't need to handle ties.
+        const uint fv = f2ui(intBitsToFloat(v.y));
+        if (total == limit) {
+            bool top = in_bounds && fv >= range_min && fv <= 0xFF800000u;
             uvec4 b = subgroupBallot(top);
             uint bit_count = subgroupBallotBitCount(b);
             if ((tid % SUBGROUP_SIZE) == 0) {
@@ -183,8 +187,8 @@ void topk(const uint row) {
                 dst_row[out_idx + bit_count_ex] = v;
             }
         } else {
-            bool top = f2ui(intBitsToFloat(v.y)) > range_min;
-            bool eq_min = f2ui(intBitsToFloat(v.y)) == range_min;
+            bool top = in_bounds && fv > range_min && fv <= 0xFF800000u;
+            bool eq_min = in_bounds && fv == range_min;
             uvec4 b_top = subgroupBallot(top);
             uvec4 b_eq_min = subgroupBallot(eq_min);
             uint bit_count_top = subgroupBallotBitCount(b_top);

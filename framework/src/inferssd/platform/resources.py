@@ -1,20 +1,25 @@
 """Concrete bounded-resource checks used only by an explicitly started worker.
 
-Linux observes a hard cgroup envelope and OOM counters. Darwin observes sampled
-process RSS and system memory/compression/swap; it cannot promise a hard cap.
+Linux observes a hard cgroup envelope and OOM counters: a systemd scope's, or
+without systemd the container's. Darwin observes sampled process RSS and system
+memory/compression/swap; it cannot promise a hard cap.
 """
 
 from __future__ import annotations
 
 import re
-import resource
+import socket
+import struct
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Optional
 
 from inferssd.platform.captured_command import run_captured
 from inferssd.platform.policy import Policy
+
+if sys.platform != "win32":
+    import resource
 
 
 def command(argv: Sequence[str]) -> str:
@@ -24,6 +29,26 @@ def command(argv: Sequence[str]) -> str:
             f"resource command failed ({value.returncode}): {argv[0]}: {value.stderr}"
         )
     return value.stdout
+
+
+def scope_memory(read: Callable[[str], str]) -> tuple[str, str]:
+    """memory.max and memory.swap.max of the cgroup v2 directory this process runs in, as READ
+    gives them, "" for a file it cannot read.
+
+    Without systemd as the init system, as in a container, a launch runs in that cgroup, and
+    Resources.linux holds it to the memory budget and to zero swap there.
+    """
+    paths = [x[3:] for x in read("/proc/self/cgroup").splitlines() if x.startswith("0::")]
+    if len(paths) != 1:
+        return "", ""
+    directory = ("/sys/fs/cgroup/" + paths[0].strip().strip("/")).rstrip("/")
+    values = []
+    for name in ("memory.max", "memory.swap.max"):
+        try:
+            values.append(read(directory + "/" + name).strip())
+        except OSError:
+            values.append("")
+    return values[0], values[1]
 
 
 def scope_pids(root: Path) -> set[int]:
@@ -191,7 +216,8 @@ class Resources:
                 raise RuntimeError("sampled swap growth exceeded policy")
         return row
 
-    def confirm_listener(self, pid: int, port: int) -> None:
+    def confirm_listener(self, pid: int, host: str, port: int) -> None:
+        """PID listens on IPv4 HOST at PORT; 0.0.0.0 is every interface."""
         if self.policy.platform == "darwin":
             raw = command(
                 [
@@ -206,9 +232,14 @@ class Resources:
                 ]
             )
             fields = [s.lstrip("\n") for s in raw.split("\0") if s.lstrip("\n")]
-            if f"p{pid}" not in fields or f"n127.0.0.1:{port}" not in fields:
+            # lsof names a listener on every interface *.
+            name = "n" + ("*" if host == "0.0.0.0" else host) + ":" + str(port)
+            if f"p{pid}" not in fields or name not in fields:
                 raise RuntimeError("health listener is not owned by the exact server PID")
             return
+        # /proc/net/tcp shows the address as its 32-bit word in hex, in memory order.
+        word = struct.unpack("=I", socket.inet_aton(host))[0]
+        address = f"{word:08X}:{port:04X}"
         sockets = {
             p.readlink().as_posix()[8:-1]
             for p in Path(f"/proc/{pid}/fd").iterdir()
@@ -216,6 +247,6 @@ class Resources:
         }
         for line in Path(f"/proc/{pid}/net/tcp").read_text().splitlines()[1:]:
             fields = line.split()
-            if fields[1] == f"0100007F:{port:04X}" and fields[3] == "0A" and fields[9] in sockets:
+            if fields[1] == address and fields[3] == "0A" and fields[9] in sockets:
                 return
         raise RuntimeError("health listener is not owned by the exact server PID")

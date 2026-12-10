@@ -287,6 +287,29 @@ int main(int argc, char ** argv) {
     const fixture f {fd, size};
 
     exercise<ssd::io::pool_ring>("pool_ring", f, true, [](const ssd::io::pool_ring & r) { return r.backend_name(); });
+    {
+        // High-depth pool_ring test covering concurrency above the previous 8-reader cap.
+        const unsigned hi_depth = ssd::io::pool_ring::max_readers;
+        aligned_buffer arena(hi_depth * slot_bytes);
+        ssd::io::pool_ring ring;
+        CHECK(ring.init(hi_depth, false));
+        std::vector<expectation> expected(hi_depth);
+        std::mt19937_64 rng(42);
+        const uint64_t blocks = f.size / block;
+        for (unsigned round = 0; round < 4; ++round) {
+            for (unsigned i = 0; i < hi_depth; ++i) {
+                const uint64_t offset = (rng() % blocks) * block;
+                const size_t nbytes = size_t(rng() % (slot_bytes / block) + 1) * block;
+                expected[i] = {offset, nbytes, arena.data + i * slot_bytes, true};
+                CHECK(ring.queue({f.fd, offset, nbytes}, arena.data + i * slot_bytes, i, false));
+            }
+            CHECK(ring.submit(hi_depth));
+            CHECK(collect(ring, f, expected, hi_depth));
+        }
+        CHECK(ring.pending() == 0);
+        ring.close_ring();
+        std::printf("pool_ring[depth=%u]: done\n", hi_depth);
+    }
 #if defined(__linux__)
     exercise<ssd::io::linux_ring>("linux_ring", f, false, [](const ssd::io::linux_ring &) { return "io_uring"; });
 #endif

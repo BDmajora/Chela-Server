@@ -165,6 +165,21 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    uint32_t max_context_cells() const override;
+
+    void set_commit(const commit_cb & commit) override;
+    bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override;
+    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
+    bool can_spill() const override;
+    bool spill_one_device_layer() override;
+    bool cells_short(uint32_t n_tokens) const override;
+    bool reserve_cells(uint32_t n_tokens) override;
+    bool fit_cells(uint32_t n_tokens) override;
+    uint32_t get_generation() const override;
+    bool get_can_grow() const override;
+
+    void state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const override;
+    void state_admit(const llama_state_rows & rows, llama_seq_id dest) override;
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
@@ -213,6 +228,9 @@ private:
 
     void clear_compressed(llama_seq_id seq_id, bool data);
 
+    // the cells a compressed cache of `ratio` needs for n_tokens more tokens than the sequences hold
+    uint32_t comp_cells(uint32_t n_tokens, uint32_t ratio) const;
+
     void state_write_until(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos pos_last) const;
 };
 
@@ -257,6 +275,7 @@ public:
 
     void set_input_k_idxs(ggml_tensor * dst) const;
     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_kq_raw_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_k_rot(ggml_tensor * dst) const;
 
     // see llama_kv_cache::get_prev_tokens(); the engram n-gram hash needs the preceding tokens
