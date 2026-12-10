@@ -574,20 +574,22 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    for (const auto & [buft, size] : memory_breakdown()) {
-        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buft_name(buft), size/1024.0/1024.0);
-    }
+    if (llama_memory_probe::depth() == 0) { // a cache built only to be sized is not one the context has
+        for (const auto & [buft, size] : memory_breakdown()) {
+            LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buft_name(buft), size/1024.0/1024.0);
+        }
 
-    {
-        const size_t memory_size_k = size_k_bytes();
-        const size_t memory_size_v = size_v_bytes();
+        {
+            const size_t memory_size_k = size_k_bytes();
+            const size_t memory_size_v = size_v_bytes();
 
-        LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
-                (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), n_cells, (int) layers.size(), n_seq_max, n_stream,
-                ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
-                ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
-        if (grows) {
-            LLAMA_LOG_INFO("%s: cells allocated as used, %u at a time, up to %u\n", __func__, n_grow, kv_size);
+            LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
+                    (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), n_cells, (int) layers.size(), n_seq_max, n_stream,
+                    ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
+                    ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
+            if (grows) {
+                LLAMA_LOG_INFO("%s: cells allocated as used, %u at a time, up to %u\n", __func__, n_grow, kv_size);
+            }
         }
     }
 

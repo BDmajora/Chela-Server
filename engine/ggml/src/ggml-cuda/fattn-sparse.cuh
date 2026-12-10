@@ -13,10 +13,11 @@ static inline int32_t ggml_cuda_flash_attn_sparse_n_kv_max(const ggml_tensor * d
     if (!mask || mask->ne[2] != 1) {
         return 0;
     }
-    for (const ggml_tensor * t : {K, dst->src[2]}) {
-        if (t->type == GGML_TYPE_TURBO2_0 || t->type == GGML_TYPE_TURBO3_0 || t->type == GGML_TYPE_TURBO4_0) {
-            return 0; // the sparse kernels read no TurboQuant blocks
-        }
+    const auto is_turbo = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_TURBO2_0 || t->type == GGML_TYPE_TURBO3_0 || t->type == GGML_TYPE_TURBO4_0;
+    };
+    if (is_turbo(K) || is_turbo(dst->src[2])) {
+        return 0; // the sparse kernels read no TurboQuant blocks
     }
     const enum ggml_flash_attn_mask_mode mask_mode = ggml_flash_attn_ext_get_mask_mode(dst);
     if (mask_mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {

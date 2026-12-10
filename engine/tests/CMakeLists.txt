@@ -691,7 +691,6 @@ if (TARGET ggml-cpu AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 test-ssd-vram-format-compat test-ssd-vram-pool-cuda
                 test-ssd-vram-elastic test-ssd-vram-reclaim test-ssd-vram-mixed test-ssd-vram-payload)
             add_executable(${tier_test} ssd/${tier_test}.cpp)
-            ssd_gpu_test_language(${tier_test})
             target_compile_features(${tier_test} PRIVATE cxx_std_17)
             target_compile_options(${tier_test} PRIVATE -fno-fast-math -ffp-contract=off)
             target_include_directories(${tier_test} PRIVATE ../ggml/src ../ggml/src/ggml-cpu ../ggml/src/ggml-cuda/ssd ../vendor)
