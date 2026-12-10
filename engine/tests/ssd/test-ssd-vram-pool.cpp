@@ -567,5 +567,74 @@ int main() { try {
         require(!w.holds(0, 1) && w.holds(0, 2) && w.holds(0, 3) && w.holds(1, 10),
                 "warm topic-shift swap touched unique VRAM-only, hot backup, or active seed");
     }
+    // The request-level prior: counts as if the predicted rates had been selected, in effect at that layer's prepare.
+    {
+        vram_slot_table t(2,{1,2},true,0,true,16,1,2,8);
+        std::vector<float> rates(8,0.0f);rates[3]=2.0f;
+        t.next_token();
+        rejected([&]{t.set_prior(0,rates.data(),8);}); // not a layer of the table
+        rejected([&]{t.set_prior(1,rates.data(),7);}); // another expert count
+        auto hot=request(1,3),cold=request(1,5);
+        t.set_prior(1,rates.data(),8);
+        const double memory=1/(1-std::exp2(-1.0/16));
+        require(std::fabs(t.layers[1].counts[3]-2*memory)<1e-9,"the prior is not the count the rate leaves");
+        ssd_vram_request both[]={cold,hot};
+        t.prepare(both,2);
+        require(std::fabs(t.layers[1].counts[3]-(2*memory*std::exp2(-1.0/16)+1))<1e-9,
+                "the layer's prepare did not decay the prior one token and add the selection");
+        require(t.admissions[0]>=0 && t.admissions[1]>=0,"free slots refused selected experts");
+        publish(t);
+        // in a full table the prior keeps the predicted resident against an unpredicted one's selection
+        t.next_token();const auto newer=request(1,6);
+        t.prepare(&newer,1);
+        require(t.admissions[0]>=0 && t.slots[size_t(t.admissions[0])].key.expert==6,"the admission took no slot");
+        publish(t);
+        require(t.holds(1,3),"a predicted resident was evicted before an unpredicted one");
+        t.next_token();t.prepare(&newer,1);
+        rejected([&]{t.set_prior(1,rates.data(),8);});
+        t.finish();
+        vram_slot_table lru(2,{1,2},false);lru.next_token();lru.set_prior(1,nullptr,0);
+        require(!lru.priors,"a table without counts took a prior");
+    }
+    // The lookahead: an expert of the next layer goes up ahead of its selection on prepare's terms.
+    {
+        vram_slot_table t(2,{1,2},true,1.5,true,16,1,2,8);
+        auto a=request(2,1),b=request(2,2),c=request(2,3);
+        t.next_token();
+        require(t.reserve_lookahead(a,1.0)<0,"a lookahead went up before the tier knew what a use saves");
+        rejected([&]{t.reserve_lookahead(a,1.5);});
+        t.candidate_saving=t.ram_saving=10;t.drive_saving=100;
+        static bool ram=true;
+        t.ram_holds=[](void *,int32_t,int32_t){return int(ram);};
+        const int slot=t.reserve_lookahead(a,0.9);
+        require(slot>=0 && t.slots[size_t(slot)].uploading && !t.slots[size_t(slot)].valid,"a free slot refused the lookahead");
+        require(t.holds(2,1) && t.reserve_lookahead(a,0.9)<0,"an expert on its way was admitted again");
+        holds_match(t,"lookahead reservation");
+        t.publish_upload(size_t(slot),a);
+        require(t.layers[2].counts[1]==0,"a lookahead counted a selection decode has not made");
+        t.prepare(&a,1);
+        require(t.hits[0]==slot && t.lookahead_used==1 && !t.slots[size_t(slot)].lookahead,"the next layer's selection was not a hit");
+        publish(t);
+        // a live layer's locked slots are no victims; an idle slot is
+        t.next_token();
+        t.prepare(&a,1);
+        const int second=t.reserve_lookahead(b,0.9);
+        require(second>=0 && second!=slot,"a lookahead took the live layer's slot");
+        t.finish();t.publish_upload(size_t(second),b);
+        // the table is full: a first selection evicts nothing, and nothing goes for a prediction whose expert would
+        // have to come back from the drive; an expert in use takes the unused lookahead's slot
+        t.next_token();
+        t.prepare(&a,1);publish(t);
+        require(t.reserve_lookahead(c,1.0)<0,"an expert no token had selected took a slot");
+        std::vector<float> rates(8,0.0f);rates[3]=0.5f;rates[1]=1.0f;
+        t.next_token();t.set_prior(2,rates.data(),8);
+        ram=false;
+        require(t.reserve_lookahead(c,1.0)<0,"a lookahead evicted an expert only the drive has");
+        ram=true;
+        const int third=t.reserve_lookahead(c,1.0);
+        require(third==second && t.lookahead_unused==1,"the unused lookahead was not the victim, or not counted");
+        t.cancel_upload(size_t(third),c);
+        holds_match(t,"lookahead cancelled");
+    }
     std::printf("VRAM_GLOBAL_POOL_PASS assertions=%d\n",checks);return 0;
 } catch(const std::exception & e) { std::fprintf(stderr,"VRAM_GLOBAL_POOL_FAIL: %s\n",e.what());return 1; } }

@@ -1757,6 +1757,46 @@ struct expert_cache {
         e.last_touch = ++clock;
         return true;
     }
+    // A request's predicted selections per decode token (ssd::place::expert_predictor): count_decay2 starts the layer
+    // from the counts those rates would have left, for the experts predicted above the layer's mean, instead of the
+    // previous request's heat, which the prediction already weighs. It orders only evictions, and its half-life of two
+    // tokens hands over to the request's own selections within a few tokens. Skipped when the ledger has no room for
+    // the map's nodes. Between layers, as a layer's prepare updates the same counts.
+    void set_prior(int32_t layer_id, const float * rates, size_t n) {
+        if (policy != count_decay2 || !rates || !n) { return; }
+        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
+        if (found == layers.end()) { return; }
+        double total = 0;
+        for (size_t e = 0; e < n; ++e) { total += rates[e]; }
+        const double mean = total / double(n), memory = 1.0 / (1.0 - std::exp2(-0.5));
+        size_t nodes = 0;
+        for (size_t e = 0; e < n; ++e) { nodes += rates[e] > mean; }
+        auto ticket = take_guard(multiply(nodes, allocation_cost(sizeof(std::pair<const int32_t, double>) + 4 * sizeof(void *))));
+        if (!ticket) { return; }
+        try {
+            found->count_frequency.clear();
+            for (size_t e = 0; e < n; ++e) {
+                if (rates[e] > mean) { found->count_frequency[int32_t(e)] = double(rates[e]) * memory; }
+            }
+        } catch (const std::bad_alloc &) { found->count_frequency.clear(); return; }
+        found->count_step = age_steps;
+        ticket.value.commit();
+    }
+    // The slot that holds the expert's whole payload now, or -1: nothing still being read, and no other source.
+    int find_valid(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles) const {
+        if (!active || !arena) { return -1; }
+        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
+        if (found == layers.end()) { return -1; }
+        const size_t layer_index = size_t(found - layers.begin());
+        source_key keys[3];
+        for (int role = 0; role < 3; ++role) { keys[role] = key(roles[role]); }
+        for (size_t i = found->begin; i < found->begin + found->count; ++i) {
+            const auto & e = entries[i];
+            if (e.enabled && e.valid && !e.inflight && !e.reserved && e.resident && e.layer_index == layer_index && e.id == expert &&
+                    e.source[0] == keys[0] && e.source[1] == keys[1] && e.source[2] == keys[2]) { return int(i); }
+        }
+        return -1;
+    }
     // Whether the layer's slots hold the expert or a read of it is on its way. Changes nothing: the next-layer
     // prefetch's statistics ask it for every rank of a hint, read or not.
     bool holds(int32_t layer_id, int32_t expert) const {

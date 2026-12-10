@@ -4963,6 +4963,85 @@ static void rows_tests(fixture_inputs & inputs, int threads, int depth) {
     std::printf("CPU_SINK_ROWS_OK threads=%d ring_experts=%d\n", threads, depth);
 }
 
+// decode.drop_mass: with nothing cached every expert may go, lowest weight first, within the budget and with at least
+// half of the picks kept. The run equals, bit for bit, the router's slots without those experts and the kept weights
+// scaled back to the total, as a caller would pass them; a run of several rows drops each row's own. And trace.file: a
+// sink that decoded after a prompt leaves its predictor there, which the next one reads.
+static void drop_tests(fixture_inputs & inputs, int threads, int depth) {
+    const ssd_cpu_sink_activation clamp = { SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, 0.75f, nullptr, 0.0f };
+    fixture f;
+    f.type = GGML_TYPE_Q8_0;
+    f.down_type = GGML_TYPE_Q8_0;
+    f.latent = 512;
+    f.hidden = 256;
+    make_synthetic(f, 20261103);
+    std::mt19937 rng(4102);
+    std::normal_distribution<float> sample(0.0f, 1.5f);
+    const int rows = 2;
+    std::vector<float> input(static_cast<size_t>(f.latent) * rows);
+    for (auto & value : input) { value = sample(rng); }
+    const std::vector<int32_t> ids = { 5, 1, 7, 2, 6, 3, /* row 1 */ 9, 5, 11, 8, 1, 4 };
+    const std::vector<float> weights = { .4f, .25f, .15f, .1f, .06f, .04f, .5f, .3f, .1f, .05f, .03f, .02f };
+    auto reference = make_sink(inputs, f, threads, depth);
+    inputs.set("drop_mass", "20");
+    auto dropping = make_sink(inputs, f, threads, depth);
+    inputs.set("drop_mass", "0");
+    // 0.20 of the mass: .04, .06 and .1 go (exactly the budget), which leaves the three picks of six that must stay
+    const std::vector<int32_t> kept_ids = { 5, 1, 7, -1, -1, -1, 9, 5, 11, -1, -1, -1 };
+    std::vector<float> kept_weights(weights.size());
+    for (int row = 0; row < rows; ++row) {
+        double total = 0, dropped = 0;
+        for (int i = 0; i < 6; ++i) {
+            total += weights[size_t(row * 6 + i)];
+        }
+        for (int i = 5; i >= 0; --i) { // in the order they go: the lowest weight first
+            if (kept_ids[size_t(row * 6 + i)] < 0) { dropped += weights[size_t(row * 6 + i)]; }
+        }
+        for (int i = 0; i < 6; ++i) {
+            const double w = weights[size_t(row * 6 + i)];
+            kept_weights[size_t(row * 6 + i)] = kept_ids[size_t(row * 6 + i)] < 0 ? float(w) : float(w * (total / (total - dropped)));
+        }
+    }
+    tensors meta(f, 1);
+    ssd_cpu_sink_stats stats = {};
+    char error[512] = {};
+    for (int n : { 1, rows }) {
+        std::vector<float> expected(size_t(f.latent) * size_t(n)), got(expected.size());
+        require(ssd_cpu_sink_run_rows(reference.get(), meta.layer, input.data(), kept_ids.data(), kept_weights.data(), 6, n, &clamp,
+            expected.data(), &stats, error, sizeof(error)), error);
+        require(ssd_cpu_sink_run_rows(dropping.get(), meta.layer, input.data(), ids.data(), weights.data(), 6, n, &clamp,
+            got.data(), &stats, error, sizeof(error)), error);
+        require(std::memcmp(got.data(), expected.data(), got.size() * sizeof(float)) == 0, "a dropped run differs from the router's kept slots");
+    }
+    const std::string file = test_resources::temp_file("ssd-expert-trace-test");
+    std::remove(file.c_str());
+    inputs.set("trace_file", file.c_str()); inputs.set("trace_capacity", "4"); inputs.set("trace_prior", "1");
+    std::vector<float> first;
+    for (int run = 0; run < 2; ++run) {
+        auto traced = make_sink(inputs, f, threads, depth);
+        const uint64_t bytes = 8 * triplet_bytes(f);
+        configure_cache(traced.get(), bytes, { 1, 2 }, 4);
+        std::vector<float> out(static_cast<size_t>(f.latent));
+        for (int token = 1; token <= 6; ++token) {
+            begin_cache(traced.get(), 1, token);
+            require(ssd_cpu_sink_run_activation(traced.get(), meta.layer, input.data(), ids.data(), weights.data(), 6, &clamp,
+                out.data(), &stats, error, sizeof(error)), error);
+        }
+        if (run == 0) { first = out; }
+        require(out == first, "the predictor changed a result");
+        traced.reset();
+        std::FILE * written = std::fopen(file.c_str(), "rb");
+        require(written != nullptr, "the predictor left no trace file");
+        char magic[8] = {};
+        const bool read = std::fread(magic, 1, 8, written) == 8;
+        std::fclose(written);
+        require(read && !std::memcmp(magic, "ISXTRACE", 8), "the trace file is not one");
+    }
+    std::remove(file.c_str());
+    for (const char * key : { "trace_file", "trace_capacity", "trace_prior", "drop_mass" }) { inputs.unset(key); }
+    std::printf("CPU_SINK_DROP_OK threads=%d ring_experts=%d\n", threads, depth);
+}
+
 int main(int argc, char ** argv) {
     // As llama_backend_init does: on Windows ggml_time_us divides by the timer frequency this records.
     ggml_time_init();
@@ -4977,7 +5056,7 @@ int main(int argc, char ** argv) {
         bool cache_policy_mode = false, cache_large_mode = false, cache_pressure_transition = false, cache_unbounded = false;
         bool activation_mode = false, q2_activation_mode = false, dsv41_iq_mode = false, muse_q8_mode = false, muse_bf16_mode = false;
         bool auto_ring_mode = false, prefetch_mode = false, cache_load_mode = false, work_reclaim_mode = false, threadpool_mode = false;
-        bool swiglu_mode = false, swiglu_q2_mode = false, lookahead_mode = false, rows_mode = false;
+        bool swiglu_mode = false, swiglu_q2_mode = false, lookahead_mode = false, rows_mode = false, drop_mode = false;
         bool swiglu_graph_only = false;
         std::string pack, prefix, swiglu_workspace_shape;
         for (int i = 1; i < argc; ++i) {
@@ -5027,6 +5106,7 @@ int main(int argc, char ** argv) {
             else if (!std::strcmp(argv[i], "--swiglu-workspace-shape")) { swiglu_workspace_shape = argument(); }
             else if (!std::strcmp(argv[i], "--lookahead-tests")) { lookahead_mode = true; }
             else if (!std::strcmp(argv[i], "--rows-tests")) { rows_mode = true; }
+            else if (!std::strcmp(argv[i], "--drop-tests")) { drop_mode = true; }
             else { throw std::runtime_error("usage: test-ssd-cpu-sink [--registered-lifecycle|--cache-tests|--cache-pressure] [--threads N] [--fixture KEY=VALUE] [--real-pack FILE --fixture-prefix PREFIX --ring-experts N --repeats N --warmup N --policy fixture|top16|top8|mass085 --jsonl FILE --resident-dir TMPFS]"); }
         }
         require(options.threads >= 2 && options.threads <= 128 && options.ring_experts >= 1 && options.ring_experts <= 32, "invalid thread/ring count");
@@ -5037,7 +5117,7 @@ int main(int argc, char ** argv) {
             test_resources::io_ring();
         }
         if (cache_mode || hitrate_mode || elastic_cache_mode || cache_load_mode || work_reclaim_mode || max_cache_mode ||
-                early_up_gate_mode || rows_mode ||
+                early_up_gate_mode || rows_mode || drop_mode ||
                 role_major_mode || nonblocking_down_mode || poll_mode || poll_early_mode || schedules_mode ||
                 prefetch_mode || cache_policy_mode || cache_large_mode || activation_mode || muse_q8_mode || muse_bf16_mode ||
                 lookahead_mode) {
@@ -5086,6 +5166,7 @@ int main(int argc, char ** argv) {
             return 0;
         }
         if (lookahead_mode) { lookahead_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
+        if (drop_mode) { drop_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (rows_mode) { rows_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (trace_profile_mode) { trace_profile_test(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (prefetch_mode) { prefetch_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }

@@ -356,6 +356,21 @@ add_test(NAME ssd_runtime_policy COMMAND test-ssd-runtime-policy)
 set_property(TEST ssd_runtime_policy PROPERTY LABELS main)
 chelaserver_ci_test(test-ssd-runtime-policy ssd_runtime_policy)
 
+# The request-level expert predictor, and the GPU tier's slot table over a synthetic request stream with and without it.
+add_executable(test-ssd-expert-trace ssd/test-ssd-expert-trace.cpp)
+target_compile_features(test-ssd-expert-trace PRIVATE cxx_std_17)
+target_include_directories(test-ssd-expert-trace PRIVATE ../ggml/src)
+add_test(NAME ssd_expert_trace COMMAND test-ssd-expert-trace)
+set_property(TEST ssd_expert_trace PROPERTY LABELS main)
+chelaserver_ci_test(test-ssd-expert-trace ssd_expert_trace)
+
+add_executable(test-ssd-vram-prior-replay ssd/test-ssd-vram-prior-replay.cpp)
+target_compile_features(test-ssd-vram-prior-replay PRIVATE cxx_std_17)
+target_include_directories(test-ssd-vram-prior-replay PRIVATE ../ggml/src ../ggml/include)
+add_test(NAME ssd_vram_prior_replay COMMAND test-ssd-vram-prior-replay)
+set_property(TEST ssd_vram_prior_replay PROPERTY LABELS main)
+chelaserver_ci_test(test-ssd-vram-prior-replay ssd_vram_prior_replay)
+
 add_executable(test-ssd-prefill-cost ssd/test-ssd-prefill-cost.cpp)
 target_compile_features(test-ssd-prefill-cost PRIVATE cxx_std_17)
 target_include_directories(test-ssd-prefill-cost PRIVATE ../ggml/src/ggml-cpu)
@@ -828,6 +843,11 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_cpu_sink_rows_d1 COMMAND test-ssd-cpu-sink --rows-tests --threads 2 --ring-experts 1
         --fixture read_fixed=1 --fixture profile=0)
     set_tests_properties(ssd_cpu_sink_rows ssd_cpu_sink_rows_d1 PROPERTIES TIMEOUT 180)
+    # decode.drop_mass: a run that drops picks, against the router's slots without them; the expert predictor's file.
+    add_test(NAME ssd_cpu_sink_drop COMMAND test-ssd-cpu-sink --drop-tests --threads 4 --ring-experts 2
+        --fixture ready_first=1 --fixture early_up_gate=1 --fixture role_major=1
+        --fixture nonblocking_down_sched=1 --fixture dynamic_rows=1)
+    set_tests_properties(ssd_cpu_sink_drop PROPERTIES TIMEOUT 180)
     # Muse Spark's experts with their post norm (Q8_0; BF16, also from native payload ranges and the RAM cache) in
     # decode and grouped prefill, against the MoE graph Muse builds, bit for bit.
     add_test(NAME ssd_cpu_sink_muse_q8_0 COMMAND test-ssd-cpu-sink --muse-q8-test --threads 2)

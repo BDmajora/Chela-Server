@@ -15,9 +15,14 @@ Python resource. There are no environment mirrors or legacy-name aliases.
 | `prefill.lookahead` | integer / boolean | `1` | plan | all |  |
 | `vram.budget` | budget / bytes | `auto` | plan | all |  |
 | `vram.max_slots` | integer / slots | `0` | plan | all | CUDA, ROCm |
+| `vram.lookahead` | integer / predicted experts | `0` | plan | all | CUDA, ROCm |
 | `vram.reserve_mib` | integer / MiB | `0` | launch | all | CUDA, ROCm |
 | `host.headroom_mib` | integer / MiB | `512` | plan | all |  |
 | `host.budget_mib` | integer / MiB | `0` | plan | darwin, windows |  |
+| `decode.drop_mass` | integer / percent of routing weight | `0` | plan | all |  |
+| `trace.capacity` | integer / requests | `32` | plan | all |  |
+| `trace.prior` | integer / boolean | `1` | plan | all |  |
+| `trace.file` | paths / path | `[]` | plan | all |  |
 | `kv.spill_directory` | paths / path | `[]` | launch | all |  |
 | `model.engram_prefetch` | integer / boolean | `0` | model | all |  |
 | `model.hc_fused` | integer / boolean | `1` | model | all |  |
@@ -235,6 +240,35 @@ so the pool stays off, with a `[kimi_vram_warm] status=off` line, for MXFP4 and 
 `[kimi_vram_warm]` reports the copies made and the requests they served. In the synthetic replay
 (`test-kimi-vram-prior-replay`) the same bytes served more requests as ordinary slots, so give the pool memory only
 where a measurement on the real model and link says it pays.
+
+## Expert prediction
+
+The `trace.*` keys configure the executor's request-level expert predictor (`ggml-ssd/place/expert-trace.h`,
+described in [how it works](architecture.md#expert-prediction)). It predicts, when a request's decode starts, which
+experts its decode tokens will select, as a rate per token for every routed expert. `trace.capacity` is how many
+earlier requests it keeps traced (their prompts' and their decodes' expert activation matrices) to match a new
+prompt against; zero keeps prediction to the request's own prompt, the previous request and the long-run usage
+profile. With `trace.prior = 1` the GPU expert tier and the RAM cache start each request's decode from the predicted
+rates instead of the previous request's selection counts; it changes which experts they hold, never a result.
+`trace.file` names at most one file that keeps the traces and the profile across runs, for the same expert geometry and
+types only; another model's file is left alone and replaced at the next write. The file is written at request
+boundaries (at most every 30 seconds) and when the context closes, through a temporary file renamed over it.
+
+`vram.lookahead` sends up to that many of the next layer's router-predicted experts from RAM to the GPU tier ahead of
+their selection, while the layer before runs. It is off by default because each one spends link time: a positive value
+needs a measurement on the machine (`[ssd_vram_lookahead]` reports the experts asked, sent and used). The tier takes
+one into an empty slot, or into one whose expert RAM keeps a copy of, when its count weighed by how often that rank of
+the hint is selected beats that expert's. The sink sends only as many as their measured uploads fit in the measured time
+to the next layer's prepare, which waits for them.
+
+## Approximate decode
+
+`decode.drop_mass` trades a little fidelity for time. It is off by default and changes results, so that a run with it is
+no longer comparable bit for bit, and it must be judged by what it does to the model's output on the machine that uses
+it. It skips, per decode token and layer, routed experts that are in neither the GPU tier nor the RAM cache while the
+routing weight they carry stays below that percentage of the layer's selections; the weights of the kept experts are
+scaled back to the original sum. At least half of a token's experts stay. `[ssd_expert_drop]` reports the experts and
+the weight dropped. Prefill always computes every route.
 
 ## File and CLI contract
 

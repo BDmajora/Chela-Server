@@ -218,6 +218,98 @@ void run_rows(fixture_inputs & inputs, size_t & checks, double & worst_rel, doub
         worst_abs);
 }
 
+// The tier's lookahead (vram.lookahead) and prior through the sink: experts large enough that the GPU saves time,
+// selections whose four experts move on every ten tokens, in a tier smaller than the experts they visit and a RAM cache that holds
+// them all, each layer's selection hinted before the layer before it runs. Which experts go up ahead changes where they
+// are computed, never a result. Runs its checks of the two counters only with a finite cgroup, which the RAM cache
+// needs (test_resources); without one the tier is reached only through its reads.
+void run_lookahead(fixture_inputs & inputs, size_t & checks, double & worst_rel, double & worst_abs) {
+    fixture f;
+    f.type = GGML_TYPE_Q8_0;
+    f.down_type = GGML_TYPE_Q8_0;
+    f.latent = 2048;
+    f.hidden = 1024;
+    f.experts = 16;
+    make_synthetic(f, 20261103u);
+    const uint64_t unit = triplet_bytes(f);
+
+    inputs.set("vram_budget", "0");
+    set_switch(inputs, "tier.global", false);
+    set_switch(inputs, "vram_async", false);
+    set_switch(inputs, "vram_deferred", false);
+    set_switch(inputs, "early_up_gate", false);
+    set_switch(inputs, "role_major", false);
+    set_switch(inputs, "nonblocking_down_sched", false);
+    auto cpu = make_sink(inputs, f, 9, 8);
+
+    inputs.set("vram_budget", std::to_string(10 * unit).c_str());
+    inputs.set("tier.safety_mib", "32");
+    set_switch(inputs, "tier.global", true);
+    set_switch(inputs, "vram_async", true);
+    set_switch(inputs, "vram_deferred", true);
+    set_switch(inputs, "tier.keep_across_requests", true);
+    set_switch(inputs, "early_up_gate", true);
+    set_switch(inputs, "role_major", true);
+    set_switch(inputs, "nonblocking_down_sched", true);
+    inputs.set("tier.policy", "count_decay2");
+    inputs.set("tier.half_life", "4");
+    inputs.set("trace_capacity", "8");
+    set_switch(inputs, "trace_prior", true);
+    inputs.set("vram_lookahead", "2");
+    auto mixed = make_sink(inputs, f, 9, 8);
+    inputs.set("trace_capacity", "0");
+    set_switch(inputs, "trace_prior", false);
+    inputs.set("vram_lookahead", "0");
+    inputs.set("tier.policy", "lru");
+    inputs.set("tier.half_life", "2");
+
+    const uint64_t ram_bytes = 2 * uint64_t(f.experts) * unit;
+    configure_cache(cpu.get(), ram_bytes, {1, 2}, f.experts);
+    configure_cache(mixed.get(), ram_bytes, {1, 2}, f.experts);
+    const ssd_cpu_sink_activation activation = { SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, 0.75f, nullptr, 0.0f };
+    const auto selection = [&](int token, int layer) {
+        std::vector<int32_t> ids;
+        for (int i = 0; i < 4; ++i) { ids.push_back(int32_t((token / 10 * 4 + i + layer) % f.experts)); }
+        return ids;
+    };
+    for (int token = 1; token <= 60; ++token) {
+        begin_cache(cpu.get(), 92, uint64_t(token));
+        begin_cache(mixed.get(), 92, uint64_t(token));
+        for (int layer : {1, 2}) {
+            const auto ids = selection(token, layer);
+            const std::vector<float> weights(4, 0.25f);
+            std::vector<float> input(static_cast<size_t>(f.latent)), expected(input.size()), got(input.size());
+            for (int i = 0; i < f.latent; ++i) { input[size_t(i)] = 1.3f * std::sin(float(i * 7 + token * 13 + layer * 3)); }
+            if (layer == 1) {
+                const auto next = selection(token, 2);
+                ssd_cpu_sink_prefetch_hint(mixed.get(), 2, next.data(), int(next.size()));
+            }
+            tensors meta(f, layer);
+            for (int arm = 0; arm < 2; ++arm) {
+                ssd_cpu_sink_stats stats = {};
+                char error[512] = {};
+                require(ssd_cpu_sink_run_activation(arm ? mixed.get() : cpu.get(), meta.layer,
+                    input.data(), ids.data(), weights.data(), int(ids.size()), &activation, (arm ? got : expected).data(),
+                    &stats, error, sizeof(error)), std::string("lookahead sink run failed: ") + error);
+                require(stats.read_errors == 0 && stats.pending_reads == 0, "lookahead VRAM work did not drain");
+                ++checks;
+            }
+            for (float value : got) { require(std::isfinite(value), "lookahead output is non-finite"); }
+            const double rel = relative_l2(got, expected);
+            worst_rel = std::max(worst_rel, rel);
+            worst_abs = std::max(worst_abs, max_abs_error(got, expected));
+            require(rel <= 2e-2, "lookahead output exceeds 2e-2 relative L2");
+            ++checks;
+        }
+    }
+    ssd_cpu_sink_cache_stats stats = {};
+    ssd_cpu_sink_cache_get_stats(mixed.get(), &stats);
+    require(stats.prior_layers > 0, "the tier took no prior");
+    if (stats.capacity_bytes) { require(stats.lookahead_uploads > 0, "no predicted expert went up ahead of its selection"); }
+    std::printf("GENERIC_VRAM_LOOKAHEAD_PASS priors=%llu lookahead_uploads=%llu ram_cache=%d worst_rel_l2=%.6g\n",
+        (unsigned long long) stats.prior_layers, (unsigned long long) stats.lookahead_uploads, int(stats.capacity_bytes != 0), worst_rel);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -268,6 +360,7 @@ int main(int argc, char ** argv) {
         run_host_jobs(inputs, GGML_TYPE_Q8_0, checks);
         run_host_jobs(inputs, GGML_TYPE_MXFP4, checks);
         run_rows(inputs, checks, worst_rel, worst_abs);
+        run_lookahead(inputs, checks, worst_rel, worst_abs);
         std::printf("REAL_GPU_GENERIC_TIER_PASS checks=%zu worst_rel_l2=%.6g worst_abs=%.6g\n",
             checks, worst_rel, worst_abs);
         return 0;

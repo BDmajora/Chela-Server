@@ -109,7 +109,7 @@ struct fixture_inputs {
             "cache_prefill_slots", "cache_layer_quotas", "vram_budget", "vram_async",
             "vram_deferred", "vram_prefill", "decode_import_window_bytes", "decode_import_cap_bytes",
             "decode_import_probe_min_bytes", "place_costs", "trace", "timeline", "profile",
-            "mrc", "ledger"
+            "mrc", "ledger", "drop_mass", "trace_capacity", "trace_prior", "trace_file", "vram_lookahead"
         };
         if (std::none_of(std::begin(recognized), std::end(recognized), [&](const char * item) { return key == item; })) {
             throw std::runtime_error("unknown explicit fixture field " + key);
@@ -208,8 +208,10 @@ struct fixture_inputs {
         FIXTURE_INT(vram_budget); FIXTURE_INT(lookahead_fail_every);
         FIXTURE_INT(decode_import_window_bytes); FIXTURE_INT(decode_import_cap_bytes);
         FIXTURE_INT(decode_import_probe_min_bytes);
+        FIXTURE_INT(drop_mass); FIXTURE_INT(trace_capacity); FIXTURE_INT(vram_lookahead); FIXTURE_BOOL(trace_prior);
 #undef FIXTURE_BOOL
 #undef FIXTURE_INT
+        if (const char * value = get("trace_file")) { out.trace_file = value; }
         if (const char * value = get("cache_policy")) { out.cache_policy = value; }
         if (const char * value = get("cache_allocation")) { out.cache_allocation = value; }
         out.io_cpus = cpus("io_cpus");

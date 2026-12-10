@@ -61,6 +61,7 @@ struct sink_vram {
     const ssd_vram_host_api * host_api = nullptr;
     uint64_t host_experts = 0;
     const ssd_vram_policy_api * policy_api = nullptr; // optional: miss cost, host demand and floor, host reclaim
+    const ssd_vram_prior_api * prior_api = nullptr;   // optional: a request's predicted selections, the lookahead's uploads
     bool seen_ram_miss = false; // latched once decode has reported a RAM-cache hit cost
     sink_cache * demote_cache = nullptr;
     int32_t demote_exclude_layer = -1;
@@ -216,6 +217,12 @@ struct sink_vram {
                 throw std::runtime_error("GPU tier admission-policy ABI mismatch");
             }
         }
+        if (configuration.gpu.prior && has_residency) {
+            prior_api = configuration.gpu.prior;
+            if (prior_api->version != 1 || prior_api->size != sizeof(*prior_api) || !prior_api->set_prior || !prior_api->lookahead) {
+                throw std::runtime_error("GPU tier prior ABI mismatch");
+            }
+        }
         if (configuration.gpu.host) {
             host_api = configuration.gpu.host;
             if (!host_api || host_api->version != 3 || host_api->size != sizeof(*host_api) ||
@@ -325,15 +332,41 @@ struct sink_vram {
         check(elastic->preload_slots(context, &slots, error, sizeof(error)), error);
         return size_t(std::max(0, slots));
     }
-    // One expert into an empty slot from its roles in host memory, keyed as decode keys it (sink_cache::key):
-    // false when no slot is empty or the tier holds it already.
-    bool preload(int32_t layer, const sink_request & expert, const void * const * data) {
+    // An expert's identity in the tier: its layer, id and source files.
+    static ssd_vram_request request_key(int32_t layer, const sink_request & expert) {
         ssd_vram_request r = {};
         r.layer = layer; r.expert = expert.id; r.weight = 1.0f;
         for (int role = 0; role < 3; ++role) {
             const auto k = sink_cache::key(expert.role[role]);
             r.role[role] = { k.device, k.inode, k.size, k.offset, k.bytes, k.mtime_s, k.mtime_ns, k.ctime_s, k.ctime_ns, k.inode_hi };
         }
+        return r;
+    }
+    // A predicted expert of `layer` goes up from its RAM slot `entry` (ssd_vram_prior_api::lookahead). True when it
+    // went: the slot then stays leased, as for a deferred admission, until collect_deferred returns it.
+    bool lookahead(int32_t layer, const sink_request & source, int entry, float probability, sink_cache & cache) {
+        if (!context || !prior_api || !deferred_upload) { return false; }
+        const void * data[3];
+        for (int role = 0; role < 3; ++role) {
+            data[role] = source.role[role].nbytes ?
+                static_cast<const char *>(static_cast<const void *>(cache.data(entry, role))) + source.role[role].data_offset : nullptr;
+        }
+        const ssd_vram_request r = request_key(layer, source);
+        cache.acquire_lease(entry, source);
+        char error[512] = {};
+        int queued = 0;
+        const int result = prior_api->lookahead(context, &r, data[0], data[1], data[2], probability, &queued, error, sizeof(error));
+        if (result || !queued) { cache.release_lease(entry); }
+        check(result, error);
+        if (!queued) { return false; }
+        deferred.push_back({ r, source, entry, cache.generation });
+        ++deferred_queued;
+        return true;
+    }
+    // One expert into an empty slot from its roles in host memory, keyed as decode keys it (sink_cache::key):
+    // false when no slot is empty or the tier holds it already.
+    bool preload(int32_t layer, const sink_request & expert, const void * const * data) {
+        const ssd_vram_request r = request_key(layer, expert);
         int copied = 0;
         char error[512] = {};
         check(elastic->preload(context, &r, data[0], data[1], data[2], &copied, error, sizeof(error)), error);

@@ -5,10 +5,7 @@
 // prompt routes from its domain, its decode tokens from its domain with temporal reuse of the token before; a request
 // continues its predecessor's domain with probability 0.4. The tier sees only decode, as the production tier's counts
 // do. A model-free check of the mechanism and its direction; the gain on a real model is a device measurement.
-// The warm arm spends the same memory otherwise: a quarter of the slots' bytes, at half an expert's bytes a copy, buys the
-// warm pool as many entries as half of them; what it serves is not an upload and not a CPU miss, but at low precision.
-#include "vram-slot-table.h"
-#include "vram-warm-pool.h"
+#include "ggml-ssd/gpu/vram-slot-table.h"
 #include "ggml-ssd/place/expert-trace.h"
 
 #include <algorithm>
@@ -22,8 +19,8 @@
 namespace {
 constexpr int layers = 16, experts = 64, k = 4, domains = 8, prompt_tokens = 48, decode_tokens = 40;
 
-kimi_vram_request request(int layer, int expert) {
-    kimi_vram_request r = {};
+ssd_vram_request request(int layer, int expert) {
+    ssd_vram_request r = {};
     r.layer = layer; r.expert = expert; r.weight = 1;
     for (int i = 0; i < 3; ++i) { r.role[i] = { 1, 7, 1u << 30, uint64_t((layer * experts + expert) * 3 + i) * 4096, 4096, 3, 4, 5, 6, 0 }; }
     return r;
@@ -71,27 +68,25 @@ struct workload {
     }
 };
 
-struct result { uint64_t hits = 0, warm = 0, accesses = 0, early_hits = 0, early = 0, uploads = 0, tokens = 0; };
+struct result { uint64_t hits = 0, accesses = 0, early_hits = 0, early = 0, uploads = 0, tokens = 0; };
 
-// The upload's price in hits at which the tier admits, as its measured costs give it (kimi_vram_policy_api): about what
-// a discrete GPU's link and CPU make of it. And the router lookahead: each selection of the next layer is in the hint
-// with this probability (68 % of the picks on Flash-Next, moe-cache's measurement).
-constexpr double admission_cost_hits = 2.0, hint_recall = 0.68;
+// The router lookahead: each selection of the next layer is in the hint with this probability (68 % of the picks on
+// Flash-Next, moe-cache's measurement).
+constexpr double hint_recall = 0.68;
 constexpr int lookahead_depth = 2;
 
 // Replays the same request stream (same seed) through a table of `capacity` slots; with `prior` the predictor's rates
 // start each request's decode, with `lookahead` the next layer's hint goes up ahead of its selection. The hint draws from
 // its own generator: the arms replay the same selections.
-result replay(size_t capacity, bool prior, bool lookahead, int requests, size_t warm_slots = 0) {
+result replay(size_t capacity, bool prior, bool lookahead, int requests, double half_life) {
     workload w;
     std::mt19937 hints(4242);
     std::vector<int> priority(layers);
     std::iota(priority.begin(), priority.end(), 0);
-    vram_slot_table table(capacity, priority, true, 0, true, 16, 0, layers - 1, experts);
-    table.admission_hits = admission_cost_hits;
-    table.track_evicted = warm_slots != 0;
-    std::vector<vram_warm_pool> warm;
-    if (warm_slots) { warm.emplace_back(warm_slots); }
+    vram_slot_table table(capacity, priority, true, 0, true, half_life, 0, layers - 1, experts);
+    // a use the tier serves saves as much against the RAM cache, which has a copy of every expert, for any expert
+    table.candidate_saving = table.ram_saving = 1; table.drive_saving = 10;
+    table.ram_holds = [](void *, int32_t, int32_t) { return 1; };
     ssd::place::expert_predictor predictor;
     if (!predictor.configure(layers, experts, 32)) { throw std::runtime_error("predictor geometry"); }
     result out;
@@ -113,7 +108,6 @@ result replay(size_t capacity, bool prior, bool lookahead, int requests, size_t 
         std::vector<std::vector<int32_t>> previous(layers);
         for (int t = 0; t < decode_tokens; ++t) {
             table.next_token();
-            table.refresh_expected();
             ++out.tokens;
             std::vector<std::vector<int32_t>> selected(layers);
             for (int l = 0; l < layers; ++l) {
@@ -126,19 +120,13 @@ result replay(size_t capacity, bool prior, bool lookahead, int requests, size_t 
                 if (prior && t == 0 && l == 0) {
                     for (int x = 0; x < layers; ++x) { table.set_prior(x, predictor.rates(x), experts); }
                 }
-                std::vector<kimi_vram_request> batch;
+                std::vector<ssd_vram_request> batch;
                 for (int32_t e : ids) { batch.push_back(request(l, e)); }
                 table.prepare(batch.data(), batch.size());
                 for (size_t j = 0; j < batch.size(); ++j) {
                     const bool hit = table.hits[j] >= 0;
                     out.hits += hit; ++out.accesses;
                     if (t < 8) { out.early_hits += hit; ++out.early; }
-                    if (!warm.empty() && !hit && table.admissions[j] < 0) { out.warm += warm[0].find(batch[j]) >= 0; }
-                }
-                if (!warm.empty()) {
-                    for (const auto & v : table.evicted) { warm[0].reserve(v.key); }
-                    table.evicted.clear();
-                    warm[0].release();
                 }
                 for (size_t j = 0; j < table.admissions.size(); ++j) {
                     if (table.admissions[j] >= 0) { table.publish(j); ++out.uploads; }
@@ -161,10 +149,6 @@ result replay(size_t capacity, bool prior, bool lookahead, int requests, size_t 
                         const auto r = request(l + 1, e);
                         const int slot = table.reserve_lookahead(r, hint_recall);
                         if (slot >= 0) { table.publish_upload(size_t(slot), r); ++out.uploads; ++taken; }
-                        if (!warm.empty()) {
-                            for (const auto & v : table.evicted) { warm[0].reserve(v.key); }
-                            table.evicted.clear();
-                        }
                     }
                 }
             }
@@ -178,25 +162,18 @@ int main() {
     try {
         const int requests = 240;
         bool worse = false;
-        for (size_t capacity : { size_t(64), size_t(128), size_t(256) }) {
-            const result base = replay(capacity, false, false, requests), with = replay(capacity, true, false, requests);
-            const result ahead = replay(capacity, true, true, requests);
+        for (double half_life : { 16.0, 64.0 }) for (size_t capacity : { size_t(64), size_t(128), size_t(256) }) {
+            const result base = replay(capacity, false, false, requests, half_life), with = replay(capacity, true, false, requests, half_life);
+            const result ahead = replay(capacity, true, true, requests, half_life);
             const auto rate = [](const result & r) { return double(r.hits) / double(r.accesses); };
             const auto early = [](const result & r) { return double(r.early_hits) / double(r.early); };
             const auto uploads = [](const result & r) { return double(r.uploads) / double(r.tokens); };
-            std::printf("capacity=%zu (%.0f%% of %d) hit_rate base=%.4f prior=%.4f lookahead=%.4f "
+            std::printf("half_life=%.0f capacity=%zu (%.0f%% of %d) hit_rate base=%.4f prior=%.4f lookahead=%.4f "
                 "first8_tokens base=%.4f prior=%.4f lookahead=%.4f uploads_per_token base=%.1f prior=%.1f lookahead=%.1f\n",
-                capacity, 100.0 * double(capacity) / (layers * experts), layers * experts,
+                half_life, capacity, 100.0 * double(capacity) / (layers * experts), layers * experts,
                 rate(base), rate(with), rate(ahead), early(base), early(with), early(ahead),
                 uploads(base), uploads(with), uploads(ahead));
             worse |= rate(with) + 0.005 < rate(base) || rate(ahead) + 0.005 < rate(with);
-            // the same bytes: 3/4 of the slots, and as many copies as half of them
-            const result warm = replay(capacity * 3 / 4, true, true, requests, capacity / 2);
-            const double warm_rate = double(warm.warm) / double(warm.accesses);
-            std::printf("capacity=%zu warm_arm slots=%zu copies=%zu exact=%.4f warm=%.4f on_device=%.4f (slots alone %.4f) "
-                "uploads_per_token=%.1f\n", capacity, capacity * 3 / 4, capacity / 2, rate(warm), warm_rate,
-                rate(warm) + warm_rate, rate(ahead), uploads(warm));
-            if (warm.warm == 0) { throw std::runtime_error("the warm pool served nothing"); }
             if (early(with) <= early(base)) { throw std::runtime_error("the prior did not raise the early-decode hit rate"); }
         }
         if (worse) { throw std::runtime_error("the prior or the lookahead lowered the decode hit rate"); }

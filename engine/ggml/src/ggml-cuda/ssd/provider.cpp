@@ -11,6 +11,7 @@ const ssd_vram_elastic_api * ssd_vram_elastic_get_api();
 const ssd_vram_deferred_api * ssd_vram_deferred_get_api();
 const ssd_vram_host_api * ssd_vram_host_get_api();
 const ssd_vram_policy_api * ssd_vram_policy_get_api();
+const ssd_vram_prior_api * ssd_vram_prior_get_api();
 const ssd::gpu::settings_api * ggml_backend_cuda_ssd_tier_settings_get_api();
 const ssd::gpu::testing::api * ggml_ssd_tier_testing_get_api();
 const ssd::gpu::transport_v2 * ggml_backend_cuda_ssd_transport_v2();
@@ -28,6 +29,7 @@ GGML_BACKEND_API const ssd::gpu::provider_v1 * ggml_backend_cuda_ssd_api_v1() {
         ggml_backend_cuda_ssd_transport_v2(),
         ggml_backend_cuda_device_is_unified, ggml_backend_cuda_ssd_device_ordinal,
         ggml_backend_cuda_ssd_attach_services, ggml_backend_cuda_ssd_stream,
+        ssd_vram_prior_get_api(),
     };
     return &api;
 }

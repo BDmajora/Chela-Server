@@ -417,6 +417,25 @@ struct ssd_vram_policy_api {
     int (*release_storage)(void * context);
     void (*set_ram_demote)(void * context, ssd_vram_ram_demote_fn demote, void * arg);
 };
+// Optional prior extension.
+// set_prior: a request's predicted decode selections (ssd::place::expert_predictor), as selections per decode token of
+// each of the `count` routed experts of `layer`. The tier starts the request's decode from them instead of the previous
+// request's heat (vram_slot_table::set_prior): its admissions and evictions then price the experts the request is
+// expected to use as if it had used them. Between the layers of a decode token (after begin, before that layer's
+// prepare) with no live lease. *applied is 1 when the tier took them; 0 when it has no slots yet (its first decode
+// prepare makes them) or does not serve the layer. A refusal (another phase, another expert count) changes nothing and
+// drains nothing. 0 on success.
+// lookahead: an expert a later layer is predicted to select, with `probability` that it does, goes up ahead of its
+// selection (vram.lookahead), in a slot reserved for a deferred upload. *queued is 1 when it went: the caller keeps the
+// source unchanged and leased until collect returns the request, as for a deferred admit. Inside a decode layer, after
+// its launch; 0 with *queued 0 when the tier holds it or has no victim worth it.
+struct ssd_vram_prior_api {
+    uint32_t version, size;   // 1
+    int (*set_prior)(void * context, int32_t layer, const float * rates, int count, int * applied,
+                     char * error, size_t error_size);
+    int (*lookahead)(void * context, const struct ssd_vram_request * request, const void * up, const void * gate,
+                     const void * down, float probability, int * queued, char * error, size_t error_size);
+};
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -429,6 +448,7 @@ typedef const struct ssd_vram_deferred_api * (*ssd_vram_deferred_get_api_fn)(voi
 typedef const struct ssd_vram_elastic_api * (*ssd_vram_elastic_get_api_fn)(void);
 typedef const struct ssd_vram_host_api * (*ssd_vram_host_get_api_fn)(void);
 typedef const struct ssd_vram_policy_api * (*ssd_vram_policy_get_api_fn)(void);
+typedef const struct ssd_vram_prior_api * (*ssd_vram_prior_get_api_fn)(void);
 const struct ssd_vram_elastic_api * ssd_vram_elastic_get_api(void);
 #ifdef __cplusplus
 }

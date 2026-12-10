@@ -286,6 +286,8 @@ struct tier {
     ~tier(){
         try {
             disarm_reclaimer();unregister_oom_reclaimer();
+            if(table && (table->priors || table->lookaheads))std::fprintf(stderr,"[ssd_vram_prior] priors=%llu lookahead=%llu used=%llu unused=%llu\n",
+                (unsigned long long)table->priors,(unsigned long long)table->lookaheads,(unsigned long long)table->lookahead_used,(unsigned long long)table->lookahead_unused);
             // A server can stop after the response while the last deferred
             // upload is complete but has not been collected. release() first
             // aborts those unpublished table reservations, then frees blocks;
@@ -2891,6 +2893,33 @@ struct tier {
             break;
         }
     }
+    // The prior ABI's set_prior and lookahead (ssd_vram_prior_api).
+    bool set_prior(int32_t layer,const float * rates,int count){
+        if(!rates || count!=n_experts)throw std::runtime_error("VRAM prior expert count");
+        if(!active || !table || is_homed(layer) || layer<0 || size_t(layer)>=table->layers.size() || !format_of(layer))return false;
+        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        table->set_prior(layer,rates,size_t(count));
+        return true;
+    }
+    bool lookahead(const ssd_vram_request & r,const void * const * data,float probability){
+        if(!deferred_upload || !active || !table || !table->in_flight || is_homed(r.layer) || r.layer<0 ||
+                size_t(r.layer)>=table->layers.size())return false;
+        const expert_format * x=format_of(r.layer);
+        if(!x)return false;
+        for(int i=0;i<3;++i)if(r.role[i].bytes!=x->payload[i])throw std::runtime_error("VRAM lookahead role bytes are not the layout's");
+        check_payload(data,*x,"invalid VRAM lookahead source roles");
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if(!failure.empty())throw std::runtime_error(failure);
+            if(size_t(std::count_if(deferred.begin(),deferred.end(),[](const deferred_job & d){return !d.completed;}))>=deferred_capacity)return false;
+            const int slot=table->reserve_lookahead(r,probability);
+            if(slot<0)return false;
+            deferred.push_back({++deferred_sequence,slot,r,{data[0],data[1],data[2]},false,false,false,x});
+            ++deferred_uploads;deferred_peak=std::max(deferred_peak,deferred.size());
+        }
+        upload_cv.notify_one();
+        return true;
+    }
     // wait_layer: a layer to wait for, or SSD_VRAM_COLLECT_ALL, _NONE or _IF_IDLE (ssd_vram_deferred_api).
     void collect(int32_t wait_layer,ssd_vram_request * out,int32_t * aborted,int capacity,int * count){
         if(!count || capacity<0 || (capacity && (!out || !aborted)) || wait_layer<SSD_VRAM_COLLECT_IF_IDLE)throw std::runtime_error("invalid deferred VRAM collect");
@@ -2963,6 +2992,15 @@ int deferred_admit(void * p,const ssd_vram_request * r,const void * up,const voi
 int deferred_collect(void * p,int32_t wait_layer,ssd_vram_request * out,int32_t * aborted,int capacity,int * count,char * e,size_t n){
     auto * t=static_cast<tier *>(p);try{t->collect(wait_layer,out,aborted,capacity,count);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int deferred_wait(void * p,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->wait_deferred();return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
+// A refused prior changes nothing: the tier keeps running on its own counts.
+int prior_set(void * p,int32_t layer,const float * rates,int count,int * applied,char * e,size_t n){
+    try{if(!p || !applied)throw std::runtime_error("null VRAM prior");*applied=0;
+        *applied=static_cast<tier *>(p)->set_prior(layer,rates,count)?1:0;return 0;}
+    catch(const std::exception & x){if(n)std::snprintf(e,n,"%s",x.what());return 1;}}
+int prior_lookahead(void * p,const ssd_vram_request * r,const void * up,const void * gate,const void * down,float probability,
+        int * queued,char * e,size_t n){
+    auto * t=static_cast<tier *>(p);try{if(!r || !queued)throw std::runtime_error("null VRAM lookahead");
+        const void * data[]={up,gate,down};*queued=0;*queued=t->lookahead(*r,data,probability)?1:0;return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int elastic_phase_complete(void * p,int decode,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->phase_complete(decode!=0);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int elastic_reserve_accumulate(void * p,int tokens,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->reserve_prefill_engine(tokens);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int elastic_reserve_pass(void * p,int tokens,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->reserve_prefill_pass(tokens);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
@@ -3165,6 +3203,9 @@ extern "C" const ssd_vram_policy_api * ssd_vram_policy_get_api(){
     static const ssd_vram_policy_api api={8,sizeof(ssd_vram_policy_api),policy_set_miss_cost,policy_set_host_demand,
         policy_set_host_floor,policy_reclaim_host,policy_host_bytes,policy_set_thread_cpus,policy_set_ram_holds,
         policy_set_homed_layers,policy_device_bytes,policy_release_storage,policy_set_ram_demote};return &api;
+}
+extern "C" const ssd_vram_prior_api * ssd_vram_prior_get_api(){
+    static const ssd_vram_prior_api api={1,sizeof(ssd_vram_prior_api),prior_set,prior_lookahead};return &api;
 }
 extern "C" const ssd_vram_host_api * ssd_vram_host_get_api(){
     static const ssd_vram_host_api api={3,sizeof(ssd_vram_host_api),host_available,host_launch,host_costs,

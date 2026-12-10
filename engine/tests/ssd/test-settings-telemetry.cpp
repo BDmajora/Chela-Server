@@ -52,7 +52,7 @@ int main(int argc, char ** argv) {
         return 0;
     }
     using namespace ssd::settings;
-    assert(registry().size() == 14);
+    assert(registry().size() == 19);
     assert(parse("chelaserver-settings 1\nmodel.engram_prefetch=1\nmodel.hc_fused=0\n", "model.ssd"));
     assert(!parse("chelaserver-settings 1\nmodel.hc_fused=2\n", "model-invalid.ssd"));
     auto base = parse("", "");
@@ -147,6 +147,20 @@ int main(int argc, char ** argv) {
     assert(cli.size() == 1 && cli[0].key == "prefetch.depth");
     assert(!cli_override("--ssd-cpu-threads", "6", cli));
     assert(!cli_override("--ssd-unknown", "3", cli));
+    // the expert predictor: traced requests, the caches' prior and the file that keeps them
+    {
+        auto traced = parse("chelaserver-settings 1\ntrace.capacity=8\ntrace.prior=0\ntrace.file=[\"/var/trace.bin\"]\n", "trace.ssd");
+        assert(traced);
+        assert(*traced.value.integer("trace.capacity") == 8 && *traced.value.integer("trace.prior") == 0);
+        assert(traced.value.paths("trace.file") && *traced.value.paths("trace.file") == std::vector<std::string>({ "/var/trace.bin" }));
+        assert(!parse("chelaserver-settings 1\ntrace.prior=2\n", "trace-invalid.ssd"));
+        assert(!parse("chelaserver-settings 1\ntrace.capacity=1025\n", "trace-invalid.ssd"));
+        assert(!parse("chelaserver-settings 1\ndecode.drop_mass=51\n", "drop-invalid.ssd"));
+        auto defaults = parse("", "");
+        assert(defaults && *defaults.value.integer("trace.capacity") == 32 && *defaults.value.integer("trace.prior") == 1);
+        assert(*defaults.value.integer("vram.lookahead") == 0 && *defaults.value.integer("decode.drop_mass") == 0);
+        assert(defaults.value.paths("trace.file") && defaults.value.paths("trace.file")->empty());
+    }
     const auto unrelated = cli_override("--port", "8080", cli);
     assert(unrelated && !unrelated.value);
     const auto schema = schema_json();

@@ -5,7 +5,7 @@
 ### Changed
 
 - **Name:** everything here that was called InferSSD is Chela Server. The native server is `chelaserver` (it was `inferssd-server`), the launcher `chela-server` (it was `inferssd`), and the environment variables begin with `CHELASERVER_`. Settings files begin with `chelaserver-settings 1`; files that begin with `inferssd-settings 1` still load. The releases listed below were InferSSD's.
-- **InferSSD:** merged through 4955a925 (2026-12-10).
+- **InferSSD:** merged through 4955a925 (2026-12-10). Its rebuilt GPU expert tier replaces this one's own mixed-format slots, RAM copies and Qwen3.8 router hint, which it has in its own form. `vram.warm_mib` and `vram.warm_bits` (low-precision copies of evicted experts) are gone: the tier now keeps an evicted expert's copy in RAM.
 
 ### New
 
@@ -16,14 +16,9 @@
 - **Q2_0 weights:** quantization, CPU kernels and GPU kernels for the 2-bit format.
 - **Request-level expert prediction:** each request's decode starts from a prediction of its experts, made from its prompt, from traced earlier requests, from the previous request and from a usage profile that `trace.file` keeps across runs. The GPU tier and the RAM cache take it as a prior. It changes what is cached, not results.
 - **Router lookahead for the GPU tier:** `vram.lookahead` sends the next layer's predicted experts up ahead of their selection. Off by default.
-- **Qwen 3.8 router lookahead:** `qwen4exp` models now give the sink a hint for the next layer.
 - **Layer ordering:** grouped prefill's GPU lane runs in Johnson's order where the pipeline model ends sooner.
-- **Mixed expert formats:** the GPU tier now runs models whose layers use different expert types, in decode and in grouped prefill, with blocks of slots in each expert size.
-- **Approximate decode, off by default:** `decode.drop_mass` skips cold experts of little routing weight, and `vram.warm_mib` keeps low-precision copies of evicted experts on the GPU. Both change results.
+- **Approximate decode, off by default:** `decode.drop_mass` skips cold experts of little routing weight. It changes results.
 
-### Fixes
-
-- **RAM copies of GPU experts:** the RAM cache gave up its copy of every expert that went up to the GPU tier, even with slots free, so each eviction from the tier read that expert from the drive again. It now keeps the copy while the layer has a free slot.
 Every release lists the pull requests merged since the one before it on its
 [GitHub release](https://github.com/wici-ai/inferssd/releases). This file keeps the highlights of
 the larger ones, which their release notes start with.

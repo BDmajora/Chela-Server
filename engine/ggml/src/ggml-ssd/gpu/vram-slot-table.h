@@ -28,6 +28,8 @@ public:
         // prefill's for a layer its pass has not reached. Its first use makes it what that use makes of an empty
         // slot: a prefill's, a seed of its prompt (adopt_preloaded); decode's, an entry admitted at that request.
         bool preloaded = false;
+        // lookahead: admitted ahead of its selection (reserve_lookahead), until a decode selects it or it is evicted
+        bool lookahead = false;
     };
     struct layer {
         size_t begin = 0, count = 0;
@@ -358,6 +360,59 @@ public:
         }
         return l.counts[e.key.expert]*l.score_factor;
     }
+    // A request's predicted selections per decode token (ssd::place::expert_predictor) as the counts they would have
+    // left: an expert selected at rate r every token has the decayed count r / (1 - 2^(-1/half_life)). The prior
+    // replaces the layer's counts, the previous request's heat, which the prediction already weighs (its last source),
+    // and decays from here like any count, so the request's own selections take over within a few half-lives. Only
+    // between layers, with no lease.
+    uint64_t priors = 0, lookaheads = 0, lookahead_used = 0, lookahead_unused = 0;
+    void set_prior(int id, const float * rates, size_t n) {
+        if(!count_decay)return;
+        if(in_flight || lease_generation || !rates)throw std::runtime_error("invalid VRAM prior phase");
+        if(id<first_layer || size_t(id)>=layers.size() || n!=size_t(experts))throw std::runtime_error("VRAM prior layer or expert count");
+        auto & l=layers[size_t(id)];
+        for(size_t e=0;e<n;++e)if(!std::isfinite(rates[e]) || rates[e]<0)throw std::runtime_error("VRAM prior rate");
+        const double memory=1.0/(1.0-std::exp2(-1.0/half_life));
+        for(size_t e=0;e<n;++e)l.counts[e]=rates[e]*memory;
+        // the history up to the token before this one: the layer's prepare at this token decays it by one token and
+        // adds this token's selections, as for any count
+        l.observed=step?step-1:0;l.score_step=step;l.score_factor=1;
+        ++priors;
+    }
+    // An expert of a later layer that the router lookahead predicts, admitted ahead of its selection on prepare's terms:
+    // its count with that selection, weighed by the probability that the selection comes, against the victim's. Only an
+    // empty slot or one whose expert the RAM cache keeps a copy of, as a prediction is not worth a drive read. The
+    // selection itself is not counted: prepare counts what decode selects. Returns the slot, reserved for a deferred
+    // upload (publish_upload or cancel_upload), or -1 (held, no victim, not worth it). Any phase but a lease: a live
+    // layer's slots are locked, and nothing locked is a victim.
+    int reserve_lookahead(const ssd_vram_request & request,double probability) {
+        if(lease_generation || request.layer<first_layer || size_t(request.layer)>=layers.size() ||
+                request.expert<0 || request.expert>=experts || !(probability>=0 && probability<=1)) {
+            throw std::runtime_error("invalid VRAM lookahead reservation");
+        }
+        if(!priced() || !(candidate_saving>0) || holds(request.layer,request.expert))return -1;
+        if(find(request,[](const entry & e){return e.valid || e.locked || e.native_refs || e.uploading;})>=0)return -1;
+        const auto & l=layers[size_t(request.layer)];
+        const double decayed=l.counts[size_t(request.expert)]*std::exp2(-double(step>l.observed?step-l.observed:0)/half_life);
+        const double count=decayed+1;
+        int victim=-1;double best=0.0;bool empty=false;
+        for(size_t i=l.begin;i<l.begin+l.count;++i) {
+            const auto & e=slots[i];
+            if(e.locked || e.native_refs || e.uploading || !fits(i,request.layer))continue;
+            if(!e.valid){victim=int(i);empty=true;break;}
+            const double value=e.preloaded?-1.0:effective_value(e,true);
+            if(victim>=0 && value>=best)continue;
+            if(!e.preloaded && !ram_copy(e.key))continue;
+            victim=int(i);best=value;
+        }
+        if(victim<0)return -1;
+        if(!empty && best>=0.0 && (count<min_occupied_count(true) || probability*count*candidate_saving<=best*admission_margin))return -1;
+        change(slots[size_t(victim)],[&](entry & x){
+            evictions+=x.valid;lookahead_unused+=x.lookahead;x={};x.key=request;x.keyed=true;x.touched=++clock;x.uploading=true;x.lookahead=true;
+        });
+        ++lookaheads;
+        return victim;
+    }
     // n requests of one layer: a one-row decode layer's (at most 16), or a decode step of several rows' union of its
     // rows' experts (at most 256). demand_mask names which of the first 32 are demand (the later ones always are);
     // the heat counts the demand among the first `counted`, a step's first row, as a step counts a layer once.
@@ -389,6 +444,7 @@ public:
             auto & e=slots[size_t(i)];
             e.locked=true;e.touched=++clock;hits[j]=i;
             e.seed=e.preloaded=false;
+            if(e.lookahead){e.lookahead=false;++lookahead_used;}
         }
         std::vector<size_t> order;
         for(size_t i=0;i<n;++i)if(demand(i)&&hits[i]<0)order.push_back(i);
@@ -457,7 +513,8 @@ public:
                 }
             }
             if(e.valid){evicted[j]=e.key;has_evicted[j]=1;}
-            change(e,[&](entry & x){evictions+=x.valid;x.valid=false;x.seed=x.preloaded=false;x.locked=true;x.key=requests[j];x.keyed=true;x.touched=++clock;});
+            lookahead_unused+=e.lookahead;
+            change(e,[&](entry & x){evictions+=x.valid;x.valid=false;x.seed=x.preloaded=x.lookahead=false;x.locked=true;x.key=requests[j];x.keyed=true;x.touched=++clock;});
             admissions[j]=victim;
         }
         in_flight=true;

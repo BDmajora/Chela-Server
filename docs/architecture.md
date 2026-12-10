@@ -36,6 +36,28 @@ The first successful graph containing a new weight-format pair, geometry, activa
 
 `vram.budget = 0` keeps every expert on the CPU. A pass whose working memory the host budget refuses stays on the CPU by itself. The lane supplies F32 input tensors to ggml, but quantized weight kernels may quantize the input and hidden activations internally for integer dot products. CPU and lane rows can differ with the backend's precision, and the plan depends on measured times, so a reply can differ between runs where the lane is in use.
 
+## Expert prediction
+
+Each context's sink keeps a request-level expert predictor (`ggml-ssd/place/expert-trace.h`, typed `trace.*` settings). It sees the routes of every prompt through grouped prefill and the selections of every decode token, and when a request's decode starts it predicts the rate at which each routed expert of each layer will be selected per token. Five sources are mixed:
+
+| Source | What it predicts from | After |
+| --- | --- | --- |
+| prompt | the experts the request's own prefill routed: decode keeps to the domain of its prompt | DoMoE (IJCAI 2026), prefill-stage domain prediction |
+| traced | the decodes of earlier requests whose prompts routed alike: expert activation matrices kept in a bounded collection, matched by mean per-layer cosine similarity, the least matched replaced first | MoE-Infinity (arXiv:2401.14361), request-level activation tracing |
+| last | the previous request's decode: consecutive turns of one conversation | |
+| profile | a decayed usage profile of every request, kept across runs in `trace.file` | moe-cache usage profiles (warm start) |
+| uniform | every expert alike, so that no rate is zero | |
+
+The mixture weights are fitted online to the selections decode makes (online EM for mixture weights); a source with no data for a layer drops out of that layer's mixture. With `trace.prior` the GPU tier starts the request's decode from the predicted rates, turned into the decayed selection counts they would have left (`vram_slot_table::set_prior`), instead of the previous request's heat. Its admissions and evictions then price the experts the request is expected to use as if it had already used them, under the same cost rule as before, and the request's own selections take over within a few half-lives. A prior changes which experts the tier holds, never a result. The RAM cache takes the same prediction for the experts above each layer's mean rate. A replay of a synthetic multi-domain request stream through the slot table (`test-ssd-vram-prior-replay`) is the model-free check of the mechanism; gains on a real model are device measurements.
+
+Within a token, the next layer's router is known before the layer runs: its gate takes the current layer's output, and the sink reads ahead what the hint predicts. With `vram.lookahead` the highest-ranked of those experts also go from RAM to the GPU tier ahead of their selection, as far as the measured uploads fit in the measured time to the next layer (`vram_slot_table::reserve_lookahead`). The expert's count is weighed by how often that rank of the hint proves right, measured per rank, against what it would evict, so a poor hint evicts nothing.
+
+`decode.drop_mass` is approximate, and off by default: it skips, per token and layer, the cold experts of least routing weight, within a budget of that weight, and scales the rest back to the original sum (MoE-Infinity's measured tolerance of low-mass experts, moe-cache's expert skip).
+
+Grouped prefill moves to the GPU the experts whose computation saves the most CPU time, and its GPU lane runs them in Johnson's order for the two-stage flow shop of their copies and computations where the pipeline model ends sooner (ES-MoE's expert-level scheduling, PMLR 235). With one expert size every copy is equal and that is the order by routes in which they are chosen.
+
+The tier's upload streams and compute stream already overlap: a deferred upload runs on its own stream and thread while the layer computes, and a layer's next prepare waits only for what it needs (DeepSpeed-FastGen's overlapped streams and ZeRO-Inference's host offload, in the tier's own form).
+
 ## Threads
 
 CPU compute runs on one pool, ggml's threadpool, for dense and expert work alike. A sink node is an ordinary multi-threaded ggml op: every CPU-backend thread of the graph enters it, thread 0 opens a call for the node's thread count and runs the layer, and the other threads join the call as its compute participants until it closes. Each compute phase splits its rows over the participants, by atomic row chunks or explicit row weights; a decode phase uses all of them, or the first `cpu.decode_participants`. A call closes only once every thread of the node has joined it and ggml's barrier after the node waits for each one, so the launch sizes the decode pool to the fewest threads that stream the experts' weights at the best measured rate: past that, memory bandwidth adds nothing and each thread only adds a wait. Between decode tokens the sink also measures the busy time of the CPUs the process may run on that the graph's threads did not take (the GPU backend's threads, the reads, other processes): a decode graph then runs on the pool's threads less that many CPUs, rounded up, and the threads it leaves out wait without polling, since another thread taking a graph thread's CPU would hold that layer's barrier. Grouped prefill and the cache executor dispatch through the same phases. The participants take no lock: thread 0 publishes each phase in one atomic word, and the others poll it for up to 3 ms after a phase, then park on it through the OS's wait-on-address primitive, so one wake reaches all of them.
