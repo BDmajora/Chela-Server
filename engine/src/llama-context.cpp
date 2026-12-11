@@ -2488,7 +2488,9 @@ void llama_context::sched_reserve() {
             // because build_pooling creates inp_mean with shape [n_tokens, n_seqs] and multiplies
             // it with t_embd which is reduced to [n_outputs, ...] via out_ids. if n_outputs != n_tokens,
             // the ggml_mul_mat assertion fails. this matches the pp reservation below (line ~553).
-            const uint32_t n_tokens_ch = 16*n_seqs;
+            // more tokens than a ubatch that keeps rollback planes has (llm_build_delta_net_base::keeps_planes): that
+            // one takes the planes' op, or one-token delta nets where the planes' device has none
+            const uint32_t n_tokens_ch = std::max<uint32_t>(16, cparams.n_rs_seq + 2)*n_seqs;
             auto * gf = graph_reserve(n_tokens_ch, n_seqs, n_tokens_ch, mctx.get(), true);
             if (!gf) {
                 throw std::runtime_error("failed to reserve graph for fused Gated Delta Net check (chunked)");

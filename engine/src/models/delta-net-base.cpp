@@ -506,7 +506,16 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
         ggml_tensor * output = ggml_gated_delta_net_planes(ctx0, q, k, v, g, b, s, planes);
         ggml_backend_buffer_t buf = states_all->buffer;
         ggml_backend_dev_t dev = buf ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
+        // the CPU's buffers name no device
+        const bool on_cpu = !dev && buf && ggml_backend_buffer_get_type(buf) == ggml_backend_cpu_buffer_type();
+        if (on_cpu) {
+            dev = ggml_backend_get_device(backend_cpu);
+        }
         if (dev && ggml_backend_dev_supports_op(dev, output)) {
+            if (on_cpu) {
+                // the ops around it may be offloaded (op_offload), which must not take this one from its planes
+                ggml_backend_sched_set_tensor_backend(sched, output, backend_cpu);
+            }
             cb(output, LLAMA_TENSOR_NAME_FGDN_CH, il);
             return { ggml_reshape_4d(ctx0, output, S_v, H_v, n, n_seqs), nullptr };
         }

@@ -87,7 +87,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--rs-planes] [--gpu-splits] [--dump-ops]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -1824,8 +1824,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
 
                 // Short follow-up prefill (n_seq_tokens = 12 <= 1 + n_rs_seq = 15) with keep_at armed:
                 // keep_at must take precedence over keeps_planes() and match the 2-pass reference byte-for-byte.
-                // Keep n_rs_seq = 14 (< 15 so sched_reserve's 16-token chunked GDN check stays non-planes),
-                // use 8 reference tokens (>= 8, < 32 so ARM NEON llamafile_sgemm runs on both batches), and
+                // Use 8 reference tokens (>= 8, < 32 so ARM NEON llamafile_sgemm runs on both batches), and
                 // keep c_ref on the standard non-planes path (n_rs_seq = 0).
                 {
                     auto c_short = make_ple_mtp_ctx(512, 14);
@@ -2194,6 +2193,125 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
 
     llama_log_set(ud.callback, ud.user_data);
     return failures == 0 ? 0 : 1;
+}
+
+// A draft's rollback planes at and past the 16 tokens the context's fused delta net check decodes: that check must not
+// take the planes' path, whose one-token fallback names its ops otherwise (layers on the CPU and --no-kv-offload once
+// took it, and the context aborted). Draft tokens, roll some of them back, and go on: the recurrent states are those of a
+// context that never saw the rejected ones. (Not the logits, which tell no state from another in this fixture: see
+// test_keep_at.) As a control, the states before the rollback must differ by more than the comparison allows.
+static int test_rs_planes(const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        ggml_log_callback callback;
+        void * user_data;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.callback, &ud.user_data);
+    ud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        user_data_t * ud = (user_data_t *) user_data;
+        ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+    }, &ud);
+
+    const uint32_t n_prompt = 100;
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+
+    // layers offloaded: none without a GPU; with one, every layer, and some on each device as --fit leaves them
+    std::vector<std::pair<ggml_backend_dev_t, int32_t>> placements = { { cpu, 0 } };
+    if (gpu) {
+        placements.push_back({ gpu, 99 });
+        placements.push_back({ gpu, 2 });
+    }
+
+    // sequence 0's conv and delta net states, one vector a tensor
+    const auto states = [](llama_context * lctx) {
+        llama_synchronize(lctx);
+        const auto * recurrent = static_cast<llama_memory_hybrid *>(llama_get_memory(lctx))->get_mem_recr();
+        const int32_t tail = recurrent->cells[0].tail;
+        if (tail < 0) {
+            throw std::runtime_error("sequence 0 has no recurrent state");
+        }
+        std::vector<std::vector<float>> ret;
+        for (const auto * rows : { &recurrent->r_l, &recurrent->s_l }) {
+            for (const ggml_tensor * t : *rows) {
+                if (t) {
+                    ret.emplace_back(t->ne[0]);
+                    ggml_backend_tensor_get(t, ret.back().data(), tail * t->nb[1], ggml_row_size(t->type, t->ne[0]));
+                }
+            }
+        }
+        return ret;
+    };
+
+    int failures = 0;
+    for (const llm_arch arch : { LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP }) {
+        for (const auto & [dev, n_gpu_layers] : placements) {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), 1024);
+            llama_model_params model_params = llama_model_default_params();
+            model_params.progress_callback = silent_model_load_progress;
+            std::vector<ggml_backend_dev_t> devs = { dev, nullptr };
+            model_params.devices      = devs.data();
+            model_params.n_gpu_layers = n_gpu_layers;
+            size_t tmp = seed;
+            llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+            if (!model) {
+                throw std::runtime_error("failed to create llama model");
+            }
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+            const std::vector<llama_token> tokens = get_tokens(n_prompt + 65, n_vocab, seed);
+            const auto make_ctx = [&](uint32_t planes, bool offload_kqv) {
+                llama_context_params ctx_params = llama_context_default_params();
+                ctx_params.n_ctx           = 1024;
+                ctx_params.n_batch         = 512;
+                ctx_params.n_ubatch        = 512;
+                ctx_params.n_rs_seq        = planes;
+                ctx_params.offload_kqv     = offload_kqv;
+                ctx_params.n_threads       = 1;
+                ctx_params.n_threads_batch = 1;
+                llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                if (!lctx) {
+                    throw std::runtime_error("failed to create llama context");
+                }
+                return lctx;
+            };
+            for (const bool offload_kqv : { true, false }) {
+                for (const uint32_t planes : { 4u, 14u, 15u, 16u, 64u }) {
+                    // keep one token of a draft of 4, 5 of the longer ones
+                    const uint32_t agreed = planes > 5 ? 5 : 1;
+                    auto expected_ctx = make_ctx(0, offload_kqv);
+                    decode_range(expected_ctx.get(), tokens, 0, n_prompt);
+                    for (uint32_t i = 0; i <= agreed; i++) {
+                        decode_range(expected_ctx.get(), tokens, n_prompt + i, n_prompt + i + 1);
+                    }
+                    const auto expected = states(expected_ctx.get());
+
+                    auto lctx = make_ctx(planes, offload_kqv);
+                    decode_range(lctx.get(), tokens, 0, n_prompt);
+                    decode_range(lctx.get(), tokens, n_prompt, n_prompt + planes + 1);
+                    const auto unrolled = states(lctx.get());
+                    const bool removed = llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, n_prompt + agreed, -1);
+                    decode_range(lctx.get(), tokens, n_prompt + agreed, n_prompt + agreed + 1);
+                    const auto got = states(lctx.get());
+
+                    double err     = 0.0;
+                    double control = std::numeric_limits<double>::infinity();
+                    for (size_t i = 0; i < expected.size(); i++) {
+                        err     = std::max(err, nmse(expected[i], got[i]));
+                        control = std::min(control, nmse(expected[i], unrolled[i]));
+                    }
+                    const bool ok = removed && !expected.empty() && err < 1e-4 && control > 1e-2;
+                    printf("%s: %s, %s ngl=%d, kv offload %d, %u planes: removed=%d nmse=%.2e control=%.2e: %s\n",
+                        __func__, llm_arch_name(arch), ggml_backend_dev_name(dev), n_gpu_layers, offload_kqv, planes,
+                        removed, err, control, ok ? "OK" : "FAIL");
+                    failures += ok ? 0 : 1;
+                }
+            }
+        }
+    }
+    llama_log_set(ud.callback, ud.user_data);
+    return failures ? 1 : 0;
 }
 
 // A differential random test of the kept state (llama_state_seq_keep_at) on the tiny hybrid models, on the CPU. Random
@@ -4216,6 +4334,7 @@ int main(int argc, char ** argv) {
     bool dense_ssd = false;
     bool keep_at = false;
     bool keep_random = false;
+    bool rs_planes = false;
     bool gpu_splits = false;
     bool dump_ops = false;
 
@@ -4250,6 +4369,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--keep-random") == 0) {
             keep_random = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--rs-planes") == 0) {
+            rs_planes = true;
             continue;
         }
         if (strcmp(argv[i], "--gpu-splits") == 0) {
@@ -4323,6 +4446,9 @@ int main(int argc, char ** argv) {
         }
         if (keep_random) {
             return test_keep_random(log_level);
+        }
+        if (rs_planes) {
+            return test_rs_planes(seed, log_level);
         }
         if (gpu_splits || dump_ops) {
             return test_gpu_splits(arch, seed, log_level, dump_ops);
