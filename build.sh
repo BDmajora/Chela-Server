@@ -9,9 +9,13 @@ binary=$build_dir/bin/chelaserver
 usage() {
     cat <<'EOF'
 Usage: ./build.sh [options] [-- extra cmake arguments]
+       ./build.sh clean
 
 Checks the prerequisites, finds your AMD GPU, builds build-linux-rocm/bin/chelaserver
 and confirms that the server can see the GPU.
+
+clean deletes every build folder here, and what InferSSD, the server's old name, left
+behind. It builds nothing, and models and settings stay.
 
 Options:
   --gpu TARGET   Build for this GPU instead of the detected one, for example gfx1030.
@@ -35,6 +39,21 @@ jobs=${JOBS:-}
 clean=0
 check_only=0
 cmake_args=()
+if [ "${1:-}" = clean ]; then
+    [ $# -eq 1 ] || die 'clean takes no options'
+    removed=0
+    for path in "$repo_dir"/build "$repo_dir"/build-* \
+            "$repo_dir"/framework/src/inferssd "$repo_dir"/framework/src/inferssd.egg-info; do
+        [ -d "$path" ] && [ ! -L "$path" ] || continue
+        # never a folder that git keeps files in
+        if [ -n "$(git -C "$repo_dir" ls-files -- "$path" 2>/dev/null | head -n 1)" ]; then continue; fi
+        printf 'Deleting %s\n' "$path"
+        rm -rf -- "$path"
+        removed=1
+    done
+    [ "$removed" = 1 ] || echo 'Nothing to clean.'
+    exit 0
+fi
 while [ $# -gt 0 ]; do
     case $1 in
         --gpu)
