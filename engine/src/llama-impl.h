@@ -2,6 +2,7 @@
 
 #include "ggml.h" // for ggml_log_level
 
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -104,6 +105,11 @@ std::string llama_format_tensor_shape(const std::vector<int64_t> & ne);
 std::string llama_format_tensor_shape(const struct ggml_tensor * t);
 
 std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i);
+
+// the devices have no memory for a graph's compute buffers: llama_decode returns -2
+struct llama_compute_alloc_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 #define LLAMA_TENSOR_NAME_FATTN   "__fattn__"
 #define LLAMA_TENSOR_NAME_FGDN_AR "__fgdn_ar__"

@@ -2347,11 +2347,39 @@ uint32_t llama_context::reserve_horizon_bucket(uint32_t n_pos) const {
     return horizon >= cparams.n_ctx ? 0 : (uint32_t) horizon;
 }
 
-void llama_context::sched_reserve() {
-    if (!sched_need_reserve) {
-        return;
+bool llama_context::shrink_ubatch() {
+    // The expert tier sizes its prompts' graphs itself (prefill_refit), and a first reserve that fails is a load that
+    // does. Embeddings, batches without causal attention and encoders decode in one ubatch, which has to hold them.
+    static constexpr uint32_t n_ubatch_min = 128;
+    if (!sched_reserved_once || cpu_sink_enabled || cparams.embeddings || !cparams.causal_attn ||
+            llama_model_has_encoder(&model) || cparams.n_ubatch / 2 < std::max(n_ubatch_min, cparams.n_seq_max)) {
+        return false;
     }
+    if (n_ubatch_full == 0) {
+        n_ubatch_full = cparams.n_ubatch;
+    }
+    const uint32_t prev = cparams.n_ubatch;
+    cparams.n_ubatch /= 2;
+    LLAMA_LOG_WARN("%s: no memory for the compute buffers of %u tokens a pass: %u from here on (n_ubatch)\n", __func__,
+            prev, cparams.n_ubatch);
+    return true;
+}
 
+void llama_context::sched_reserve() {
+    while (sched_need_reserve) {
+        try {
+            sched_reserve_ubatch();
+            sched_reserved_once = true;
+        } catch (const llama_compute_alloc_error &) {
+            if (!shrink_ubatch()) {
+                throw;
+            }
+            drop_scheduler(/*keep_kv_stage=*/true);
+        }
+    }
+}
+
+void llama_context::sched_reserve_ubatch() {
     sched_need_reserve       = false;
     sampler_reserve_deferred = false;
 
@@ -2640,7 +2668,7 @@ void llama_context::sched_reserve() {
         auto * gf = reserve_with_recovery(n_tokens, n_seqs, n_outputs_pp,
                 model.hparams.no_alloc, model.hparams.no_alloc ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
-            throw std::runtime_error("failed to allocate compute pp buffers");
+            throw llama_compute_alloc_error("failed to allocate compute pp buffers");
         }
 
         n_splits_pp = ggml_backend_sched_get_n_splits(sched.get());
@@ -2661,7 +2689,7 @@ void llama_context::sched_reserve() {
         {
             auto * gf = reserve_with_recovery(n_seqs, n_seqs, n_seqs, model.hparams.no_alloc, nullptr);
             if (!gf) {
-                throw std::runtime_error("failed to allocate compute tg buffers");
+                throw llama_compute_alloc_error("failed to allocate compute tg buffers");
             }
 
             n_splits_tg = ggml_backend_sched_get_n_splits(sched.get());
@@ -2676,7 +2704,7 @@ void llama_context::sched_reserve() {
             //
             auto * gf = reserve_with_recovery(n_tokens, n_seqs, n_outputs_pp, model.hparams.no_alloc, nullptr);
             if (!gf) {
-                throw std::runtime_error("failed to allocate compute pp buffers");
+                throw llama_compute_alloc_error("failed to allocate compute pp buffers");
             }
         }
     }
@@ -5043,6 +5071,12 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     GGML_ASSERT(n_tokens_all <= cparams.n_batch);
 
+    if (!cparams.causal_attn && cparams.n_ubatch < n_tokens_all && n_ubatch_full > 0) {
+        // a batch that has to be one ubatch, after shrink_ubatch() (an image of some models)
+        cparams.n_ubatch = n_ubatch_full;
+        n_ubatch_full = 0;
+        drop_scheduler(/*keep_kv_stage=*/true);
+    }
     GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
 
     if (t_compute_start_us == 0) {
@@ -5312,6 +5346,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     scoped_tuner_alt_flag ubatch_alt_guard(kv_pinned_tuner_reserving_alt, step_tuner_alt);
                     res = process_ubatch(ubatch, mtp_draft ? LLM_GRAPH_TYPE_DECODER_MTP : LLM_GRAPH_TYPE_DECODER, mctx.get(), status);
                 }
+            } catch (const llama_compute_alloc_error & error) {
+                LLAMA_LOG_ERROR("%s: ubatch graph error: %s\n", __func__, error.what());
+                status = GGML_STATUS_ALLOC_FAILED;
+                discard_failed_graph();
             } catch (const std::exception & error) {
                 LLAMA_LOG_ERROR("%s: ubatch graph/runtime error: %s\n", __func__, error.what());
                 status = GGML_STATUS_FAILED;
@@ -9131,6 +9169,10 @@ int32_t llama_decode(
     int ret = -3;
     try {
         ret = ctx->decode(batch);
+    } catch (const llama_compute_alloc_error & error) {
+        LLAMA_LOG_ERROR("%s: out of memory: %s\n", __func__, error.what());
+        ctx->discard_failed_graph();
+        ret = -2;
     } catch (const std::exception & error) {
         LLAMA_LOG_ERROR("%s: graph/runtime error: %s\n", __func__, error.what());
         ctx->discard_failed_graph();

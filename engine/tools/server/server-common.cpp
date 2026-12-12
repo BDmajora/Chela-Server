@@ -58,6 +58,11 @@ json format_error_response(const std::string & message, const enum error_type ty
             type_str = "exceed_context_size_error";
             code = 400;
             break;
+        case ERROR_TYPE_OUT_OF_MEMORY:
+            // the server runs on: a shorter prompt, or the same one with more memory free, may work
+            type_str = "out_of_memory_error";
+            code = 500;
+            break;
     }
     return json {
         {"code", code},

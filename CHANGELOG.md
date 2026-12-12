@@ -13,6 +13,7 @@
 
 - **AMD GPUs:** the GPU expert tier now builds through ROCm's HIP (`linux-rocm` preset), alongside the CPU sink. It has run on an RX 6800 (gfx1030), and there `--fit on` was faster than the sink. The launcher still reads NVIDIA devices only.
 - **ROCm build script:** `./build.sh` checks the prerequisites, detects the GPU, builds the server and confirms that it can see the GPU.
+- **Out of memory:** a context whose compute buffers no longer fit as its prompt grows goes on with a smaller ubatch. A request there is no memory for is refused as `out_of_memory_error`, so a client can send a shorter one.
 - **Q2_0 weights:** quantization, CPU kernels and GPU kernels for the 2-bit format.
 - **Request-level expert prediction:** each request's decode starts from a prediction of its experts, made from its prompt, from traced earlier requests, from the previous request and from a usage profile that `trace.file` keeps across runs. The GPU tier and the RAM cache take it as a prior. It changes what is cached, not results.
 - **Router lookahead for the GPU tier:** `vram.lookahead` sends the next layer's predicted experts up ahead of their selection. Off by default.

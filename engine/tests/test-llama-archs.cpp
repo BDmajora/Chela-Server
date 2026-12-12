@@ -87,7 +87,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--rs-planes] [--gpu-splits] [--dump-ops]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--rs-planes] [--ubatch-shrink] [--gpu-splits] [--dump-ops]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -2314,6 +2314,131 @@ static int test_rs_planes(const size_t seed, const ggml_log_level log_level) {
     return failures ? 1 : 0;
 }
 
+// A context reserves its compute buffers again as its prompt grows (the old ones freed first), where the GPU may no
+// longer have the memory they took: it goes on with a smaller ubatch, the same tokens decoded. One that cannot, as a
+// batch without causal attention is one ubatch, reports that it is out of memory (-2) and decodes again once it can.
+// The test takes nearly all the memory the GPU has free for a moment.
+static int test_ubatch_shrink(const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        ggml_log_callback callback;
+        void * user_data;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.callback, &ud.user_data);
+    ud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        user_data_t * ud = (user_data_t *) user_data;
+        ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+    }, &ud);
+
+    ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!gpu) {
+        printf("%s: no GPU: SKIP\n", __func__);
+        return 0;
+    }
+
+    const uint32_t n_ctx    = 32768;
+    const uint32_t n_ubatch = 2048;
+
+    int failures = 0;
+    for (const llm_arch arch : { LLM_ARCH_LLAMA, LLM_ARCH_QWEN35MOE }) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), n_ctx);
+        llama_model_params model_params = llama_model_default_params();
+        model_params.progress_callback = silent_model_load_progress;
+        std::vector<ggml_backend_dev_t> devs = { gpu, nullptr };
+        model_params.devices      = devs.data();
+        model_params.n_gpu_layers = 99;
+        size_t tmp = seed;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+        if (!model) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const std::vector<llama_token> tokens = get_tokens(2 * n_ubatch, n_vocab, seed);
+        const auto make_ctx = [&]() {
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = n_ctx;
+            ctx_params.n_batch         = n_ubatch;
+            ctx_params.n_ubatch        = n_ubatch;
+            ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED; // larger compute buffers
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            return lctx;
+        };
+        // one batch of the prompt's tokens [p0, p0 + n), the last one's logits
+        const auto decode = [&](llama_context * lctx, uint32_t p0, uint32_t n) {
+            llama_batch batch = llama_batch_init(n, 0, 1);
+            for (uint32_t i = 0; i < n; i++) {
+                common_batch_add(batch, tokens[p0 + i], p0 + i, {0}, i == n - 1);
+            }
+            const int32_t ret = llama_decode(lctx, batch);
+            llama_batch_free(batch);
+            llama_synchronize(lctx);
+            return ret;
+        };
+        const auto logits = [&](llama_context * lctx) {
+            const float * data = llama_get_logits_ith(lctx, -1);
+            return std::vector<float>(data, data + n_vocab);
+        };
+        // all the GPU has free but `left` bytes, in blocks
+        const auto take_memory = [&](size_t left) {
+            std::vector<ggml_backend_buffer_ptr> ret;
+            for (size_t block = 256u << 20; block >= (2u << 20); ) {
+                size_t free = 0, total = 0;
+                ggml_backend_dev_memory(gpu, &free, &total);
+                ggml_backend_buffer_ptr buf(free < left + block ? nullptr :
+                    ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(gpu), block));
+                if (buf) {
+                    ret.push_back(std::move(buf));
+                } else {
+                    block /= 2;
+                }
+            }
+            return ret;
+        };
+
+        std::vector<float> expected;
+        {
+            auto lctx = make_ctx();
+            if (decode(lctx.get(), 0, n_ubatch) != 0 || decode(lctx.get(), n_ubatch, n_ubatch) != 0) {
+                throw std::runtime_error("failed to decode the reference");
+            }
+            expected = logits(lctx.get());
+        }
+
+        for (const bool causal : { true, false }) {
+            auto lctx = make_ctx();
+            bool ok = decode(lctx.get(), 0, n_ubatch) == 0;
+            const size_t compute = lctx->sched_compute_bytes();
+            llama_set_causal_attn(lctx.get(), causal);
+            lctx->drop_scheduler(); // frees the buffers, as growing does
+            auto taken = take_memory(compute / 4 * 3);
+            const int32_t ret = decode(lctx.get(), n_ubatch, n_ubatch);
+            taken.clear();
+            const uint32_t n_ubatch_after = llama_n_ubatch(lctx.get());
+            if (causal) {
+                ok = ok && ret == 0 && n_ubatch_after < n_ubatch;
+            } else {
+                ok = ok && ret == -2 && n_ubatch_after == n_ubatch;
+                llama_set_causal_attn(lctx.get(), true);
+                // the failed batch left the tokens before it
+                ok = ok && llama_memory_seq_pos_max(llama_get_memory(lctx.get()), 0) == (llama_pos) n_ubatch - 1 &&
+                    decode(lctx.get(), n_ubatch, n_ubatch) == 0;
+            }
+            const double err = ok ? nmse(expected, logits(lctx.get())) : 1.0;
+            ok = ok && err < 1e-4;
+            printf("%s: %s, causal %d: compute %.1f MiB, ret %d, ubatch %u, nmse %.2e: %s\n", __func__,
+                llm_arch_name(arch), causal, compute / 1048576.0, ret, n_ubatch_after, err, ok ? "OK" : "FAIL");
+            failures += ok ? 0 : 1;
+        }
+    }
+    llama_log_set(ud.callback, ud.user_data);
+    return failures ? 1 : 0;
+}
+
 // A differential random test of the kept state (llama_state_seq_keep_at) on the tiny hybrid models, on the CPU. Random
 // operations on two sequences: decodes of random sizes, each perhaps with a request to keep the state at a random
 // place (inside a ubatch, at its start or end, at or past the batch's end, or already decoded), M-RoPE positions that
@@ -4335,6 +4460,7 @@ int main(int argc, char ** argv) {
     bool keep_at = false;
     bool keep_random = false;
     bool rs_planes = false;
+    bool ubatch_shrink = false;
     bool gpu_splits = false;
     bool dump_ops = false;
 
@@ -4373,6 +4499,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--rs-planes") == 0) {
             rs_planes = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--ubatch-shrink") == 0) {
+            ubatch_shrink = true;
             continue;
         }
         if (strcmp(argv[i], "--gpu-splits") == 0) {
@@ -4449,6 +4579,9 @@ int main(int argc, char ** argv) {
         }
         if (rs_planes) {
             return test_rs_planes(seed, log_level);
+        }
+        if (ubatch_shrink) {
+            return test_ubatch_shrink(seed, log_level);
         }
         if (gpu_splits || dump_ops) {
             return test_gpu_splits(arch, seed, log_level, dump_ops);

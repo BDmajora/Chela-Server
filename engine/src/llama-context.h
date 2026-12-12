@@ -127,6 +127,12 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve();
+    // What sched_reserve() does for the current ubatch size. Throws llama_compute_alloc_error where the devices have no
+    // memory for its graphs.
+    void sched_reserve_ubatch();
+    // Halves the ubatch of a running context whose graphs the devices have no memory for, and returns whether it did:
+    // the prompt takes more passes, and the buffers they share are about half as large.
+    bool shrink_ubatch();
     // The scheduler and its graphs dropped, a new one reserved on the next sched_reserve().
     // When keep_kv_stage is true, direct-I/O host staging buffers are retained in kv_stage_cache
     // so the replacement scheduler reuses pinned allocations instead of re-locking them.
@@ -640,6 +646,8 @@ private:
     ggml_backend_sched_ptr sched;
 
     bool sched_need_reserve       = true;
+    bool sched_reserved_once      = false; // a reserve has succeeded: the context is past its first
+    uint32_t n_ubatch_full        = 0;     // the ubatch before shrink_ubatch() made it smaller, 0 when it did not
     bool sampler_reserve_deferred = false;
 
     ggml_backend_t backend_cpu = nullptr;

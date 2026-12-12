@@ -4923,6 +4923,7 @@ private:
 
                 {
                     std::string err;
+                    error_type  err_type = ERROR_TYPE_SERVER;
 
                     if (n_batch == 1 && ret == 1) {
                         // TODO: try to terminate only the largest active slot/sequence and continue with the rest
@@ -4934,7 +4935,12 @@ private:
                         err = "Invalid input batch.";
                     }
 
-                    if (ret < -1) {
+                    if (ret == -2) {
+                        err = "Out of memory: the server has no memory left to compute this request.";
+                        err_type = ERROR_TYPE_OUT_OF_MEMORY;
+                    }
+
+                    if (ret < -2) {
                         // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
                         err = "Compute error.";
                     }
@@ -4948,7 +4954,7 @@ private:
 
                         for (auto & slot : slots) {
                             if (slot.is_processing()) {
-                                send_error(slot, err);
+                                send_error(slot, err, err_type);
                                 slot.release();
 
                                 // note: it's complicated to keep track of how much of the current batch has been

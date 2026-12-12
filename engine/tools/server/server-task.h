@@ -609,7 +609,7 @@ struct server_task_result_error : server_task_result {
     error_type err_type = ERROR_TYPE_SERVER;
     std::string err_msg;
 
-    // for ERROR_TYPE_EXCEED_CONTEXT_SIZE
+    // for ERROR_TYPE_EXCEED_CONTEXT_SIZE and ERROR_TYPE_OUT_OF_MEMORY
     int32_t n_prompt_tokens = 0;
     int32_t n_ctx           = 0;
 
